@@ -229,7 +229,11 @@ pub fn shell_spec(root: &Root, launcher: Launcher) -> Result<ShellSpec> {
     // The guest droidc lives at a host path only the launcher knows (Selkie's libdroidc-guest.so), so
     // the shims are listed for it to bind rather than bound here.
     let shims = match launcher {
-        Launcher::Proot => crate::spawn::SHIMS.iter().map(|s| s.to_string()).collect(),
+        Launcher::Proot => crate::spawn::SHIMS
+            .iter()
+            .chain([&crate::open::SHIM])
+            .map(|s| s.to_string())
+            .collect(),
         Launcher::Chroot => Vec::new(),
     };
     let launcher = match launcher {

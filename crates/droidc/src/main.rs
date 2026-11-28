@@ -477,6 +477,14 @@ fn main() {
         let args: Vec<String> = std::env::args().skip(1).collect();
         std::process::exit(run_shim("sandbox-env", &args));
     }
+    // Bound into the guest as /usr/bin/droidc-open, for `$BROWSER`.
+    if std::env::args().next().is_some_and(|a0| {
+        std::path::Path::new(&a0).file_name()
+            == std::path::Path::new(droidc::open::SHIM).file_name()
+    }) {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        std::process::exit(droidc::open::shim(&args));
+    }
     // Bound into the guest as /usr/bin/{sudo,su,pkexec} (shell-spec), so argv[0] names the shim; clap
     // never sees these, and their own flags (-u, -c, ...) stay out of droidc's parser.
     if let Some(shim) = std::env::args().next().and_then(|a0| {

@@ -1474,13 +1474,15 @@ mod tests {
             .unwrap()
             .ends_with("/root/current/rootfs"));
         // under proot the launcher binds the guest droidc over sudo/su/pkexec/bwrap (the spawner shims)
+        // and droidc-open (for $BROWSER)
         assert_eq!(
             sp["shims"],
             serde_json::json!([
                 "/usr/bin/sudo",
                 "/usr/bin/su",
                 "/usr/bin/pkexec",
-                "/usr/bin/bwrap"
+                "/usr/bin/bwrap",
+                "/usr/bin/droidc-open"
             ])
         );
         assert_eq!(sp["binds"].as_array().unwrap().len(), 3);

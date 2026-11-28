@@ -20,6 +20,35 @@ pub const INTERFACE: &str = "dev.droidc.HostLink1";
 pub const DESKTOP_ID: &str = "dev.droidc.AndroidOpen.desktop";
 
 /// URI schemes handed to Android.
+/// `droidc open` as a one-word program, for `$BROWSER` (which some tools run as a single word): the
+/// launcher binds the guest droidc here (the shell spec lists it with the sudo shims), and droidc
+/// dispatches on `argv[0]`.
+pub const SHIM: &str = "/usr/bin/droidc-open";
+
+/// What `droidc supervise` sets `$BROWSER` to, so `xdg-open` outside the desktop, Python's
+/// `webbrowser`, `gh`, `git web--browse` and sign-in flows open links on Android: [`SHIM`] when it is
+/// there and `BROWSER` isn't already set.
+pub fn browser(current: Option<&std::ffi::OsStr>, shim_exists: bool) -> Option<&'static str> {
+    (current.is_none_or(|c| c.is_empty()) && shim_exists).then_some(SHIM)
+}
+
+/// `droidc-open <uri>...` ([`SHIM`]): opens each link; the exit status is 2 without one, 1 if any
+/// failed.
+pub fn shim(args: &[String]) -> i32 {
+    if args.is_empty() {
+        eprintln!("usage: droidc-open <uri>...");
+        return 2;
+    }
+    let mut code = 0;
+    for uri in args {
+        if let Err(e) = open(uri) {
+            eprintln!("droidc-open: {e}");
+            code = 1;
+        }
+    }
+    code
+}
+
 pub const SCHEMES: [&str; 6] = ["http", "https", "mailto", "tel", "sms", "geo"];
 
 /// The URI's scheme if Android should open it.
@@ -88,7 +117,7 @@ pub fn open(uri: &str) -> Result<()> {
     .map_err(|e| match e {
         zbus::Error::MethodError(name, msg, _) if name.as_str().ends_with("ServiceUnknown") => {
             Error::not_found(format!(
-                "the host link isn't running (Selkie starts it with the desktop): {}",
+                "the host link isn't running (Selkie starts it with each container's terminals and desktop): {}",
                 msg.unwrap_or_default()
             ))
         }
@@ -237,6 +266,24 @@ pub type Out = std::sync::Arc<std::sync::Mutex<Box<dyn std::io::Write + Send>>>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_is_the_shim_unless_set() {
+        use std::ffi::OsStr;
+        assert_eq!(browser(None, true), Some(SHIM));
+        assert_eq!(browser(Some(OsStr::new("")), true), Some(SHIM));
+        assert_eq!(browser(Some(OsStr::new("firefox")), true), None);
+        assert_eq!(browser(None, false), None);
+        // One word, so tools that exec $BROWSER as a program find it.
+        assert!(!SHIM.contains(' '));
+    }
+
+    #[test]
+    fn the_shim_needs_a_link_and_refuses_bad_ones() {
+        assert_eq!(shim(&[]), 2);
+        // Refused before any bus is asked.
+        assert_eq!(shim(&["file:///etc/passwd".into()]), 1);
+    }
 
     #[test]
     fn only_listed_schemes_are_allowed() {
