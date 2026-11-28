@@ -7,7 +7,9 @@ use droidc::link::{LinkKind, DEFAULT_L2S_PREFIX};
 use droidc::platform::Platform;
 use droidc::registry::HttpConfig;
 use droidc::session::{self, Renderer, SessionSpec};
-use droidc::{apps, bridge, enter, logcat, login1, ownership, polkit, status, supervise};
+use droidc::{
+    apps, bridge, enter, logcat, login1, ownership, polkit, status, supervise, system_settings,
+};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -221,6 +223,10 @@ enum Cmd {
     },
     /// (inside the guest) answer org.freedesktop.PolicyKit1 on the system bus (stand-in for polkitd)
     Polkit,
+    /// (inside the guest) answer org.freedesktop.hostname1, timedate1 and locale1 on the system bus
+    /// (stand-ins for systemd-hostnamed, -timedated and -localed)
+    #[command(name = "system-settings")]
+    SystemSettings,
     /// (on the host) run commands as fake root for the guest's sudo/su/pkexec shims
     #[command(name = "spawn-server", hide = true)]
     SpawnServer {
@@ -443,6 +449,7 @@ fn run(cli: &Cli, em: &Emitter) -> Result<(&'static str, Value)> {
         | Cmd::Adb { .. }
         | Cmd::Open { .. }
         | Cmd::Polkit
+        | Cmd::SystemSettings
         | Cmd::Log { .. }
         | Cmd::Enter { .. }
         | Cmd::EnterInit { .. } => unreachable!(),
@@ -695,6 +702,15 @@ fn main() {
             Ok(code) => std::process::exit(code),
             Err(e) => {
                 eprintln!("droidc polkit: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Cmd::SystemSettings = &cli.cmd {
+        match system_settings::run() {
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                eprintln!("droidc system-settings: {e}");
                 std::process::exit(1);
             }
         }
