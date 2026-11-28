@@ -7,6 +7,10 @@
 //! operations). It also writes the `/run/systemd/{sessions,seats,users}` state files that
 //! libsystemd's `sd_session_*`/`sd_uid_*` read without asking the bus.
 //!
+//! The session's `LockedHint` and `IdleHint` (and the seat's, user's and manager's `IdleHint`) are kept
+//! as set with `SetLockedHint`/`SetIdleHint`, which is how `droidc host-link` passes on Android's lock
+//! and screen state; the `Lock` and `Unlock` calls still change nothing, since Android does the locking.
+//!
 //! The first cut covers what the supervisor's session needs; widen it from a `busctl monitor` trace of
 //! a real login (see `docs/systemd-on-proot.md`), not by guessing.
 
@@ -83,8 +87,62 @@ fn not_supported(what: &str) -> fdo::Error {
     fdo::Error::NotSupported(format!("{what} is not available in this environment"))
 }
 
+/// The session's lock and idle state, shared by every object that reports it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Hints {
+    pub locked: bool,
+    pub idle: bool,
+    /// When `idle` last changed, in µs of `CLOCK_REALTIME` and `CLOCK_MONOTONIC`, as logind keeps it.
+    pub idle_since: u64,
+    pub idle_since_monotonic: u64,
+}
+
+impl Hints {
+    /// Sets `idle`, stamping the change; false if it was already so.
+    pub fn set_idle(&mut self, idle: bool, now: (u64, u64)) -> bool {
+        if self.idle == idle {
+            return false;
+        }
+        self.idle = idle;
+        (self.idle_since, self.idle_since_monotonic) = now;
+        true
+    }
+}
+
+type SharedHints = std::sync::Arc<std::sync::Mutex<Hints>>;
+
+fn hints(h: &SharedHints) -> Hints {
+    *h.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn usec(clock: rustix::time::ClockId) -> u64 {
+    let t = rustix::time::clock_gettime(clock);
+    u64::try_from(t.tv_sec).unwrap_or(0) * 1_000_000 + u64::try_from(t.tv_nsec).unwrap_or(0) / 1000
+}
+
+/// Tells every object's listeners that the idle hint changed. Best effort.
+async fn announce_idle(conn: &zbus::Connection, uid: u32) {
+    let os = conn.object_server();
+    if let Ok(i) = os.interface::<_, Session>(session_path()).await {
+        let (g, e) = (i.get().await, i.signal_emitter().clone());
+        let _ = g.idle_hint_changed(&e).await;
+        let _ = g.idle_since_hint_changed(&e).await;
+        let _ = g.idle_since_hint_monotonic_changed(&e).await;
+    }
+    if let Ok(i) = os.interface::<_, Seat>(seat_path()).await {
+        let _ = i.get().await.idle_hint_changed(i.signal_emitter()).await;
+    }
+    if let Ok(i) = os.interface::<_, User>(user_path(uid)).await {
+        let _ = i.get().await.idle_hint_changed(i.signal_emitter()).await;
+    }
+    if let Ok(i) = os.interface::<_, Manager>(MANAGER_PATH).await {
+        let _ = i.get().await.idle_hint_changed(i.signal_emitter()).await;
+    }
+}
+
 struct Manager {
     id: Identity,
+    hints: SharedHints,
 }
 
 #[zbus::interface(name = "org.freedesktop.login1.Manager")]
@@ -177,7 +235,7 @@ impl Manager {
     }
     #[zbus(property)]
     fn idle_hint(&self) -> bool {
-        false
+        hints(&self.hints).idle
     }
     #[zbus(property)]
     fn block_inhibited(&self) -> &'static str {
@@ -199,6 +257,7 @@ impl Manager {
 
 struct Session {
     id: Identity,
+    hints: SharedHints,
 }
 
 #[zbus::interface(name = "org.freedesktop.login1.Session")]
@@ -209,8 +268,36 @@ impl Session {
     fn terminate(&self) -> fdo::Result<()> {
         Err(not_supported("Terminate"))
     }
-    fn set_idle_hint(&self, _idle: bool) {}
-    fn set_locked_hint(&self, _locked: bool) {}
+    async fn set_idle_hint(&self, idle: bool, #[zbus(connection)] conn: &zbus::Connection) {
+        let now = (
+            usec(rustix::time::ClockId::Realtime),
+            usec(rustix::time::ClockId::Monotonic),
+        );
+        let changed = self
+            .hints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_idle(idle, now);
+        if changed {
+            announce_idle(conn, self.id.uid).await;
+        }
+    }
+    async fn set_locked_hint(
+        &self,
+        locked: bool,
+        #[zbus(signal_emitter)] e: zbus::object_server::SignalEmitter<'_>,
+    ) {
+        let changed = {
+            let mut h = self
+                .hints
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::replace(&mut h.locked, locked) != locked
+        };
+        if changed {
+            let _ = self.locked_hint_changed(&e).await;
+        }
+    }
     fn set_type(&self, _t: &str) {}
     fn set_display(&self, _d: &str) {}
     fn take_control(&self, _force: bool) {}
@@ -307,19 +394,19 @@ impl Session {
     }
     #[zbus(property)]
     fn idle_hint(&self) -> bool {
-        false
+        hints(&self.hints).idle
     }
     #[zbus(property)]
     fn idle_since_hint(&self) -> u64 {
-        0
+        hints(&self.hints).idle_since
     }
     #[zbus(property)]
     fn idle_since_hint_monotonic(&self) -> u64 {
-        0
+        hints(&self.hints).idle_since_monotonic
     }
     #[zbus(property)]
     fn locked_hint(&self) -> bool {
-        false
+        hints(&self.hints).locked
     }
     #[zbus(property, name = "TTY")]
     fn tty(&self) -> &'static str {
@@ -328,7 +415,7 @@ impl Session {
 }
 
 struct Seat {
-    id: Identity,
+    hints: SharedHints,
 }
 
 #[zbus::interface(name = "org.freedesktop.login1.Seat")]
@@ -363,13 +450,13 @@ impl Seat {
     }
     #[zbus(property)]
     fn idle_hint(&self) -> bool {
-        let _ = &self.id;
-        false
+        hints(&self.hints).idle
     }
 }
 
 struct User {
     id: Identity,
+    hints: SharedHints,
 }
 
 #[zbus::interface(name = "org.freedesktop.login1.User")]
@@ -412,7 +499,7 @@ impl User {
     }
     #[zbus(property)]
     fn idle_hint(&self) -> bool {
-        false
+        hints(&self.hints).idle
     }
 }
 
@@ -459,15 +546,34 @@ pub fn write_state(run: &Path, id: &Identity) -> std::io::Result<()> {
 /// Fails with [`Error`] kind `locked` when a login1 already owns the name.
 pub fn serve(address: &str, id: Identity) -> Result<zbus::blocking::Connection> {
     let ctx = |e: zbus::Error| Error::internal(format!("login1: {e}"));
+    let h = SharedHints::default();
     zbus::blocking::connection::Builder::address(address)
         .map_err(ctx)?
-        .serve_at(MANAGER_PATH, Manager { id: id.clone() })
+        .serve_at(
+            MANAGER_PATH,
+            Manager {
+                id: id.clone(),
+                hints: h.clone(),
+            },
+        )
         .map_err(ctx)?
-        .serve_at(session_path(), Session { id: id.clone() })
+        .serve_at(
+            session_path(),
+            Session {
+                id: id.clone(),
+                hints: h.clone(),
+            },
+        )
         .map_err(ctx)?
-        .serve_at(seat_path(), Seat { id: id.clone() })
+        .serve_at(seat_path(), Seat { hints: h.clone() })
         .map_err(ctx)?
-        .serve_at(user_path(id.uid), User { id: id.clone() })
+        .serve_at(
+            user_path(id.uid),
+            User {
+                id: id.clone(),
+                hints: h,
+            },
+        )
         .map_err(ctx)?
         .name(NAME)
         .map_err(ctx)?
@@ -482,6 +588,37 @@ pub fn serve(address: &str, id: Identity) -> Result<zbus::blocking::Connection> 
             ),
             e => ctx(e),
         })
+}
+
+/// Android's lock and screen state as the session's hints, through the login1 on `conn` (this stand-in or
+/// a real logind, which lets the session's owner set both): locked while the keyguard shows, idle while
+/// locked or the screen is off.
+pub fn set_hints(conn: &zbus::blocking::Connection, locked: bool, screen_on: bool) -> Result<()> {
+    let ctx = |e: zbus::Error| Error::internal(format!("login1: {e}"));
+    let session: OwnedObjectPath = conn
+        .call_method(
+            Some(NAME),
+            MANAGER_PATH,
+            Some("org.freedesktop.login1.Manager"),
+            "GetSession",
+            &("auto",),
+        )
+        .map_err(ctx)?
+        .body()
+        .deserialize()
+        .map_err(ctx)?;
+    let iface = Some("org.freedesktop.login1.Session");
+    conn.call_method(Some(NAME), &session, iface, "SetLockedHint", &(locked,))
+        .map_err(ctx)?;
+    conn.call_method(
+        Some(NAME),
+        &session,
+        iface,
+        "SetIdleHint",
+        &(locked || !screen_on,),
+    )
+    .map_err(ctx)?;
+    Ok(())
 }
 
 /// `droidc login1`: serve on `$DBUS_SYSTEM_BUS_ADDRESS` until killed.
@@ -635,6 +772,49 @@ mod tests {
         };
         assert_eq!(String::try_from(get("Type")).unwrap(), "wayland");
         assert!(bool::try_from(get("Active")).unwrap());
+        // Lock and idle hints are kept as set (host-link passes Android's state on this way).
+        assert!(!bool::try_from(get("LockedHint")).unwrap());
+        let session = "/org/freedesktop/login1/session/_31";
+        call(&c, session, sess, "SetLockedHint", &(true,)).unwrap();
+        call(&c, session, sess, "SetIdleHint", &(true,)).unwrap();
+        assert!(bool::try_from(get("LockedHint")).unwrap());
+        assert!(bool::try_from(get("IdleHint")).unwrap());
+        assert!(u64::try_from(get("IdleSinceHint")).unwrap() > 0);
+        let idle = |path: &str, iface: &str| -> bool {
+            let r = c
+                .call_method(
+                    Some(NAME),
+                    path,
+                    Some("org.freedesktop.DBus.Properties"),
+                    "Get",
+                    &(iface, "IdleHint"),
+                )
+                .unwrap();
+            let v: zbus::zvariant::OwnedValue = r.body().deserialize().unwrap();
+            bool::try_from(v).unwrap()
+        };
+        assert!(idle(MANAGER_PATH, m));
+        assert!(idle(
+            "/org/freedesktop/login1/seat/seat0",
+            "org.freedesktop.login1.Seat"
+        ));
+        assert!(idle(
+            "/org/freedesktop/login1/user/_1000",
+            "org.freedesktop.login1.User"
+        ));
+        call(&c, session, sess, "SetLockedHint", &(false,)).unwrap();
+        call(&c, session, sess, "SetIdleHint", &(false,)).unwrap();
+        assert!(!bool::try_from(get("LockedHint")).unwrap());
+        assert!(!idle(MANAGER_PATH, m));
+        // What host-link sends for Android's keyguard and screen.
+        set_hints(&c, true, true).unwrap();
+        assert!(bool::try_from(get("LockedHint")).unwrap());
+        assert!(idle(MANAGER_PATH, m), "locked is idle");
+        set_hints(&c, false, false).unwrap();
+        assert!(!bool::try_from(get("LockedHint")).unwrap());
+        assert!(idle(MANAGER_PATH, m), "a dark screen is idle");
+        set_hints(&c, false, true).unwrap();
+        assert!(!idle(MANAGER_PATH, m));
         assert!(call(
             &c,
             "/org/freedesktop/login1/session/_31",
@@ -645,6 +825,18 @@ mod tests {
         .is_err());
         let _ = bus.kill();
         let _ = bus.wait();
+    }
+
+    #[test]
+    fn idle_changes_are_stamped_once() {
+        let mut h = Hints::default();
+        assert!(!h.set_idle(false, (5, 6)));
+        assert_eq!(h.idle_since, 0);
+        assert!(h.set_idle(true, (10, 20)));
+        assert!(!h.set_idle(true, (11, 21)));
+        assert_eq!((h.idle_since, h.idle_since_monotonic), (10, 20));
+        assert!(h.set_idle(false, (30, 40)));
+        assert_eq!(h.idle_since, 30);
     }
 
     fn call<B>(
