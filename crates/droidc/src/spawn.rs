@@ -543,15 +543,54 @@ fn sandbox_argv(
     allowed.extend(l.binds.iter().map(|(h, _)| h.clone()));
     let plan = crate::bwrap::plan(&l, &sb.ops, &staging.0, &allowed)?;
     let mut argv = plan.argv(&l, &req.cwd, sb.root);
-    argv.extend(req.argv.iter().cloned());
     // proot passes its environment to the command: the request's, plus proot's own settings (which
     // the server has, as every proot it starts does). No `env -i` as for root commands: the sandbox
-    // need not have `/usr/bin/env`.
+    // need not have `/usr/bin/env`. The request's loader variables are the guest's, for the guest's
+    // linker: proot itself runs on the host and must not start with them (#46), so the guest droidc
+    // sets them inside the sandbox (`bwrap::ENV_EXEC`).
+    let (loader, rest): (BTreeMap<String, String>, BTreeMap<String, String>) = req
+        .env
+        .clone()
+        .into_iter()
+        .partition(|(k, _)| crate::bwrap::is_loader_var(k));
     let mut env: BTreeMap<String, String> = std::env::vars()
         .filter(|(k, _)| k.starts_with("PROOT_"))
         .collect();
-    env.extend(req.env.clone());
+    env.extend(rest);
+    match (loader.is_empty(), guest_droidc(&l)) {
+        (true, _) => argv.extend(req.argv.iter().cloned()),
+        (false, Some(droidc)) => {
+            // Before `-w cwd`, which ends the launcher part.
+            let at = argv.len() - 2;
+            argv.splice(
+                at..at,
+                [
+                    "-b".to_string(),
+                    format!("{}:{}", droidc.display(), crate::bwrap::ENV_EXEC),
+                ],
+            );
+            argv.extend(crate::bwrap::env_exec_argv(&loader, &req.argv));
+        }
+        (false, None) => {
+            let names: Vec<&str> = loader.keys().map(String::as_str).collect();
+            eprintln!(
+                "droidc spawn-server: bwrap: no guest droidc in the launcher to set {} in the \
+                 sandbox; started without them",
+                names.join(", ")
+            );
+            argv.extend(req.argv.iter().cloned());
+        }
+    }
     Ok((argv, env, staging))
+}
+
+/// The host path of the guest droidc: the launcher binds it at `/usr/bin/droidc` and over the shims.
+fn guest_droidc(l: &crate::bwrap::Launcher) -> Option<std::path::PathBuf> {
+    ["/usr/bin/droidc", crate::bwrap::SHIM]
+        .iter()
+        .find_map(|g| l.binds.iter().find(|(_, bg)| bg == g))
+        .map(|(h, _)| h.clone())
+        .filter(|h| h.is_file())
 }
 
 fn run_request(
@@ -1318,6 +1357,64 @@ mod tests {
         let (s8, o8) = send();
         assert!(reply_of(&s8)["refused"].is_string());
         assert_eq!(output(&o8), "");
+    }
+
+    /// The guest's loader variables never reach the host's proot: the guest droidc, bound into the
+    /// sandbox, sets them for the command (#46).
+    #[test]
+    fn a_sandbox_keeps_loader_variables_off_proot() {
+        use crate::bwrap::{Sandbox, ENV_EXEC};
+        let rootfs = tempfile::tempdir().unwrap();
+        let droidc = tempfile::NamedTempFile::new().unwrap();
+        let bind = format!("{}:/usr/bin/droidc", droidc.path().display());
+        let launcher: Vec<String> = ["proot", "-r", &rootfs.path().display().to_string()]
+            .into_iter()
+            .map(String::from)
+            .chain(["-b".into(), bind])
+            .collect();
+        let sb = Sandbox {
+            ops: vec![],
+            fds: vec![],
+            root: false,
+        };
+        let mut r = req(&["sh", "-c", "true"]);
+        r.env = BTreeMap::from([
+            (
+                "LD_PRELOAD".to_string(),
+                "/usr/lib/droidc/ifshim.so".to_string(),
+            ),
+            ("LD_LIBRARY_PATH".to_string(), String::new()),
+            ("FOO".to_string(), "bar".to_string()),
+        ]);
+        let (argv, env, _staging) = sandbox_argv(&launcher, &r, &sb).unwrap();
+        assert!(!env.keys().any(|k| k.starts_with("LD_")), "{env:?}");
+        assert_eq!(env.get("FOO").map(String::as_str), Some("bar"));
+        let exec_bind = format!("{}:{ENV_EXEC}", droidc.path().display());
+        let b = argv.iter().position(|a| *a == exec_bind).expect("bound");
+        let w = argv.iter().position(|a| a == "-w").unwrap();
+        assert!(argv[b - 1] == "-b" && b < w, "{argv:?}");
+        assert_eq!(
+            argv[w + 2..],
+            [
+                ENV_EXEC,
+                "LD_LIBRARY_PATH=",
+                "LD_PRELOAD=/usr/lib/droidc/ifshim.so",
+                "--",
+                "sh",
+                "-c",
+                "true"
+            ]
+        );
+        // Without loader variables the command is started as it was, with no step before it.
+        r.env.retain(|k, _| !k.starts_with("LD_"));
+        let (argv, _, _s) = sandbox_argv(&launcher, &r, &sb).unwrap();
+        assert!(!argv.iter().any(|a| a.contains(ENV_EXEC)));
+        assert_eq!(argv[argv.len() - 3..], ["sh", "-c", "true"]);
+        // A launcher without the guest droidc drops them rather than hand them to proot.
+        r.env.insert("LD_PRELOAD".into(), "/x.so".into());
+        let (argv, env, _s) = sandbox_argv(&launcher[..3], &r, &sb).unwrap();
+        assert!(!env.contains_key("LD_PRELOAD"));
+        assert!(!argv.iter().any(|a| a.contains(ENV_EXEC)));
     }
 
     /// A `bwrap` request through a real proot, where one is installed: the sandbox's root, binds, data

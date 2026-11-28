@@ -24,6 +24,62 @@ use std::path::{Component, Path, PathBuf};
 /// Where the shim is bound in the guest (`shell-spec`).
 pub const SHIM: &str = "/usr/bin/bwrap";
 
+/// Where a sandbox gets the guest droidc when its command has loader variables (`LD_*`). proot must
+/// not be started with them: it runs on the host, and the host's linker would act on the guest's
+/// `LD_PRELOAD` (ifshim, cgshim) and fail to start it (#46). So the host starts proot without them
+/// and this, inside the sandbox, sets them and becomes the command (`exec_with_env`).
+pub const ENV_EXEC: &str = "/run/droidc/sandbox-env";
+
+/// The variables the host's dynamic linker reads (glibc's and bionic's all start with `LD_`).
+pub fn is_loader_var(name: &str) -> bool {
+    name.starts_with("LD_")
+}
+
+/// `ENV_EXEC`'s argv: `NAME=VALUE`... `--` and the command.
+pub fn env_exec_argv(vars: &BTreeMap<String, String>, command: &[String]) -> Vec<String> {
+    let mut argv = vec![ENV_EXEC.to_string()];
+    argv.extend(vars.iter().map(|(k, v)| format!("{k}={v}")));
+    argv.push("--".into());
+    argv.extend(command.iter().cloned());
+    argv
+}
+
+/// The variables `ENV_EXEC` sets, in its argv's order.
+pub type Vars = Vec<(String, String)>;
+
+/// `ENV_EXEC` (without `argv[0]`) taken apart: the variables to set and the command.
+pub fn parse_env_exec(args: &[String]) -> Result<(Vars, Vec<String>)> {
+    let mut vars = Vec::new();
+    let mut it = args.iter();
+    for a in it.by_ref() {
+        if a == "--" {
+            let command: Vec<String> = it.cloned().collect();
+            if command.is_empty() {
+                return Err(Error::invalid("bwrap: No program specified"));
+            }
+            return Ok((vars, command));
+        }
+        match a.split_once('=') {
+            Some((k, v)) if !k.is_empty() => vars.push((k.to_string(), v.to_string())),
+            _ => return Err(Error::invalid(format!("bwrap: not NAME=VALUE: {a}"))),
+        }
+    }
+    Err(Error::invalid("bwrap: no -- before the command"))
+}
+
+/// `ENV_EXEC` in a sandbox: set the loader variables and become the command, as bubblewrap's own
+/// `execvp` would (the same `PATH` lookup, descriptors and argv). Returns only if it cannot.
+pub fn exec_with_env(args: &[String]) -> Result<i32> {
+    use std::os::unix::process::CommandExt;
+    let (vars, command) = parse_env_exec(args)?;
+    let e = std::process::Command::new(&command[0])
+        .args(&command[1..])
+        .envs(vars)
+        .exec();
+    eprintln!("bwrap: execvp {}: {e}", command[0]);
+    Ok(1)
+}
+
 /// What a sandbox's filesystem is made of, in bubblewrap's order. Sources are guest paths, already
 /// resolved in the guest; destinations are paths inside the sandbox.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -972,6 +1028,40 @@ mod tests {
             }]
         );
         assert_eq!(a.command, s(&["sh", "-c", "true"]));
+    }
+
+    #[test]
+    fn the_env_exec_step_round_trips() {
+        let vars = BTreeMap::from([
+            ("LD_LIBRARY_PATH".to_string(), String::new()),
+            (
+                "LD_PRELOAD".to_string(),
+                "/usr/lib/droidc/ifshim.so".to_string(),
+            ),
+        ]);
+        let argv = env_exec_argv(&vars, &s(&["sh", "-c", "echo a=b", "--"]));
+        assert_eq!(
+            argv,
+            s(&[
+                ENV_EXEC,
+                "LD_LIBRARY_PATH=",
+                "LD_PRELOAD=/usr/lib/droidc/ifshim.so",
+                "--",
+                "sh",
+                "-c",
+                "echo a=b",
+                "--"
+            ])
+        );
+        let (got, command) = parse_env_exec(&argv[1..]).unwrap();
+        assert_eq!(got, vars.into_iter().collect::<Vec<_>>());
+        assert_eq!(command, s(&["sh", "-c", "echo a=b", "--"]));
+        assert!(parse_env_exec(&s(&["LD_PRELOAD=x", "--"])).is_err());
+        assert!(parse_env_exec(&s(&["LD_PRELOAD=x", "sh"])).is_err());
+        assert!(parse_env_exec(&s(&["=x", "--", "sh"])).is_err());
+        assert!(parse_env_exec(&s(&["noequals", "--", "sh"])).is_err());
+        assert!(is_loader_var("LD_PRELOAD") && is_loader_var("LD_AUDIT"));
+        assert!(!is_loader_var("OLDPWD") && !is_loader_var("PROOT_LOADER"));
     }
 
     #[test]
