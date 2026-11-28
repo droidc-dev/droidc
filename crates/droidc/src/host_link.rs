@@ -11,12 +11,13 @@
 //!   `open-uri` for a link the desktop opened (served on the session bus as `dev.droidc.HostLink1`,
 //!   see [`crate::open`]), and `keep-awake` while a desktop app holds an idle inhibitor
 //!   (see [`crate::awake`]). From the host, `screen-lock` leaves locking and blanking to Android,
-//!   `do-not-disturb` turns the desktop's notification banners off and on with Android's, and
-//!   `battery` feeds the UPower stand-in on the system bus (see [`crate::upower`]), `power-save` the
-//!   power-profiles-daemon stand-in (see [`crate::power_profiles`]), `network` the
-//!   `NetworkManager` connectivity stand-in beside them (see [`crate::network`]), and `sensors` the
-//!   iio-sensor-proxy stand-in (see [`crate::sensors`]), which says which sensors the guest reads in
-//!   `sensors-wanted` lines.
+//!   `lock-state` marks the session locked and idle in login1 while Android is (see
+//!   [`crate::login1::set_hints`]), `do-not-disturb` turns the desktop's notification banners off and
+//!   on with Android's, `battery` feeds the UPower stand-in on the system bus (see
+//!   [`crate::upower`]), `power-save` the power-profiles-daemon stand-in (see
+//!   [`crate::power_profiles`]), `network` the `NetworkManager` connectivity stand-in beside them
+//!   (see [`crate::network`]), and `sensors` the iio-sensor-proxy stand-in (see [`crate::sensors`]),
+//!   which says which sensors the guest reads in `sensors-wanted` lines.
 //! - **notifications:** `notify` shows (or updates) a guest notification on the host and
 //!   `close-notification` withdraws one; from the host, `notification-action` runs a mirrored
 //!   notification's button (or its default action, with no `action`), passing typed `text` to a reply,
@@ -88,6 +89,13 @@ pub enum HostMsg {
     /// (see [`crate::awake`]). `by_android: false` leaves GNOME's settings as they are.
     ScreenLock {
         by_android: bool,
+    },
+    /// Android's keyguard and screen: the session's `LockedHint` and `IdleHint` in login1
+    /// (see [`crate::login1::set_hints`]).
+    LockState {
+        locked: bool,
+        #[serde(default = "screen_on")]
+        screen_on: bool,
     },
     /// Android's Do Not Disturb is on (any interruption filter but "all"), or off: GNOME's and Phosh's
     /// notification banners follow it (see [`do_not_disturb_settings`]).
@@ -415,6 +423,10 @@ pub fn listen(path: &str, clients: Arc<Clients>) -> Result<()> {
     Ok(())
 }
 
+fn screen_on() -> bool {
+    true
+}
+
 /// The link's state between lines.
 pub struct Link {
     pub settings: Settings,
@@ -424,6 +436,8 @@ pub struct Link {
     pub power_profiles: Option<crate::power_profiles::Server>,
     /// The NetworkManager stand-in, likewise.
     pub network: Option<crate::network::Server>,
+    /// The system bus, for login1's lock and idle hints.
+    pub system: Option<zbus::blocking::Connection>,
     /// The iio-sensor-proxy stand-in, likewise.
     pub sensors: Option<crate::sensors::Server>,
     /// The notification mirror, once it runs.
@@ -441,6 +455,7 @@ impl Link {
             upower: None,
             power_profiles: None,
             network: None,
+            system: None,
             sensors: None,
             notifications: None,
             clients: None,
@@ -486,6 +501,15 @@ impl Link {
                 }
             }
             Ok(HostMsg::ScreenLock { by_android: false }) => {}
+            Ok(HostMsg::LockState { locked, screen_on }) => {
+                if let Some(Err(e)) = self
+                    .system
+                    .as_ref()
+                    .map(|c| crate::login1::set_hints(c, locked, screen_on))
+                {
+                    eprintln!("host-link: warn: lock state: {e}");
+                }
+            }
             Ok(HostMsg::DoNotDisturb { on }) => {
                 if self.settings.apply(&do_not_disturb_settings(on)) > 0 {
                     let state = if on { "on" } else { "off" };
@@ -714,6 +738,7 @@ pub fn run() -> Result<i32> {
             link.upower = crate::upower::Server::serve(conn.clone())
                 .map_err(|e| eprintln!("host-link: warn: battery: {e}"))
                 .ok();
+            link.system = Some(conn.clone());
             link.power_profiles = crate::power_profiles::Server::serve(conn.clone())
                 .map_err(|e| eprintln!("host-link: warn: power mode: {e}"))
                 .ok();
@@ -878,6 +903,33 @@ mod tests {
         assert!(matches!(m, HostMsg::PowerSave { on: true }), "{m:?}");
         // No stand-in served: the line is taken and dropped.
         Link::new(Settings::new("true")).handle_line(r#"{"kind":"power-save","on":false}"#);
+    }
+
+    #[test]
+    fn lock_state_lines_parse() {
+        let m: HostMsg = serde_json::from_str(r#"{"kind":"lock-state","locked":true}"#).unwrap();
+        assert!(
+            matches!(
+                m,
+                HostMsg::LockState {
+                    locked: true,
+                    screen_on: true
+                }
+            ),
+            "{m:?}"
+        );
+        let m: HostMsg =
+            serde_json::from_str(r#"{"kind":"lock-state","locked":false,"screen_on":false}"#)
+                .unwrap();
+        assert!(matches!(
+            m,
+            HostMsg::LockState {
+                locked: false,
+                screen_on: false
+            }
+        ));
+        // No system bus: taken and dropped.
+        Link::new(Settings::new("true")).handle_line(r#"{"kind":"lock-state","locked":true}"#);
     }
 
     #[test]
