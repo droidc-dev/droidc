@@ -17,6 +17,8 @@ path = "src/main.rs"
 [dependencies]
 # Kept (unused until the real verifier is swapped into verify_glue.rs).
 droidc-verify = { path = "../droidc-verify" }
+# The systemd stand-in: tmpfiles.d for `boot.rs` until it runs the image's units itself.
+rookery = { path = "../rookery" }
 clap = { version = "4", features = ["derive", "env"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

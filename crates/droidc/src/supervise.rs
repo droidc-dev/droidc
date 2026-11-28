@@ -1000,6 +1000,8 @@ pub(crate) fn start_user_services(
     if let Err(e) = ensure_machine_id(std::path::Path::new(MACHINE_ID)) {
         eprintln!("warn: could not initialise {MACHINE_ID}: {e}");
     }
+    // What systemd-tmpfiles-setup would have made of the image's empty /var, before anything uses it.
+    crate::boot::apply_tmpfiles();
     let shim = resolve_systemd(
         mode,
         std::path::Path::new(SYSTEMD),
@@ -1028,6 +1030,9 @@ pub(crate) fn start_user_services(
         svc.children.extend(start_system_services());
         svc.system_bus = std::env::var("DBUS_SYSTEM_BUS_ADDRESS").ok();
     }
+    // Once the system helper can be reached: Flathub and the image's other remotes.d, as a first boot
+    // would add them. Reaped with the rest.
+    svc.children.extend(crate::boot::start_flatpak_remotes());
     if let Some(shim) = &shim {
         crate::journal::start(true);
         explain_shim_access(shim);
