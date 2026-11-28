@@ -155,6 +155,20 @@ pub fn normalize(p: &str) -> Option<String> {
     Some(out.display().to_string())
 }
 
+/// The arguments in an `--args` descriptor: NUL-terminated strings, as bubblewrap reads them. An
+/// empty string is an argument like any other (Flatpak passes `--setenv LD_LIBRARY_PATH ""`); only
+/// the nothing after the final NUL is not one, and a last string without its NUL still counts.
+fn split_args(data: &[u8]) -> Vec<String> {
+    let mut parts: Vec<&[u8]> = data.split(|b| *b == 0).collect();
+    if parts.last().is_some_and(|p| p.is_empty()) {
+        parts.pop();
+    }
+    parts
+        .into_iter()
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect()
+}
+
 /// Parses bubblewrap's argv (without `argv[0]`), expanding `--args`, reading data descriptors and
 /// resolving bind sources with `resolve` (the guest's `realpath`; `None` when missing).
 pub fn parse(
@@ -184,12 +198,7 @@ pub fn parse(
                 let fd = parse_fd(&next(&mut queue, &opt)?)?;
                 let data = fds.read_all(fd)?;
                 a.consumed_fds.push(fd);
-                let more: Vec<String> = data
-                    .split(|b| *b == 0)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| String::from_utf8_lossy(s).into_owned())
-                    .collect();
-                for (i, m) in more.into_iter().enumerate() {
+                for (i, m) in split_args(&data).into_iter().enumerate() {
                     queue.insert(i, m);
                 }
             }
@@ -918,6 +927,51 @@ mod tests {
         assert_eq!((a.info_fd, a.sync_fd), (Some(11), Some(12)));
         assert_eq!(a.chdir.as_deref(), Some("/app"));
         assert_eq!(a.command, s(&["/app/bin/x", "--flag"]));
+    }
+
+    #[test]
+    fn args_keep_empty_strings() {
+        let v = |x: &[&str]| s(x);
+        assert_eq!(split_args(b""), Vec::<String>::new());
+        assert_eq!(split_args(b"\0"), v(&[""]));
+        assert_eq!(split_args(b"a\0\0b\0"), v(&["a", "", "b"]));
+        assert_eq!(split_args(b"a\0b"), v(&["a", "b"]));
+        assert_eq!(split_args(b"a\0\0"), v(&["a", ""]));
+    }
+
+    /// Flatpak's `--args` carries `--setenv LD_LIBRARY_PATH ""`: the empty value is an operand, and
+    /// what follows it stays an option (#86).
+    #[test]
+    fn an_empty_setenv_value_in_args_does_not_shift_the_rest() {
+        let mut fds = Table(HashMap::from([(
+            5,
+            b"--ro-bind\0/\0/\0--setenv\0LD_LIBRARY_PATH\0\0--setenv\0LESSOPEN\0||/usr/bin/lesspipe.sh %s\0"
+                .to_vec(),
+        )]));
+        let a = parse(
+            &s(&["--args", "5", "sh", "-c", "true"]),
+            &mut fds,
+            &exists_except_missing,
+        )
+        .unwrap();
+        assert_eq!(
+            a.env,
+            vec![
+                ("LD_LIBRARY_PATH".to_string(), Some(String::new())),
+                (
+                    "LESSOPEN".to_string(),
+                    Some("||/usr/bin/lesspipe.sh %s".to_string())
+                ),
+            ]
+        );
+        assert_eq!(
+            a.ops,
+            vec![Op::Bind {
+                src: "/".into(),
+                dest: "/".into()
+            }]
+        );
+        assert_eq!(a.command, s(&["sh", "-c", "true"]));
     }
 
     #[test]
