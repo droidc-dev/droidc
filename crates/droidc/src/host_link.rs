@@ -631,10 +631,12 @@ pub fn run() -> Result<i32> {
             link.upower = crate::upower::Server::serve(conn.clone())
                 .map_err(|e| eprintln!("host-link: warn: battery: {e}"))
                 .ok();
-            link.power_profiles = crate::power_profiles::Server::serve(conn.clone())
+            link.power_profiles = crate::power_profiles::Server::serve(conn)
                 .map_err(|e| eprintln!("host-link: warn: power mode: {e}"))
                 .ok();
-            link.network = crate::network::Server::serve(conn)
+            // Its own connection: its object manager on /org/freedesktop lists only its objects.
+            link.network = system_bus()
+                .and_then(crate::network::Server::serve)
                 .map_err(|e| eprintln!("host-link: warn: network: {e}"))
                 .ok();
         }
