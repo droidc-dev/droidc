@@ -12,7 +12,8 @@
 //!   see [`crate::open`]), and `keep-awake` while a desktop app holds an idle inhibitor
 //!   (see [`crate::awake`]). From the host, `screen-lock` leaves locking and blanking to Android,
 //!   `lock-state` marks the session locked and idle in login1 while Android is (see
-//!   [`crate::login1::set_hints`]), `battery` feeds the UPower stand-in on the system bus (see
+//!   [`crate::login1::set_hints`]), `do-not-disturb` turns the desktop's notification banners off and
+//!   on with Android's, `battery` feeds the UPower stand-in on the system bus (see
 //!   [`crate::upower`]), `power-save` the power-profiles-daemon stand-in (see
 //!   [`crate::power_profiles`]), and `network` the `NetworkManager` connectivity stand-in beside them
 //!   (see [`crate::network`]).
@@ -94,6 +95,11 @@ pub enum HostMsg {
         locked: bool,
         #[serde(default = "screen_on")]
         screen_on: bool,
+    },
+    /// Android's Do Not Disturb is on (any interruption filter but "all"), or off: GNOME's and Phosh's
+    /// notification banners follow it (see [`do_not_disturb_settings`]).
+    DoNotDisturb {
+        on: bool,
     },
     /// Android's battery, served to GNOME as UPower (see [`crate::upower`]).
     Battery(crate::upower::Battery),
@@ -231,6 +237,17 @@ pub fn settings_for(a: &Appearance) -> Vec<(&'static str, &'static str, String)>
         out.push((A11Y, "high-contrast", on.to_string()));
     }
     out
+}
+
+/// GSettings for Android's Do Not Disturb: GNOME's quick-settings toggle and Phosh's are both
+/// `show-banners`, off while Do Not Disturb is on. Mirrored notifications still reach Android, which
+/// applies its own filter to them.
+pub fn do_not_disturb_settings(on: bool) -> Vec<(&'static str, &'static str, String)> {
+    vec![(
+        "org.gnome.desktop.notifications",
+        "show-banners",
+        (!on).to_string(),
+    )]
 }
 
 /// Writes GSettings keys through a `gsettings`-compatible program, skipping what is already set.
@@ -485,6 +502,12 @@ impl Link {
                     eprintln!("host-link: warn: lock state: {e}");
                 }
             }
+            Ok(HostMsg::DoNotDisturb { on }) => {
+                if self.settings.apply(&do_not_disturb_settings(on)) > 0 {
+                    let state = if on { "on" } else { "off" };
+                    eprintln!("host-link: do not disturb: {state}");
+                }
+            }
             Ok(HostMsg::Battery(b)) => {
                 if let Some(Err(e)) = self.upower.as_ref().map(|u| u.set(&b)) {
                     eprintln!("host-link: warn: battery: {e}");
@@ -702,11 +725,13 @@ pub fn run() -> Result<i32> {
             link.upower = crate::upower::Server::serve(conn.clone())
                 .map_err(|e| eprintln!("host-link: warn: battery: {e}"))
                 .ok();
-            link.power_profiles = crate::power_profiles::Server::serve(conn.clone())
+            link.system = Some(conn.clone());
+            link.power_profiles = crate::power_profiles::Server::serve(conn)
                 .map_err(|e| eprintln!("host-link: warn: power mode: {e}"))
                 .ok();
-            link.system = Some(conn.clone());
-            link.network = crate::network::Server::serve(conn)
+            // Its own connection: its object manager on /org/freedesktop lists only its objects.
+            link.network = system_bus()
+                .and_then(crate::network::Server::serve)
                 .map_err(|e| eprintln!("host-link: warn: network: {e}"))
                 .ok();
         }
@@ -859,6 +884,21 @@ mod tests {
         ));
         // No system bus: taken and dropped.
         Link::new(Settings::new("true")).handle_line(r#"{"kind":"lock-state","locked":true}"#);
+    }
+
+    #[test]
+    fn do_not_disturb_hides_banners() {
+        let m: HostMsg = serde_json::from_str(r#"{"kind":"do-not-disturb","on":true}"#).unwrap();
+        assert_eq!(m, HostMsg::DoNotDisturb { on: true });
+        assert_eq!(
+            do_not_disturb_settings(true),
+            vec![(
+                "org.gnome.desktop.notifications",
+                "show-banners",
+                "false".to_string()
+            )]
+        );
+        assert_eq!(do_not_disturb_settings(false)[0].2, "true");
     }
 
     #[test]

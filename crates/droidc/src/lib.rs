@@ -44,6 +44,7 @@ pub mod session;
 pub mod spawn;
 pub mod status;
 pub mod supervise;
+pub mod system_settings;
 pub mod unpack;
 pub mod upower;
 pub mod usersvc;
