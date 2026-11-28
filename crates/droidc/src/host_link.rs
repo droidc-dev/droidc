@@ -6,7 +6,7 @@
 //! `kind`:
 //!
 //! - **stdin, host to guest:** Android state the guest should follow. `appearance` sets GNOME's color
-//!   scheme, accent color, text size, animations and contrast from Android's.
+//!   scheme, accent color, text size, animations, contrast and 12- or 24-hour clock from Android's.
 //! - **stdout, guest to host:** `ready` once the link is up, then requests the host acts on:
 //!   `open-uri` for a link the desktop opened (served on the session bus as `dev.droidc.HostLink1`,
 //!   see [`crate::open`]), and `keep-awake` while a desktop app holds an idle inhibitor
@@ -74,6 +74,8 @@ pub struct Appearance {
     pub animations: Option<bool>,
     /// The contrast level is high (`UiModeManager.getContrast()` at or above 0.5).
     pub high_contrast: Option<bool>,
+    /// Android shows a 24-hour clock (`DateFormat.is24HourFormat`).
+    pub clock_24h: Option<bool>,
 }
 
 /// One line from the host.
@@ -220,6 +222,10 @@ pub fn settings_for(a: &Appearance) -> Vec<(&'static str, &'static str, String)>
     }
     if let Some(on) = a.high_contrast {
         out.push((A11Y, "high-contrast", on.to_string()));
+    }
+    if let Some(h24) = a.clock_24h {
+        let v = if h24 { "'24h'" } else { "'12h'" };
+        out.push((INTERFACE, "clock-format", v.to_string()));
     }
     out
 }
@@ -768,7 +774,7 @@ mod tests {
     #[test]
     fn appearance_becomes_gsettings() {
         let a: HostMsg = serde_json::from_str(
-            r##"{"kind":"appearance","dark":true,"accent":"#3584e4","text_scale":1.15,"animations":false,"high_contrast":false}"##,
+            r##"{"kind":"appearance","dark":true,"accent":"#3584e4","text_scale":1.15,"animations":false,"high_contrast":false,"clock_24h":false}"##,
         )
         .unwrap();
         let HostMsg::Appearance(a) = a else {
@@ -783,12 +789,14 @@ mod tests {
                 (INTERFACE, "text-scaling-factor", "1.15".into()),
                 (INTERFACE, "enable-animations", "false".into()),
                 (A11Y, "high-contrast", "false".into()),
+                (INTERFACE, "clock-format", "'12h'".into()),
             ]
         );
         // Only what was sent.
         let s = settings_for(&Appearance {
             dark: Some(false),
             text_scale: Some(9.0),
+            clock_24h: Some(true),
             ..Default::default()
         });
         assert_eq!(
@@ -796,6 +804,7 @@ mod tests {
             vec![
                 (INTERFACE, "color-scheme", "'default'".into()),
                 (INTERFACE, "text-scaling-factor", "3.00".into()),
+                (INTERFACE, "clock-format", "'24h'".into()),
             ]
         );
     }
