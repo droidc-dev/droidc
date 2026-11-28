@@ -33,6 +33,10 @@ pub const OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
 pub const INTERFACE: &str = "org.freedesktop.impl.portal.FileChooser";
 /// The backend's name for `portals.conf`: the `.portal` file's stem.
 pub const PORTAL_NAME: &str = "droidc";
+/// What `portals.conf` prefers for the FileChooser: droidc, then the usual desktop backends for an
+/// xdg-desktop-portal too old to read `.portal` files from `$XDG_DATA_HOME` (1.18 and earlier), which
+/// would otherwise offer no FileChooser at all.
+const PREFERENCE: &str = "droidc;gnome;kde;gtk;";
 /// Where picked files land in the guest: the container's own `/run`, which the host binds.
 pub const FILES_DIR: &str = "/run/droidc-files";
 /// Overrides [`FILES_DIR`] (tests).
@@ -572,7 +576,7 @@ pub fn add_preference(conf: &str) -> Option<String> {
             }
         }
     }
-    let line = format!("{key}={PORTAL_NAME};");
+    let line = format!("{key}={PREFERENCE}");
     match preferred_at {
         Some(_) => {
             let mut at = preferred_end;
@@ -703,7 +707,7 @@ mod tests {
         let t = add_preference("").unwrap();
         assert_eq!(
             t,
-            "[preferred]\norg.freedesktop.impl.portal.FileChooser=droidc;\n"
+            "[preferred]\norg.freedesktop.impl.portal.FileChooser=droidc;gnome;kde;gtk;\n"
         );
         assert!(add_preference(&t).is_none());
 

@@ -517,6 +517,7 @@ fn register_file_chooser() {
                 .args(["--user", "try-restart", "xdg-desktop-portal.service"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .status();
             match restarted {
                 Ok(s) if s.success() => eprintln!("host-link: file chooser: registered"),
