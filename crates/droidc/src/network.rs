@@ -10,9 +10,14 @@
 //! `network` lines (`ConnectivityManager`'s default network) update it. So an app that waits for a
 //! connection, or a store that holds updates on a metered one, follows Android.
 //!
-//! No devices, connections or settings are served: those stay Android's, in its Quick Settings. With
-//! no object manager either, libnm (gnome-shell's network menu, `nmcli`) sees no NetworkManager running,
-//! as before. A real NetworkManager that owns the name is left in charge.
+//! libnm (gnome-shell's network menu, `nmcli`, GNOME Settings, GNOME Software) loads NetworkManager
+//! through `org.freedesktop.DBus.ObjectManager` on `/org/freedesktop`, so that is served too, with
+//! the manager, an empty `Settings` and, while Android has a default network, one read-only device and
+//! active connection standing for it: Wi-Fi, Ethernet, mobile data (a modem), Bluetooth, or a generic
+//! device for a VPN or an unknown transport. The device takes the interface name the host gives, as the
+//! guest shares Android's network namespace. Nothing is configurable: there are no saved connections,
+//! scans or access points, and requests to change anything are refused, since the networks stay
+//! Android's, in its Quick Settings. A real NetworkManager that owns the name is left in charge.
 
 use crate::error::{Error, Result};
 use serde::Deserialize;
@@ -21,6 +26,9 @@ use zbus::zvariant::OwnedObjectPath;
 
 pub const NAME: &str = "org.freedesktop.NetworkManager";
 pub const PATH: &str = "/org/freedesktop/NetworkManager";
+/// Where libnm asks for the object tree.
+pub const ROOT: &str = "/org/freedesktop";
+pub const SETTINGS_PATH: &str = "/org/freedesktop/NetworkManager/Settings";
 
 /// Android's default network, as the host reads it from `ConnectivityManager`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -35,6 +43,8 @@ pub struct Network {
     pub metered: Option<bool>,
     /// `wifi`, `cellular`, `ethernet`, `bluetooth` or `vpn`.
     pub transport: Option<String>,
+    /// Its interface (`LinkProperties.getInterfaceName()`), such as `wlan0`.
+    pub interface: Option<String>,
 }
 
 // NetworkManager's enums (nm-dbus-interface.h).
@@ -49,6 +59,111 @@ const METERED_UNKNOWN: u32 = 0;
 const METERED_YES: u32 = 1;
 const METERED_NO: u32 = 2;
 
+// Device types, device and active-connection states (nm-dbus-interface.h).
+const DEVICE_TYPE_ETHERNET: u32 = 1;
+const DEVICE_TYPE_WIFI: u32 = 2;
+const DEVICE_TYPE_BT: u32 = 5;
+const DEVICE_TYPE_MODEM: u32 = 8;
+const DEVICE_TYPE_GENERIC: u32 = 14;
+const DEVICE_STATE_ACTIVATED: u32 = 100;
+const DEVICE_STATE_REASON_NONE: u32 = 0;
+const ACTIVE_STATE_ACTIVATED: u32 = 2;
+// Layer 2, IPv4 and IPv6 ready.
+const ACTIVATION_FLAGS_READY: u32 = 0x4 | 0x8 | 0x10;
+const WIFI_MODE_INFRA: u32 = 2;
+const BT_CAPABILITY_NAP: u32 = 2;
+const MODEM_CAPABILITY_GSM_UMTS: u32 = 0x4;
+const MODEM_CAPABILITY_LTE: u32 = 0x8;
+
+/// The kind of device that stands for Android's default network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Wifi,
+    Ethernet,
+    Modem,
+    Bluetooth,
+    /// A VPN, or a transport the host didn't name.
+    Generic,
+}
+
+impl Kind {
+    fn of(transport: Option<&str>) -> Kind {
+        match transport {
+            Some("wifi") => Kind::Wifi,
+            Some("ethernet") => Kind::Ethernet,
+            Some("cellular") => Kind::Modem,
+            Some("bluetooth") => Kind::Bluetooth,
+            _ => Kind::Generic,
+        }
+    }
+
+    fn device_type(self) -> u32 {
+        match self {
+            Kind::Wifi => DEVICE_TYPE_WIFI,
+            Kind::Ethernet => DEVICE_TYPE_ETHERNET,
+            Kind::Modem => DEVICE_TYPE_MODEM,
+            Kind::Bluetooth => DEVICE_TYPE_BT,
+            Kind::Generic => DEVICE_TYPE_GENERIC,
+        }
+    }
+
+    /// The connection type (a setting name), as `PrimaryConnectionType` and `Type` give it.
+    fn connection_type(self, vpn: bool) -> &'static str {
+        match self {
+            _ if vpn => "vpn",
+            Kind::Wifi => "802-11-wireless",
+            Kind::Ethernet => "802-3-ethernet",
+            Kind::Modem => "gsm",
+            Kind::Bluetooth => "bluetooth",
+            Kind::Generic => "generic",
+        }
+    }
+
+    /// The interface name when the host gives none: Android's usual one for the transport.
+    fn default_interface(self, vpn: bool) -> &'static str {
+        match self {
+            _ if vpn => "tun0",
+            Kind::Wifi => "wlan0",
+            Kind::Ethernet => "eth0",
+            Kind::Modem => "rmnet_data0",
+            Kind::Bluetooth => "bt-pan",
+            Kind::Generic => "android0",
+        }
+    }
+
+    /// The active connection's name, as the network menu and `nmcli` show it.
+    fn label(self, vpn: bool) -> &'static str {
+        match self {
+            _ if vpn => "Android VPN",
+            Kind::Wifi => "Android Wi-Fi",
+            Kind::Ethernet => "Android Ethernet",
+            Kind::Modem => "Android mobile data",
+            Kind::Bluetooth => "Android Bluetooth tethering",
+            Kind::Generic => "Android network",
+        }
+    }
+
+    /// A fixed UUID per kind, so the connection keeps its identity across a reconnect.
+    fn uuid(self, vpn: bool) -> &'static str {
+        match self {
+            _ if vpn => "6b2f1c3e-0d5a-4f0e-9a51-d401dc000005",
+            Kind::Wifi => "6b2f1c3e-0d5a-4f0e-9a51-d401dc000001",
+            Kind::Ethernet => "6b2f1c3e-0d5a-4f0e-9a51-d401dc000002",
+            Kind::Modem => "6b2f1c3e-0d5a-4f0e-9a51-d401dc000003",
+            Kind::Bluetooth => "6b2f1c3e-0d5a-4f0e-9a51-d401dc000004",
+            Kind::Generic => "6b2f1c3e-0d5a-4f0e-9a51-d401dc000006",
+        }
+    }
+}
+
+/// The device and active connection that stand for Android's default network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    pub kind: Kind,
+    pub vpn: bool,
+    pub interface: String,
+}
+
 /// What the manager reports for a [`Network`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ManagerState {
@@ -56,16 +171,20 @@ pub struct ManagerState {
     pub connectivity: u32,
     pub metered: u32,
     pub primary_type: String,
+    /// The device served while there is a default network.
+    pub link: Option<Link>,
 }
 
 impl Default for ManagerState {
-    /// Before the host's first line: connected, as the route-reading monitor would say.
+    /// Before the host's first line: connected, as the route-reading monitor would say, but with no
+    /// device to show.
     fn default() -> Self {
         ManagerState {
             state: STATE_CONNECTED_GLOBAL,
             connectivity: CONNECTIVITY_FULL,
             metered: METERED_UNKNOWN,
             primary_type: String::new(),
+            link: None,
         }
     }
 }
@@ -88,13 +207,23 @@ impl ManagerState {
             Some(false) => METERED_NO,
             None => METERED_UNKNOWN,
         };
-        let primary_type = match n.transport.as_deref() {
-            _ if !connected => "",
-            Some("wifi") => "802-11-wireless",
-            Some("cellular") => "gsm",
-            Some("ethernet") => "802-3-ethernet",
-            Some("bluetooth") => "bluetooth",
-            Some("vpn") => "vpn",
+        let link = connected.then(|| {
+            let vpn = n.transport.as_deref() == Some("vpn");
+            let kind = Kind::of(n.transport.as_deref());
+            let interface = n
+                .interface
+                .as_deref()
+                .filter(|i| valid_interface(i))
+                .unwrap_or(kind.default_interface(vpn))
+                .to_string();
+            Link {
+                kind,
+                vpn,
+                interface,
+            }
+        });
+        let primary_type = match (&link, n.transport.as_deref()) {
+            (Some(l), Some(_)) => l.kind.connection_type(l.vpn),
             _ => "",
         }
         .to_string();
@@ -103,18 +232,65 @@ impl ManagerState {
             connectivity,
             metered,
             primary_type,
+            link,
         }
     }
 }
 
-type Shared = Arc<Mutex<ManagerState>>;
+/// A Linux interface name: 1 to 15 bytes, no `/`, whitespace or NUL.
+fn valid_interface(name: &str) -> bool {
+    (1..16).contains(&name.len())
+        && name != "."
+        && name != ".."
+        && !name
+            .bytes()
+            .any(|b| b == b'/' || b == 0 || b.is_ascii_whitespace())
+}
+
+#[derive(Default)]
+struct Inner {
+    state: ManagerState,
+    /// Bumped each time a new device is served, so a device's path is never reused for another.
+    generation: u32,
+}
+
+type Shared = Arc<Mutex<Inner>>;
+
+fn lock(s: &Shared) -> std::sync::MutexGuard<'_, Inner> {
+    s.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 fn read(s: &Shared) -> ManagerState {
-    s.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    lock(s).state.clone()
 }
 
 fn no_path() -> OwnedObjectPath {
     OwnedObjectPath::try_from("/").unwrap()
+}
+
+fn device_path(generation: u32) -> OwnedObjectPath {
+    OwnedObjectPath::try_from(format!("{PATH}/Devices/{generation}")).unwrap()
+}
+
+fn active_path(generation: u32) -> OwnedObjectPath {
+    OwnedObjectPath::try_from(format!("{PATH}/ActiveConnection/{generation}")).unwrap()
+}
+
+/// The served device's path, if there is one.
+fn current_device(s: &Shared) -> Option<OwnedObjectPath> {
+    let i = lock(s);
+    i.state.link.as_ref().map(|_| device_path(i.generation))
+}
+
+fn current_active(s: &Shared) -> Option<OwnedObjectPath> {
+    let i = lock(s);
+    i.state.link.as_ref().map(|_| active_path(i.generation))
+}
+
+fn refused() -> zbus::fdo::Error {
+    zbus::fdo::Error::NotSupported(
+        "networks are Android's: change them in its Quick Settings".into(),
+    )
 }
 
 struct Manager {
@@ -124,11 +300,21 @@ struct Manager {
 #[zbus::interface(name = "org.freedesktop.NetworkManager")]
 impl Manager {
     fn get_devices(&self) -> Vec<OwnedObjectPath> {
-        Vec::new()
+        current_device(&self.state).into_iter().collect()
     }
 
     fn get_all_devices(&self) -> Vec<OwnedObjectPath> {
-        Vec::new()
+        current_device(&self.state).into_iter().collect()
+    }
+
+    fn get_device_by_ip_iface(&self, iface: &str) -> zbus::fdo::Result<OwnedObjectPath> {
+        let i = lock(&self.state);
+        match &i.state.link {
+            Some(l) if l.interface == iface => Ok(device_path(i.generation)),
+            _ => Err(zbus::fdo::Error::UnknownObject(format!(
+                "no device {iface}"
+            ))),
+        }
     }
 
     fn get_permissions(&self) -> std::collections::HashMap<String, String> {
@@ -138,6 +324,23 @@ impl Manager {
     /// Android checks connectivity itself; this reports what it last said.
     fn check_connectivity(&self) -> u32 {
         read(&self.state).connectivity
+    }
+
+    fn activate_connection(
+        &self,
+        _connection: OwnedObjectPath,
+        _device: OwnedObjectPath,
+        _specific: OwnedObjectPath,
+    ) -> zbus::fdo::Result<OwnedObjectPath> {
+        Err(refused())
+    }
+
+    fn deactivate_connection(&self, _active: OwnedObjectPath) -> zbus::fdo::Result<()> {
+        Err(refused())
+    }
+
+    fn enable(&self, _enable: bool) -> zbus::fdo::Result<()> {
+        Err(refused())
     }
 
     #[zbus(name = "state")]
@@ -152,24 +355,41 @@ impl Manager {
         state: u32,
     ) -> zbus::Result<()>;
 
+    #[zbus(signal)]
+    async fn device_added(
+        e: &zbus::object_server::SignalEmitter<'_>,
+        device: zbus::zvariant::ObjectPath<'_>,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn device_removed(
+        e: &zbus::object_server::SignalEmitter<'_>,
+        device: zbus::zvariant::ObjectPath<'_>,
+    ) -> zbus::Result<()>;
+
     #[zbus(property)]
     fn devices(&self) -> Vec<OwnedObjectPath> {
-        Vec::new()
+        self.get_devices()
     }
 
     #[zbus(property)]
     fn all_devices(&self) -> Vec<OwnedObjectPath> {
+        self.get_all_devices()
+    }
+
+    #[zbus(property)]
+    fn checkpoints(&self) -> Vec<OwnedObjectPath> {
         Vec::new()
     }
 
     #[zbus(property)]
     fn active_connections(&self) -> Vec<OwnedObjectPath> {
-        Vec::new()
+        current_active(&self.state).into_iter().collect()
     }
 
     #[zbus(property)]
     fn primary_connection(&self) -> OwnedObjectPath {
-        no_path()
+        current_active(&self.state).unwrap_or_else(no_path)
     }
 
     #[zbus(property)]
@@ -243,6 +463,488 @@ impl Manager {
     }
 }
 
+/// Saved connections: none, and none can be added.
+struct Settings;
+
+#[zbus::interface(name = "org.freedesktop.NetworkManager.Settings")]
+impl Settings {
+    fn list_connections(&self) -> Vec<OwnedObjectPath> {
+        Vec::new()
+    }
+
+    fn get_connection_by_uuid(&self, uuid: &str) -> zbus::fdo::Result<OwnedObjectPath> {
+        Err(zbus::fdo::Error::UnknownObject(format!(
+            "no connection {uuid}"
+        )))
+    }
+
+    fn add_connection(
+        &self,
+        _settings: std::collections::HashMap<
+            String,
+            std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+        >,
+    ) -> zbus::fdo::Result<OwnedObjectPath> {
+        Err(refused())
+    }
+
+    fn add_connection_unsaved(
+        &self,
+        _settings: std::collections::HashMap<
+            String,
+            std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+        >,
+    ) -> zbus::fdo::Result<OwnedObjectPath> {
+        Err(refused())
+    }
+
+    fn reload_connections(&self) -> bool {
+        false
+    }
+
+    fn save_hostname(&self, _hostname: &str) -> zbus::fdo::Result<()> {
+        Err(refused())
+    }
+
+    #[zbus(property)]
+    fn connections(&self) -> Vec<OwnedObjectPath> {
+        Vec::new()
+    }
+
+    #[zbus(property)]
+    fn hostname(&self) -> String {
+        std::fs::read_to_string("/proc/sys/kernel/hostname")
+            .map(|h| h.trim().to_string())
+            .unwrap_or_default()
+    }
+
+    #[zbus(property)]
+    fn can_modify(&self) -> bool {
+        false
+    }
+}
+
+/// The device for Android's default network: read-only, always activated while it is served.
+struct Device {
+    link: Link,
+    active: OwnedObjectPath,
+    state: Shared,
+}
+
+#[zbus::interface(name = "org.freedesktop.NetworkManager.Device")]
+impl Device {
+    fn disconnect(&self) -> zbus::fdo::Result<()> {
+        Err(refused())
+    }
+
+    fn delete(&self) -> zbus::fdo::Result<()> {
+        Err(refused())
+    }
+
+    #[zbus(property)]
+    fn udi(&self) -> String {
+        format!("/sys/class/net/{}", self.link.interface)
+    }
+
+    #[zbus(property)]
+    fn path(&self) -> String {
+        String::new()
+    }
+
+    #[zbus(property)]
+    fn interface(&self) -> String {
+        self.link.interface.clone()
+    }
+
+    #[zbus(property)]
+    fn ip_interface(&self) -> String {
+        self.link.interface.clone()
+    }
+
+    #[zbus(property)]
+    fn driver(&self) -> String {
+        "android".into()
+    }
+
+    #[zbus(property)]
+    fn driver_version(&self) -> String {
+        String::new()
+    }
+
+    #[zbus(property)]
+    fn firmware_version(&self) -> String {
+        String::new()
+    }
+
+    #[zbus(property)]
+    fn capabilities(&self) -> u32 {
+        0
+    }
+
+    #[zbus(property)]
+    fn state(&self) -> u32 {
+        DEVICE_STATE_ACTIVATED
+    }
+
+    #[zbus(property)]
+    fn state_reason(&self) -> (u32, u32) {
+        (DEVICE_STATE_ACTIVATED, DEVICE_STATE_REASON_NONE)
+    }
+
+    #[zbus(property)]
+    fn active_connection(&self) -> OwnedObjectPath {
+        self.active.clone()
+    }
+
+    #[zbus(property)]
+    fn ip4_config(&self) -> OwnedObjectPath {
+        no_path()
+    }
+
+    #[zbus(property)]
+    fn dhcp4_config(&self) -> OwnedObjectPath {
+        no_path()
+    }
+
+    #[zbus(property)]
+    fn ip6_config(&self) -> OwnedObjectPath {
+        no_path()
+    }
+
+    #[zbus(property)]
+    fn dhcp6_config(&self) -> OwnedObjectPath {
+        no_path()
+    }
+
+    /// Android manages it; `nmcli` shows the device as unmanaged otherwise.
+    #[zbus(property)]
+    fn managed(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    fn autoconnect(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    fn firmware_missing(&self) -> bool {
+        false
+    }
+
+    #[zbus(property)]
+    fn nm_plugin_missing(&self) -> bool {
+        false
+    }
+
+    #[zbus(property)]
+    fn device_type(&self) -> u32 {
+        self.link.kind.device_type()
+    }
+
+    #[zbus(property)]
+    fn available_connections(&self) -> Vec<OwnedObjectPath> {
+        Vec::new()
+    }
+
+    #[zbus(property)]
+    fn physical_port_id(&self) -> String {
+        String::new()
+    }
+
+    #[zbus(property)]
+    fn mtu(&self) -> u32 {
+        0
+    }
+
+    #[zbus(property)]
+    fn metered(&self) -> u32 {
+        read(&self.state).metered
+    }
+
+    #[zbus(property)]
+    fn real(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    fn ip4_connectivity(&self) -> u32 {
+        read(&self.state).connectivity
+    }
+
+    #[zbus(property)]
+    fn ip6_connectivity(&self) -> u32 {
+        read(&self.state).connectivity
+    }
+
+    #[zbus(property)]
+    fn interface_flags(&self) -> u32 {
+        // NM_DEVICE_INTERFACE_FLAG_UP | LOWER_UP | CARRIER
+        0x1 | 0x2 | 0x10000
+    }
+
+    #[zbus(property)]
+    fn hw_address(&self) -> String {
+        String::new()
+    }
+
+    #[zbus(property)]
+    fn ports(&self) -> Vec<OwnedObjectPath> {
+        Vec::new()
+    }
+}
+
+/// Wi-Fi: no access points or scans, as Android owns the radio.
+struct Wireless;
+
+#[zbus::interface(name = "org.freedesktop.NetworkManager.Device.Wireless")]
+impl Wireless {
+    fn get_access_points(&self) -> Vec<OwnedObjectPath> {
+        Vec::new()
+    }
+
+    fn get_all_access_points(&self) -> Vec<OwnedObjectPath> {
+        Vec::new()
+    }
+
+    fn request_scan(
+        &self,
+        _options: std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+    ) -> zbus::fdo::Result<()> {
+        Err(refused())
+    }
+
+    #[zbus(property)]
+    fn hw_address(&self) -> String {
+        String::new()
+    }
+
+    #[zbus(property)]
+    fn perm_hw_address(&self) -> String {
+        String::new()
+    }
+
+    #[zbus(property)]
+    fn mode(&self) -> u32 {
+        WIFI_MODE_INFRA
+    }
+
+    #[zbus(property)]
+    fn bitrate(&self) -> u32 {
+        0
+    }
+
+    #[zbus(property)]
+    fn access_points(&self) -> Vec<OwnedObjectPath> {
+        Vec::new()
+    }
+
+    #[zbus(property)]
+    fn active_access_point(&self) -> OwnedObjectPath {
+        no_path()
+    }
+
+    #[zbus(property)]
+    fn wireless_capabilities(&self) -> u32 {
+        0
+    }
+
+    #[zbus(property)]
+    fn last_scan(&self) -> i64 {
+        -1
+    }
+}
+
+struct Wired;
+
+#[zbus::interface(name = "org.freedesktop.NetworkManager.Device.Wired")]
+impl Wired {
+    #[zbus(property)]
+    fn hw_address(&self) -> String {
+        String::new()
+    }
+
+    #[zbus(property)]
+    fn perm_hw_address(&self) -> String {
+        String::new()
+    }
+
+    #[zbus(property)]
+    fn speed(&self) -> u32 {
+        0
+    }
+
+    #[zbus(property)]
+    fn s390_subchannels(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    #[zbus(property)]
+    fn carrier(&self) -> bool {
+        true
+    }
+}
+
+struct Modem;
+
+#[zbus::interface(name = "org.freedesktop.NetworkManager.Device.Modem")]
+impl Modem {
+    #[zbus(property)]
+    fn modem_capabilities(&self) -> u32 {
+        MODEM_CAPABILITY_GSM_UMTS | MODEM_CAPABILITY_LTE
+    }
+
+    #[zbus(property)]
+    fn current_capabilities(&self) -> u32 {
+        MODEM_CAPABILITY_GSM_UMTS | MODEM_CAPABILITY_LTE
+    }
+
+    #[zbus(property)]
+    fn device_id(&self) -> String {
+        String::new()
+    }
+
+    #[zbus(property)]
+    fn operator_code(&self) -> String {
+        String::new()
+    }
+
+    #[zbus(property)]
+    fn apn(&self) -> String {
+        String::new()
+    }
+}
+
+struct Bluetooth;
+
+#[zbus::interface(name = "org.freedesktop.NetworkManager.Device.Bluetooth")]
+impl Bluetooth {
+    #[zbus(property)]
+    fn hw_address(&self) -> String {
+        String::new()
+    }
+
+    #[zbus(property)]
+    fn name(&self) -> String {
+        String::new()
+    }
+
+    #[zbus(property)]
+    fn bt_capabilities(&self) -> u32 {
+        BT_CAPABILITY_NAP
+    }
+}
+
+struct Generic;
+
+#[zbus::interface(name = "org.freedesktop.NetworkManager.Device.Generic")]
+impl Generic {
+    #[zbus(property)]
+    fn hw_address(&self) -> String {
+        String::new()
+    }
+
+    #[zbus(property)]
+    fn type_description(&self) -> String {
+        "android".into()
+    }
+}
+
+/// The active connection on the device: always activated and the default route.
+struct Active {
+    link: Link,
+    device: OwnedObjectPath,
+}
+
+#[zbus::interface(name = "org.freedesktop.NetworkManager.Connection.Active")]
+impl Active {
+    /// No saved connection stands behind it.
+    #[zbus(property)]
+    fn connection(&self) -> OwnedObjectPath {
+        no_path()
+    }
+
+    #[zbus(property)]
+    fn specific_object(&self) -> OwnedObjectPath {
+        no_path()
+    }
+
+    #[zbus(property)]
+    fn id(&self) -> String {
+        self.link.kind.label(self.link.vpn).into()
+    }
+
+    #[zbus(property)]
+    fn uuid(&self) -> String {
+        self.link.kind.uuid(self.link.vpn).into()
+    }
+
+    #[zbus(property, name = "Type")]
+    fn kind(&self) -> String {
+        self.link.kind.connection_type(self.link.vpn).into()
+    }
+
+    #[zbus(property)]
+    fn devices(&self) -> Vec<OwnedObjectPath> {
+        vec![self.device.clone()]
+    }
+
+    #[zbus(property)]
+    fn state(&self) -> u32 {
+        ACTIVE_STATE_ACTIVATED
+    }
+
+    #[zbus(property)]
+    fn state_flags(&self) -> u32 {
+        ACTIVATION_FLAGS_READY
+    }
+
+    #[zbus(property)]
+    fn default(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    fn default6(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    fn ip4_config(&self) -> OwnedObjectPath {
+        no_path()
+    }
+
+    #[zbus(property)]
+    fn dhcp4_config(&self) -> OwnedObjectPath {
+        no_path()
+    }
+
+    #[zbus(property)]
+    fn ip6_config(&self) -> OwnedObjectPath {
+        no_path()
+    }
+
+    #[zbus(property)]
+    fn dhcp6_config(&self) -> OwnedObjectPath {
+        no_path()
+    }
+
+    #[zbus(property)]
+    fn vpn(&self) -> bool {
+        false
+    }
+
+    #[zbus(property)]
+    fn controller(&self) -> OwnedObjectPath {
+        no_path()
+    }
+
+    #[zbus(property)]
+    fn master(&self) -> OwnedObjectPath {
+        no_path()
+    }
+}
+
 /// The served manager. Keep it to keep serving.
 pub struct Server {
     conn: zbus::blocking::Connection,
@@ -253,15 +955,21 @@ impl Server {
     /// Serves on `conn` (the container's system bus). Fails if a real NetworkManager owns the name.
     pub fn serve(conn: zbus::blocking::Connection) -> Result<Server> {
         let ctx = |e: zbus::Error| Error::internal(format!("system bus: {e}"));
-        let state: Shared = Arc::new(Mutex::new(ManagerState::default()));
-        conn.object_server()
-            .at(
-                PATH,
-                Manager {
-                    state: state.clone(),
-                },
-            )
-            .map_err(ctx)?;
+        let state: Shared = Arc::new(Mutex::new(Inner::default()));
+        {
+            let server = conn.object_server();
+            server
+                .at(
+                    PATH,
+                    Manager {
+                        state: state.clone(),
+                    },
+                )
+                .map_err(ctx)?;
+            server.at(SETTINGS_PATH, Settings).map_err(ctx)?;
+            // After the objects, so one InterfacesAdded per object goes out, before the name is ours.
+            server.at(ROOT, zbus::fdo::ObjectManager).map_err(ctx)?;
+        }
         use zbus::fdo::RequestNameFlags as F;
         match conn.request_name_with_flags(NAME, F::DoNotQueue.into()) {
             Ok(zbus::fdo::RequestNameReply::PrimaryOwner) => {}
@@ -276,24 +984,50 @@ impl Server {
         Ok(Server { conn, state })
     }
 
-    /// Takes the host's network state, announcing what changed.
+    /// Takes the host's network state, announcing what changed. A new or lost default network
+    /// replaces the device and active connection; their objects come before the manager names them,
+    /// and go after it stops.
     pub fn set(&self, n: &Network) -> Result<()> {
         let new = ManagerState::from_network(n);
-        let old = {
-            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::replace(&mut *s, new.clone())
+        let (old, old_gen, new_gen) = {
+            let mut i = lock(&self.state);
+            if i.state == new {
+                return Ok(());
+            }
+            let old_gen = i.generation;
+            if new.link.is_some() && new.link != i.state.link {
+                i.generation += 1;
+            }
+            let new_gen = i.generation;
+            (
+                std::mem::replace(&mut i.state, new.clone()),
+                old_gen,
+                new_gen,
+            )
         };
-        if old == new {
-            return Ok(());
-        }
         let ctx = |e: zbus::Error| Error::internal(format!("system bus: {e}"));
-        let m = self
-            .conn
-            .object_server()
-            .interface::<_, Manager>(PATH)
-            .map_err(ctx)?;
+        let server = self.conn.object_server();
+        let relinked = old.link != new.link;
+        if relinked {
+            if let Some(link) = &new.link {
+                add_link(&server, new_gen, link, &self.state).map_err(ctx)?;
+            }
+        }
+        let m = server.interface::<_, Manager>(PATH).map_err(ctx)?;
         let (g, e) = (m.get(), m.signal_emitter());
         zbus::block_on(async {
+            if relinked {
+                if old.link.is_some() {
+                    Manager::device_removed(e, device_path(old_gen).as_ref()).await?;
+                }
+                if new.link.is_some() {
+                    Manager::device_added(e, device_path(new_gen).as_ref()).await?;
+                }
+                g.devices_changed(e).await?;
+                g.all_devices_changed(e).await?;
+                g.active_connections_changed(e).await?;
+                g.primary_connection_changed(e).await?;
+            }
             if old.state != new.state {
                 g.state_changed(e).await?;
                 Manager::state_signal(e, new.state).await?;
@@ -309,8 +1043,84 @@ impl Server {
             }
             Ok::<_, zbus::Error>(())
         })
-        .map_err(ctx)
+        .map_err(ctx)?;
+        if relinked {
+            if let Some(link) = &old.link {
+                remove_link(&server, old_gen, link.kind).map_err(ctx)?;
+            }
+        } else if new.link.is_some()
+            && (old.metered != new.metered || old.connectivity != new.connectivity)
+        {
+            let d = server
+                .interface::<_, Device>(device_path(new_gen))
+                .map_err(ctx)?;
+            let (g, e) = (d.get(), d.signal_emitter());
+            zbus::block_on(async {
+                if old.metered != new.metered {
+                    g.metered_changed(e).await?;
+                }
+                if old.connectivity != new.connectivity {
+                    g.ip4_connectivity_changed(e).await?;
+                    g.ip6_connectivity_changed(e).await?;
+                }
+                Ok::<_, zbus::Error>(())
+            })
+            .map_err(ctx)?;
+        }
+        Ok(())
     }
+}
+
+/// Serves the device and active connection for `link`. The device's own interface goes first, so
+/// libnm sees the right kind of device from the first `InterfacesAdded`.
+fn add_link(
+    server: &zbus::blocking::ObjectServer,
+    generation: u32,
+    link: &Link,
+    state: &Shared,
+) -> zbus::Result<()> {
+    let (device, active) = (device_path(generation), active_path(generation));
+    match link.kind {
+        Kind::Wifi => server.at(&device, Wireless)?,
+        Kind::Ethernet => server.at(&device, Wired)?,
+        Kind::Modem => server.at(&device, Modem)?,
+        Kind::Bluetooth => server.at(&device, Bluetooth)?,
+        Kind::Generic => server.at(&device, Generic)?,
+    };
+    server.at(
+        &device,
+        Device {
+            link: link.clone(),
+            active: active.clone(),
+            state: state.clone(),
+        },
+    )?;
+    server.at(
+        &active,
+        Active {
+            link: link.clone(),
+            device,
+        },
+    )?;
+    Ok(())
+}
+
+fn remove_link(
+    server: &zbus::blocking::ObjectServer,
+    generation: u32,
+    kind: Kind,
+) -> zbus::Result<()> {
+    let (device, active) = (device_path(generation), active_path(generation));
+    server.remove::<Active, _>(&active)?;
+    server.remove::<Device, _>(&device)?;
+    match kind {
+        Kind::Wifi => server.remove::<Wireless, _>(&device)?,
+        Kind::Ethernet => server.remove::<Wired, _>(&device)?,
+        Kind::Modem => server.remove::<Modem, _>(&device)?,
+        Kind::Bluetooth => server.remove::<Bluetooth, _>(&device)?,
+        Kind::Generic => server.remove::<Generic, _>(&device)?,
+    };
+    Ok(())
 }
 
 #[cfg(test)]
@@ -325,6 +1135,7 @@ mod tests {
             portal: Some(false),
             metered: Some(metered),
             transport: Some(transport.into()),
+            interface: None,
         }
     }
 
@@ -365,6 +1176,43 @@ mod tests {
             ..Default::default()
         });
         assert_eq!((s.state, s.connectivity, s.metered), (70, 4, 0));
+    }
+
+    #[test]
+    fn devices_follow_the_transport_and_interface() {
+        let n: Network = serde_json::from_str(
+            r#"{"connected":true,"validated":true,"metered":true,"transport":"cellular","interface":"rmnet_data2"}"#,
+        )
+        .unwrap();
+        let link = ManagerState::from_network(&n).link.unwrap();
+        assert_eq!(
+            (link.kind, link.interface.as_str()),
+            (Kind::Modem, "rmnet_data2")
+        );
+        // A bad or missing name takes the transport's usual one.
+        let mut n = net(true, false, "wifi");
+        n.interface = Some("../etc".into());
+        assert_eq!(
+            ManagerState::from_network(&n).link.unwrap().interface,
+            "wlan0"
+        );
+        let link = ManagerState::from_network(&net(true, false, "vpn"))
+            .link
+            .unwrap();
+        assert_eq!(
+            (link.kind, link.vpn, link.interface.as_str()),
+            (Kind::Generic, true, "tun0")
+        );
+        // No transport named: a generic device, and no primary type.
+        let s = ManagerState::from_network(&Network {
+            connected: Some(true),
+            ..Default::default()
+        });
+        assert_eq!(
+            (s.link.unwrap().kind, s.primary_type.as_str()),
+            (Kind::Generic, "")
+        );
+        assert!(ManagerState::default().link.is_none());
     }
 
     fn private_bus() -> Option<(std::process::Child, String)> {
@@ -431,6 +1279,201 @@ mod tests {
         assert_eq!(r.body().deserialize::<u32>().unwrap(), 20);
 
         assert!(Server::serve(connect()).is_err(), "the name is taken");
+        drop(server);
+        let _ = daemon.kill();
+        let _ = daemon.wait();
+    }
+    fn managed(conn: &zbus::blocking::Connection) -> zbus::fdo::ManagedObjects {
+        conn.call_method(
+            Some(NAME),
+            ROOT,
+            Some("org.freedesktop.DBus.ObjectManager"),
+            "GetManagedObjects",
+            &(),
+        )
+        .unwrap()
+        .body()
+        .deserialize()
+        .unwrap()
+    }
+
+    fn has(objects: &zbus::fdo::ManagedObjects, path: &str, iface: &str) -> bool {
+        objects
+            .iter()
+            .any(|(p, i)| p.as_str() == path && i.keys().any(|k| k.as_str() == iface))
+    }
+
+    /// On a private bus: the object tree has the manager and settings, a device and active connection
+    /// while there is a network, and a new device when the network changes.
+    #[test]
+    fn serves_an_object_tree_on_a_bus() {
+        let Some((mut daemon, addr)) = private_bus() else {
+            eprintln!("skipped: no dbus-daemon");
+            return;
+        };
+        let connect = || {
+            zbus::blocking::connection::Builder::address(addr.as_str())
+                .unwrap()
+                .build()
+                .unwrap()
+        };
+        let server = Server::serve(connect()).unwrap();
+        let client = connect();
+        let o = managed(&client);
+        assert!(has(&o, PATH, NAME));
+        assert!(has(
+            &o,
+            SETTINGS_PATH,
+            "org.freedesktop.NetworkManager.Settings"
+        ));
+        assert!(!o.keys().any(|p| p.as_str().contains("/Devices/")));
+
+        let mut wifi = net(true, false, "wifi");
+        wifi.interface = Some("wlan1".into());
+        server.set(&wifi).unwrap();
+        let o = managed(&client);
+        let dev = "/org/freedesktop/NetworkManager/Devices/1";
+        assert!(has(&o, dev, "org.freedesktop.NetworkManager.Device"));
+        assert!(has(
+            &o,
+            dev,
+            "org.freedesktop.NetworkManager.Device.Wireless"
+        ));
+        assert!(has(
+            &o,
+            "/org/freedesktop/NetworkManager/ActiveConnection/1",
+            "org.freedesktop.NetworkManager.Connection.Active"
+        ));
+        let primary = get(&client, "PrimaryConnection");
+        assert_eq!(
+            OwnedObjectPath::try_from(primary).unwrap().as_str(),
+            "/org/freedesktop/NetworkManager/ActiveConnection/1"
+        );
+        let r = client
+            .call_method(
+                Some(NAME),
+                PATH,
+                Some(NAME),
+                "GetDeviceByIpIface",
+                &("wlan1",),
+            )
+            .unwrap();
+        assert_eq!(
+            r.body().deserialize::<OwnedObjectPath>().unwrap().as_str(),
+            dev
+        );
+
+        // Only metered changes: the same device stays.
+        let mut metered = wifi.clone();
+        metered.metered = Some(true);
+        server.set(&metered).unwrap();
+        assert!(has(
+            &managed(&client),
+            dev,
+            "org.freedesktop.NetworkManager.Device"
+        ));
+
+        // Mobile data: a new modem device takes its place.
+        server.set(&net(true, true, "cellular")).unwrap();
+        let o = managed(&client);
+        assert!(!o.keys().any(|p| p.as_str() == dev));
+        assert!(has(
+            &o,
+            "/org/freedesktop/NetworkManager/Devices/2",
+            "org.freedesktop.NetworkManager.Device.Modem"
+        ));
+
+        // No network: no device.
+        server
+            .set(&Network {
+                connected: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        let o = managed(&client);
+        assert!(!o.keys().any(|p| p.as_str().contains("/Devices/")));
+        assert!(!o.keys().any(|p| p.as_str().contains("/ActiveConnection/")));
+        assert_eq!(
+            OwnedObjectPath::try_from(get(&client, "PrimaryConnection"))
+                .unwrap()
+                .as_str(),
+            "/"
+        );
+
+        drop(server);
+        let _ = daemon.kill();
+        let _ = daemon.wait();
+    }
+
+    /// libnm's own view, through `nmcli`, where it is installed.
+    #[test]
+    fn nmcli_sees_android_networks() {
+        let nmcli = |addr: &str, args: &[&str]| {
+            std::process::Command::new("nmcli")
+                .args(args)
+                .env("DBUS_SYSTEM_BUS_ADDRESS", addr)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        };
+        let Some((mut daemon, addr)) = private_bus() else {
+            eprintln!("skipped: no dbus-daemon");
+            return;
+        };
+        if std::process::Command::new("nmcli")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipped: no nmcli");
+            let _ = daemon.kill();
+            let _ = daemon.wait();
+            return;
+        }
+        let conn = zbus::blocking::connection::Builder::address(addr.as_str())
+            .unwrap()
+            .build()
+            .unwrap();
+        let server = Server::serve(conn).unwrap();
+        let mut wifi = net(true, true, "wifi");
+        wifi.interface = Some("wlan0".into());
+        server.set(&wifi).unwrap();
+
+        let general = nmcli(
+            &addr,
+            &["-t", "-f", "RUNNING,STATE,CONNECTIVITY", "general"],
+        );
+        assert_eq!(
+            general.as_deref().map(str::trim),
+            Some("running:connected:full")
+        );
+        let devices = nmcli(
+            &addr,
+            &["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device"],
+        );
+        assert_eq!(
+            devices.as_deref().map(str::trim),
+            Some("wlan0:wifi:connected:Android Wi-Fi")
+        );
+        let active = nmcli(
+            &addr,
+            &[
+                "-t",
+                "-f",
+                "NAME,TYPE,DEVICE",
+                "connection",
+                "show",
+                "--active",
+            ],
+        );
+        assert_eq!(
+            active.as_deref().map(str::trim),
+            Some("Android Wi-Fi:802-11-wireless:wlan0")
+        );
+        // Nothing to change from the guest.
+        assert!(nmcli(&addr, &["device", "disconnect", "wlan0"]).is_none());
+
         drop(server);
         let _ = daemon.kill();
         let _ = daemon.wait();
