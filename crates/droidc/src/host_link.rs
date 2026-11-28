@@ -11,8 +11,9 @@
 //!   `open-uri` for a link the desktop opened (served on the session bus as `dev.droidc.HostLink1`,
 //!   see [`crate::open`]), and `keep-awake` while a desktop app holds an idle inhibitor
 //!   (see [`crate::awake`]). From the host, `screen-lock` leaves locking and blanking to Android, and
-//!   `battery` feeds the UPower stand-in on the system bus (see [`crate::upower`]), and `network`
-//!   the NetworkManager connectivity stand-in beside it (see [`crate::network`]).
+//!   `battery` feeds the UPower stand-in on the system bus (see [`crate::upower`]), `power-save` the
+//!   power-profiles-daemon stand-in (see [`crate::power_profiles`]), and `network` the
+//!   `NetworkManager` connectivity stand-in beside them (see [`crate::network`]).
 //! - **notifications:** `notify` shows (or updates) a guest notification on the host and
 //!   `close-notification` withdraws one; from the host, `notification-action` runs a mirrored
 //!   notification's button (or its default action, with no `action`), passing typed `text` to a reply,
@@ -87,6 +88,11 @@ pub enum HostMsg {
     },
     /// Android's battery, served to GNOME as UPower (see [`crate::upower`]).
     Battery(crate::upower::Battery),
+    /// Android's battery saver, served to GNOME as power-profiles-daemon's `power-saver` profile
+    /// (see [`crate::power_profiles`]).
+    PowerSave {
+        on: bool,
+    },
     /// Android's default network, served to GLib's network monitor as NetworkManager
     /// (see [`crate::network`]).
     Network(crate::network::Network),
@@ -391,6 +397,8 @@ pub struct Link {
     pub settings: Settings,
     /// The UPower stand-in, when there is a system bus to serve it on.
     pub upower: Option<crate::upower::Server>,
+    /// The power-profiles-daemon stand-in, likewise.
+    pub power_profiles: Option<crate::power_profiles::Server>,
     /// The NetworkManager stand-in, likewise.
     pub network: Option<crate::network::Server>,
     /// The notification mirror, once it runs.
@@ -406,6 +414,7 @@ impl Link {
         Link {
             settings,
             upower: None,
+            power_profiles: None,
             network: None,
             notifications: None,
             clients: None,
@@ -454,6 +463,11 @@ impl Link {
             Ok(HostMsg::Battery(b)) => {
                 if let Some(Err(e)) = self.upower.as_ref().map(|u| u.set(&b)) {
                     eprintln!("host-link: warn: battery: {e}");
+                }
+            }
+            Ok(HostMsg::PowerSave { on }) => {
+                if let Some(p) = &self.power_profiles {
+                    p.set(on);
                 }
             }
             Ok(HostMsg::Network(n)) => {
@@ -610,18 +624,21 @@ pub fn run() -> Result<i32> {
         }
     };
 
-    // Battery and network: UPower and NetworkManager on the container's system bus, unless the real
-    // services are there.
+    // Battery, power mode and network: UPower, power-profiles-daemon and NetworkManager on the
+    // container's system bus, unless the real services are there.
     match system_bus() {
         Ok(conn) => {
             link.upower = crate::upower::Server::serve(conn.clone())
                 .map_err(|e| eprintln!("host-link: warn: battery: {e}"))
                 .ok();
+            link.power_profiles = crate::power_profiles::Server::serve(conn.clone())
+                .map_err(|e| eprintln!("host-link: warn: power mode: {e}"))
+                .ok();
             link.network = crate::network::Server::serve(conn)
                 .map_err(|e| eprintln!("host-link: warn: network: {e}"))
                 .ok();
         }
-        Err(e) => eprintln!("host-link: warn: battery and network: {e}"),
+        Err(e) => eprintln!("host-link: warn: battery, power mode and network: {e}"),
     }
 
     // Guest commands (`droidc adb`): requests on a socket in /run, answers routed back by id.
@@ -735,6 +752,14 @@ mod tests {
                 (INTERFACE, "text-scaling-factor", "3.00".into()),
             ]
         );
+    }
+
+    #[test]
+    fn power_save_lines_parse() {
+        let m: HostMsg = serde_json::from_str(r#"{"kind":"power-save","on":true}"#).unwrap();
+        assert!(matches!(m, HostMsg::PowerSave { on: true }), "{m:?}");
+        // No stand-in served: the line is taken and dropped.
+        Link::new(Settings::new("true")).handle_line(r#"{"kind":"power-save","on":false}"#);
     }
 
     #[test]

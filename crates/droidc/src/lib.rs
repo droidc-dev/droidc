@@ -37,6 +37,7 @@ pub mod open;
 pub mod ownership;
 pub mod platform;
 pub mod polkit;
+pub mod power_profiles;
 pub mod record;
 pub mod registry;
 pub mod session;
