@@ -11,6 +11,7 @@ pub mod adb;
 pub mod apps;
 pub mod audio;
 pub mod awake;
+pub mod boot;
 pub mod bridge;
 pub mod bwrap;
 pub mod cgroups;
