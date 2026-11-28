@@ -1137,6 +1137,11 @@ pub fn supervise_with(cmd: &[String], opts: &Opts) -> Result<i32> {
     become_subreaper();
     let dir = runtime_dir()?;
     std::env::set_var("XDG_RUNTIME_DIR", &dir);
+    // Links from terminals (sign-in flows, `xdg-open` outside the desktop) go to Android.
+    let shim = std::path::Path::new(crate::open::SHIM).exists();
+    if let Some(b) = crate::open::browser(std::env::var_os("BROWSER").as_deref(), shim) {
+        std::env::set_var("BROWSER", b);
+    }
     // Before anything is started (and before any thread): every child inherits it, the
     // container's user services included when this supervisor is the one that starts them.
     preload_shims();
