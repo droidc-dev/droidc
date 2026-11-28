@@ -386,3 +386,201 @@ fn droidc_adb_says_why_without_a_link() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("can't reach Selkie"), "{err}");
 }
+
+/// Calls the FileChooser backend as xdg-desktop-portal does, on its own thread: the call returns
+/// only once the host answers.
+fn call_chooser(
+    address: &str,
+    method: &'static str,
+    handle: &'static str,
+    options: std::collections::HashMap<&'static str, zbus::zvariant::Value<'static>>,
+) -> std::thread::JoinHandle<(
+    u32,
+    std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+)> {
+    let address = address.to_string();
+    std::thread::spawn(move || {
+        let conn = zbus::blocking::connection::Builder::address(address.as_str())
+            .unwrap()
+            .build()
+            .unwrap();
+        let handle = zbus::zvariant::ObjectPath::try_from(handle).unwrap();
+        let reply = conn
+            .call_method(
+                Some("org.freedesktop.impl.portal.desktop.droidc"),
+                "/org/freedesktop/portal/desktop",
+                Some("org.freedesktop.impl.portal.FileChooser"),
+                method,
+                &(handle, "org.example.App", "", "Pick", options),
+            )
+            .unwrap();
+        reply.body().deserialize().unwrap()
+    })
+}
+
+#[test]
+fn open_and_save_dialogs_go_to_androids_picker() {
+    use zbus::zvariant::Value;
+    let Some(bus) = Bus::start() else {
+        eprintln!("skipped: no dbus-daemon");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let files = dir.path().join("run/droidc-files");
+    let mut link = Command::new(env!("CARGO_BIN_EXE_droidc"))
+        .arg("host-link")
+        .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
+        .env_remove("DBUS_SYSTEM_BUS_ADDRESS")
+        .env("HOME", dir.path())
+        .env("XDG_DATA_HOME", dir.path().join("data"))
+        .env("XDG_CONFIG_HOME", dir.path().join("config"))
+        .env("XDG_CURRENT_DESKTOP", "GNOME")
+        .env("DROIDC_FILES_DIR", &files)
+        .env("DROIDC_HOST_LINK_SOCKET", dir.path().join("link.sock"))
+        .env("DROIDC_GSETTINGS", "/bin/true")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(link.stdout.take().unwrap());
+    let mut answer = |line: String| {
+        let stdin = link.stdin.as_mut().unwrap();
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+    };
+    /// The next line of `kind`, skipping others (keep-awake, notifications).
+    fn next_of(out: &mut impl BufRead, kind: &str) -> serde_json::Value {
+        loop {
+            let v = next_json(out);
+            if v["kind"] == kind {
+                return v;
+            }
+        }
+    }
+    assert_eq!(next_of(&mut out, "ready")["kind"], "ready");
+
+    // Registered the XDG way.
+    let portal = dir
+        .path()
+        .join("data/xdg-desktop-portal/portals/droidc.portal");
+    assert!(std::fs::read_to_string(portal)
+        .unwrap()
+        .contains("Interfaces=org.freedesktop.impl.portal.FileChooser;"));
+
+    // Open two files with an image filter.
+    let filters: Vec<(&str, Vec<(u32, &str)>)> =
+        vec![("Images", vec![(0, "*.png"), (1, "image/png")])];
+    let opts = std::collections::HashMap::from([
+        ("multiple", Value::from(true)),
+        ("filters", Value::from(filters)),
+    ]);
+    let call = call_chooser(
+        &bus.address,
+        "OpenFile",
+        "/org/freedesktop/portal/desktop/request/1_1/a",
+        opts,
+    );
+    let req = next_of(&mut out, "file-chooser");
+    assert_eq!(req["mode"], "open");
+    assert_eq!(req["multiple"], true);
+    assert_eq!(req["filters"][0]["mime_types"][0], "image/png");
+    let pick = std::path::PathBuf::from(req["dir"].as_str().unwrap());
+    assert!(pick.starts_with(&files) && pick.is_dir(), "{pick:?}");
+    std::fs::write(pick.join("a b.png"), b"png").unwrap();
+    std::fs::write(pick.join("c.png"), b"png").unwrap();
+    answer(format!(
+        r#"{{"kind":"file-chooser-result","id":{},"files":[{:?},{:?}]}}"#,
+        req["id"],
+        pick.join("a b.png").to_str().unwrap(),
+        pick.join("c.png").to_str().unwrap()
+    ));
+    let (response, results) = call.join().unwrap();
+    assert_eq!(response, 0);
+    let uris = <Vec<String>>::try_from(results["uris"].try_clone().unwrap()).unwrap();
+    assert_eq!(uris.len(), 2);
+    assert!(
+        uris[0].starts_with("file://") && uris[0].ends_with("/a%20b.png"),
+        "{uris:?}"
+    );
+
+    // A path outside the request's directory is refused.
+    let call = call_chooser(
+        &bus.address,
+        "OpenFile",
+        "/org/freedesktop/portal/desktop/request/1_1/b",
+        Default::default(),
+    );
+    let req = next_of(&mut out, "file-chooser");
+    answer(format!(
+        r#"{{"kind":"file-chooser-result","id":{},"files":["/etc/passwd"]}}"#,
+        req["id"]
+    ));
+    assert_eq!(call.join().unwrap().0, 2);
+
+    // Cancelled on Android.
+    let call = call_chooser(
+        &bus.address,
+        "OpenFile",
+        "/org/freedesktop/portal/desktop/request/1_1/c",
+        Default::default(),
+    );
+    let req = next_of(&mut out, "file-chooser");
+    answer(format!(
+        r#"{{"kind":"file-chooser-result","id":{},"cancelled":true}}"#,
+        req["id"]
+    ));
+    assert_eq!(call.join().unwrap().0, 1);
+
+    // The app gives up: the frontend closes the request, and a late answer is dropped.
+    let handle = "/org/freedesktop/portal/desktop/request/1_1/e";
+    let call = call_chooser(&bus.address, "OpenFile", handle, Default::default());
+    let req = next_of(&mut out, "file-chooser");
+    let closer = zbus::blocking::connection::Builder::address(bus.address.as_str())
+        .unwrap()
+        .build()
+        .unwrap();
+    closer
+        .call_method(
+            Some("org.freedesktop.impl.portal.desktop.droidc"),
+            handle,
+            Some("org.freedesktop.impl.portal.Request"),
+            "Close",
+            &(),
+        )
+        .unwrap();
+    assert_eq!(call.join().unwrap().0, 2);
+    answer(format!(
+        r#"{{"kind":"file-chooser-result","id":{},"cancelled":true}}"#,
+        req["id"]
+    ));
+
+    // Save: the host names the file; each finished write is reported.
+    let opts = std::collections::HashMap::from([("current_name", Value::from("notes.txt"))]);
+    let call = call_chooser(
+        &bus.address,
+        "SaveFile",
+        "/org/freedesktop/portal/desktop/request/1_1/d",
+        opts,
+    );
+    let req = next_of(&mut out, "file-chooser");
+    assert_eq!(req["mode"], "save");
+    assert_eq!(req["current_name"], "notes.txt");
+    let target = std::path::PathBuf::from(req["dir"].as_str().unwrap()).join("notes.txt");
+    answer(format!(
+        r#"{{"kind":"file-chooser-result","id":{},"files":[{:?}]}}"#,
+        req["id"],
+        target.to_str().unwrap()
+    ));
+    let (response, results) = call.join().unwrap();
+    assert_eq!(response, 0);
+    let uris = <Vec<String>>::try_from(results["uris"].try_clone().unwrap()).unwrap();
+    assert!(uris[0].ends_with("/notes.txt"));
+    std::fs::write(&target, b"hello").unwrap();
+    let saved = next_of(&mut out, "file-saved");
+    assert_eq!(saved["id"], req["id"]);
+    assert_eq!(saved["path"], target.to_str().unwrap());
+
+    drop(link.stdin.take());
+    assert!(link.wait().unwrap().success());
+}

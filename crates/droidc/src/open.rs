@@ -97,7 +97,7 @@ pub fn open(uri: &str) -> Result<()> {
 }
 
 /// `$XDG_DATA_HOME` and `$XDG_CONFIG_HOME`, with their defaults under `$HOME`.
-fn xdg_dirs() -> Option<(PathBuf, PathBuf)> {
+pub(crate) fn xdg_dirs() -> Option<(PathBuf, PathBuf)> {
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from);

@@ -52,7 +52,7 @@ Value for effort, cheapest first. "Code" names where it would attach in the curr
 | 6 | **Network state** | `ConnectivityManager` | `droidc host-link` serves the `org.freedesktop.NetworkManager` manager object on the container's system bus (`Connectivity`, `Metered`, `State`, `PrimaryConnectionType`), fed by the host's `network` lines, so GLib's network monitor, and the NetworkMonitor portal behind it, sees Android's captive portals, lost connections and metered networks (**done**); not served: devices and connections, so gnome-shell's network menu stays hidden and Android's Quick Settings stay in charge | `network.rs` |
 | 7 | **Memory pressure** | `onTrimMemory`, lmkd | `org.freedesktop.LowMemoryMonitor` (GNOME and portals watch it) fed by trim events; Android's own kill policy is the real limit | B |
 | 8 | **Notifications** | `NotificationManager` (and through it Wear OS) | `droidc host-link` watches the bus as a monitor (the shell owns both names) and reports `org.freedesktop.Notifications` and `org.gtk.Notifications` (GNotification, portal) calls as `notify`/`close-notification`; taps and replies on `GNotification` buttons go back to the app (**done**) | `notifications.rs` |
-| 9 | **File chooser** | storage access framework | `FileChooser` portal returning fds; `xdg-user-dirs` bound to shared storage (Selkie) | C |
+| 9 | **File chooser** | storage access framework | `droidc host-link` serves `org.freedesktop.impl.portal.FileChooser` as `org.freedesktop.impl.portal.desktop.droidc`, registered through `$XDG_DATA_HOME/xdg-desktop-portal/portals/droidc.portal` and a `FileChooser=droidc` line in the user's `portals.conf`; Open and Save dialogs become `file-chooser` lines, the host copies picks into `/run/droidc-files/<id>`, and saved files are copied back after each write (**open and save done**); still open: folders, `SaveFiles`, a document portal that works without FUSE so Flatpak sandboxes see the picks, and `xdg-user-dirs` bound to shared storage (Selkie) | `file_chooser.rs`, C |
 | 10 | **Brightness, sensors, location, haptics** | `SensorManager`, `LocationManager`, `Vibrator` | `login1` `SetBrightness` (refused today), `iio-sensor-proxy` (auto-rotate, ambient light), GeoClue (Weather, Maps, automatic time zone), `feedbackd` | B |
 | 11 | **App launcher** | launcher shortcuts | `droidc apps --json`: read the deployment's `.desktop` files (name, icon path, categories, `NoDisplay`) with no guest process, so Selkie can list and launch guest apps | new, host side |
 | 12 | **Media controls** | `MediaSession` (lock screen, shade, headset buttons; later Android Auto) | `droidc media`: watch the guest's MPRIS players on its session bus, JSON lines out, `play-pause <player>` and the like in (**done**) | `media.rs` |
@@ -89,6 +89,13 @@ the host already owns the process, so there is no peer to check and nothing to l
 - Guest to host also: `notify` (`key`, `app_id`, `app_name`, `title`, `body`, `icon` as `names` or a guest
   `path`, `priority`, `category`, `actions` with `id`, `label` and `reply`) and `close-notification`
   (`key`) as the guest's notifications come and go.
+- Guest to host also: `file-chooser` (`id`, `mode` as `open` or `save`, `title`, `multiple`, `filters`
+  with `name`, `patterns` and `mime_types`, `current_name` to save, and `dir`, a new directory under
+  `/run/droidc-files`, or `DROIDC_FILES_DIR`) for each Open or Save dialog. The host answers with one
+  `file-chooser-result` (`id`, then `files`, paths directly in `dir`, or `cancelled: true`, or `error`).
+  For a save, the host may leave the empty file to droidc; `file-saved` (`id`, `path`) follows each
+  finished write to it, for the host to copy back to the document the user created. Picks older than a
+  week are removed when the link starts.
 - Guest commands: the link listens on `/run/droidc-host-link.sock` (`DROIDC_HOST_LINK_SOCKET`) and passes
   one request line per connection to the host with an `id`; the host answers with `progress` lines and one
   `reply` carrying that `id`, which go back to that command. Only `adb-pair` and `adb-port` are passed on.
