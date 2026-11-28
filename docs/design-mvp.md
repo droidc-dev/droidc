@@ -649,3 +649,9 @@ temporary authorizations. It is no more than the guest already has through `sudo
 in `supervise.rs`; the bus has a configuration of its own, typed `system`, with a service directory
 holding just that file): Bazaar and `flatpak install` run as the user and ask the helper to deploy into
 the system installation, and the helper asks polkit first.
+
+`droidc system-settings` (`system_settings.rs`) answers `org.freedesktop.hostname1`, `timedate1` and
+`locale1` there too, from the files the real daemons read (`/etc/hostname`, `/etc/machine-info`,
+`os-release`, `/etc/localtime`, `/etc/locale.conf`, `/etc/vconsole.conf`), and writes the same files
+when asked. Android owns the clock, the time zone and the running hostname, so those setters are
+refused. Each name it finds already owned (a guest with its own systemd) is left alone.
