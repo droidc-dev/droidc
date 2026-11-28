@@ -10,7 +10,8 @@
 //! - **stdout, guest to host:** `ready` once the link is up, then requests the host acts on:
 //!   `open-uri` for a link the desktop opened (served on the session bus as `dev.droidc.HostLink1`,
 //!   see [`crate::open`]), and `keep-awake` while a desktop app holds an idle inhibitor
-//!   (see [`crate::awake`]). From the host, `screen-lock` leaves locking and blanking to Android, and
+//!   (see [`crate::awake`]). From the host, `screen-lock` leaves locking and blanking to Android,
+//!   `do-not-disturb` turns the desktop's notification banners off and on with Android's, and
 //!   `battery` feeds the UPower stand-in on the system bus (see [`crate::upower`]), `power-save` the
 //!   power-profiles-daemon stand-in (see [`crate::power_profiles`]), and `network` the
 //!   `NetworkManager` connectivity stand-in beside them (see [`crate::network`]).
@@ -85,6 +86,11 @@ pub enum HostMsg {
     /// (see [`crate::awake`]). `by_android: false` leaves GNOME's settings as they are.
     ScreenLock {
         by_android: bool,
+    },
+    /// Android's Do Not Disturb is on (any interruption filter but "all"), or off: GNOME's and Phosh's
+    /// notification banners follow it (see [`do_not_disturb_settings`]).
+    DoNotDisturb {
+        on: bool,
     },
     /// Android's battery, served to GNOME as UPower (see [`crate::upower`]).
     Battery(crate::upower::Battery),
@@ -222,6 +228,17 @@ pub fn settings_for(a: &Appearance) -> Vec<(&'static str, &'static str, String)>
         out.push((A11Y, "high-contrast", on.to_string()));
     }
     out
+}
+
+/// GSettings for Android's Do Not Disturb: GNOME's quick-settings toggle and Phosh's are both
+/// `show-banners`, off while Do Not Disturb is on. Mirrored notifications still reach Android, which
+/// applies its own filter to them.
+pub fn do_not_disturb_settings(on: bool) -> Vec<(&'static str, &'static str, String)> {
+    vec![(
+        "org.gnome.desktop.notifications",
+        "show-banners",
+        (!on).to_string(),
+    )]
 }
 
 /// Writes GSettings keys through a `gsettings`-compatible program, skipping what is already set.
@@ -460,6 +477,12 @@ impl Link {
                 }
             }
             Ok(HostMsg::ScreenLock { by_android: false }) => {}
+            Ok(HostMsg::DoNotDisturb { on }) => {
+                if self.settings.apply(&do_not_disturb_settings(on)) > 0 {
+                    let state = if on { "on" } else { "off" };
+                    eprintln!("host-link: do not disturb: {state}");
+                }
+            }
             Ok(HostMsg::Battery(b)) => {
                 if let Some(Err(e)) = self.upower.as_ref().map(|u| u.set(&b)) {
                     eprintln!("host-link: warn: battery: {e}");
@@ -808,6 +831,21 @@ mod tests {
         assert!(matches!(m, HostMsg::PowerSave { on: true }), "{m:?}");
         // No stand-in served: the line is taken and dropped.
         Link::new(Settings::new("true")).handle_line(r#"{"kind":"power-save","on":false}"#);
+    }
+
+    #[test]
+    fn do_not_disturb_hides_banners() {
+        let m: HostMsg = serde_json::from_str(r#"{"kind":"do-not-disturb","on":true}"#).unwrap();
+        assert_eq!(m, HostMsg::DoNotDisturb { on: true });
+        assert_eq!(
+            do_not_disturb_settings(true),
+            vec![(
+                "org.gnome.desktop.notifications",
+                "show-banners",
+                "false".to_string()
+            )]
+        );
+        assert_eq!(do_not_disturb_settings(false)[0].2, "true");
     }
 
     #[test]
