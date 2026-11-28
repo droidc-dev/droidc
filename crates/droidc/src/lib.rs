@@ -16,6 +16,7 @@ pub mod bwrap;
 pub mod cgroups;
 pub mod deploy;
 pub mod displays;
+pub mod documents;
 pub mod enter;
 pub mod error;
 pub mod etcmerge;

@@ -503,16 +503,17 @@ fn system_bus() -> Result<zbus::blocking::Connection> {
         .map_err(|e| Error::internal(format!("system bus: {e}")))
 }
 
-/// Registers the FileChooser backend and, when that changed anything, restarts a running
-/// xdg-desktop-portal, which reads its configuration only when it starts.
-fn register_file_chooser() {
+/// Registers the FileChooser backend and, when that changed anything or `restart` is set (a new
+/// document store), restarts a running xdg-desktop-portal, which reads its configuration and asks for
+/// the document portal's mount point only when it starts.
+fn register_file_chooser(restart: bool) {
     let Some((data, config)) = crate::open::xdg_dirs() else {
         eprintln!("host-link: warn: file chooser: HOME is not set; not registered");
         return;
     };
     let desktops = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     match crate::file_chooser::install_backend(&data, &config, &desktops) {
-        Ok(true) => {
+        Ok(changed) if changed || restart => {
             let restarted = Command::new("systemctl")
                 .args(["--user", "try-restart", "xdg-desktop-portal.service"])
                 .stdin(Stdio::null())
@@ -526,8 +527,40 @@ fn register_file_chooser() {
                 ),
             }
         }
-        Ok(false) => {}
+        Ok(_) => {}
         Err(e) => eprintln!("host-link: warn: file chooser: {e}"),
+    }
+}
+
+/// Serves [`crate::documents`] where the real document portal can't mount FUSE.
+fn start_documents(
+    chooser: &Arc<crate::file_chooser::Chooser>,
+) -> Option<zbus::blocking::Connection> {
+    if !crate::documents::wanted() {
+        return None;
+    }
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    let c = Arc::clone(chooser);
+    let store = crate::documents::Store::new(
+        &crate::file_chooser::files_dir(),
+        runtime.as_deref(),
+        Box::new(move |old, new| c.moved(old, new)),
+    )
+    .and_then(|s| {
+        s.prune(crate::file_chooser::KEEP);
+        crate::documents::serve(s)
+    });
+    match store {
+        Ok(conn) => {
+            eprintln!("host-link: documents: serving picks to Flatpak apps without FUSE");
+            Some(conn)
+        }
+        Err(e) => {
+            eprintln!("host-link: warn: documents: {e}");
+            None
+        }
     }
 }
 
@@ -602,10 +635,13 @@ pub fn run() -> Result<i32> {
     // Open and Save dialogs: a FileChooser portal backend answered by Android's picker.
     let chooser = crate::file_chooser::Chooser::new(send.clone(), crate::file_chooser::files_dir());
     chooser.prune();
+    // Before the portal restarts: a document portal without FUSE, so Flatpak apps see the picks.
+    let documents_bus = start_documents(&chooser);
+    let restart = documents_bus.is_some();
     let _chooser_bus = match crate::file_chooser::serve(Arc::clone(&chooser)) {
         Ok(c) => {
             link.chooser = Some(chooser);
-            register_file_chooser();
+            register_file_chooser(restart);
             Some(c)
         }
         Err(e) => {

@@ -17,7 +17,8 @@
 //! the document the user created on Android.
 //!
 //! Not yet: folders (`directory`), which Android hands out as a tree of documents rather than a path,
-//! and `SaveFiles`. Flatpak apps also need the document portal to see the file in their sandbox.
+//! and `SaveFiles`. Flatpak apps see picks through [`crate::documents`], which stands in for the
+//! document portal where FUSE can't run.
 
 use crate::error::{Error, Result};
 use crate::host_link::GuestMsg;
@@ -42,7 +43,7 @@ pub const FILES_DIR: &str = "/run/droidc-files";
 /// Overrides [`FILES_DIR`] (tests).
 pub const FILES_DIR_ENV: &str = "DROIDC_FILES_DIR";
 /// Picks older than this are removed when the link starts.
-const KEEP: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+pub const KEEP: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
 
 /// The portal's responses.
 const RESPONSE_OK: u32 = 0;
@@ -214,6 +215,20 @@ impl Saves {
         Ok(())
     }
 
+    /// A saved file moved (into the document store): watch it at `new` as well, under the same request.
+    fn moved(&self, old: &Path, new: &Path) {
+        let id = self.watched.lock().ok().and_then(|w| {
+            w.values()
+                .find(|(_, _, p)| p.as_path() == old)
+                .map(|(id, _, _)| id.clone())
+        });
+        if let Some(id) = id {
+            if let Err(e) = self.watch(&id, new) {
+                eprintln!("host-link: warn: saved files: {e}");
+            }
+        }
+    }
+
     /// Reads events until the link ends, reporting finished writes through `send`.
     fn run(self: Arc<Self>, send: crate::host_link::SendLine) {
         let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
@@ -284,12 +299,23 @@ impl Chooser {
         })
     }
 
-    /// Removes picks left from earlier runs that are older than a week.
+    /// A picked file moved into the document store (see [`crate::documents`]).
+    pub fn moved(&self, old: &Path, new: &Path) {
+        if let Some(s) = &self.saves {
+            s.moved(old, new);
+        }
+    }
+
+    /// Removes picks left from earlier runs that are older than a week. The document store prunes
+    /// its own.
     pub fn prune(&self) {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return;
         };
         for e in entries.flatten() {
+            if e.file_name() == crate::documents::STORE_DIR {
+                continue;
+            }
             let old = e
                 .metadata()
                 .and_then(|m| m.modified())
