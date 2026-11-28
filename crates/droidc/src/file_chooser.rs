@@ -3,7 +3,8 @@
 //! `droidc host-link` serves an `xdg-desktop-portal` backend, `org.freedesktop.impl.portal.FileChooser`
 //! as `org.freedesktop.impl.portal.desktop.droidc`, and registers it the XDG way: a `droidc.portal`
 //! file in `$XDG_DATA_HOME/xdg-desktop-portal/portals` and a `FileChooser=droidc` line in the user's
-//! `portals.conf` (see [`install_backend`]). Apps that ask the FileChooser portal (Flatpak apps, and GTK
+//! `portals.conf` (see [`install_backend`]); an xdg-desktop-portal older than 1.20.1 gets a directory of
+//! its own (see [`install_legacy_dir`]). Apps that ask the FileChooser portal (Flatpak apps, and GTK
 //! apps run with `GDK_DEBUG=portals`) then get Android's picker in place of GTK's dialog.
 //!
 //! Each dialog is one `file-chooser` line to the host with an `id` and a `dir`, a fresh directory under
@@ -34,9 +35,8 @@ pub const OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
 pub const INTERFACE: &str = "org.freedesktop.impl.portal.FileChooser";
 /// The backend's name for `portals.conf`: the `.portal` file's stem.
 pub const PORTAL_NAME: &str = "droidc";
-/// What `portals.conf` prefers for the FileChooser: droidc, then the usual desktop backends for an
-/// xdg-desktop-portal too old to read `.portal` files from `$XDG_DATA_HOME` (1.18 and earlier), which
-/// would otherwise offer no FileChooser at all.
+/// What `portals.conf` prefers for the FileChooser: droidc, then the usual desktop backends, for when
+/// droidc's backend isn't running or the portal can't see it.
 const PREFERENCE: &str = "droidc;gnome;kde;gtk;";
 /// Where picked files land in the guest: the container's own `/run`, which the host binds.
 pub const FILES_DIR: &str = "/run/droidc-files";
@@ -665,6 +665,182 @@ pub fn install_backend(data_dir: &Path, config_dir: &Path, desktops: &str) -> Re
     Ok(changed)
 }
 
+/// The first xdg-desktop-portal that reads `.portal` files from `$XDG_DATA_HOME` and `$XDG_DATA_DIRS`.
+/// Older ones read them from `/usr/share` only, unless [`PORTAL_DIR_ENV`] points elsewhere.
+pub const DATA_DIRS_SINCE: (u32, u32, u32) = (1, 20, 1);
+/// Where an older xdg-desktop-portal reads its `.portal` files and its `portals.conf` from, in place of
+/// every other directory.
+pub const PORTAL_DIR_ENV: &str = "XDG_DESKTOP_PORTAL_DIR";
+/// Where distributions install xdg-desktop-portal (Fedora and Debian, then Arch).
+const PORTAL_BINARIES: &[&str] = &[
+    "/usr/libexec/xdg-desktop-portal",
+    "/usr/lib/xdg-desktop-portal",
+    "/usr/lib/xdg-desktop-portal/xdg-desktop-portal",
+];
+/// The directory built for an older portal, under `$XDG_RUNTIME_DIR`.
+const LEGACY_DIR: &str = "droidc/xdg-desktop-portal";
+/// The drop-in that points the portal's unit at it, under `$XDG_RUNTIME_DIR` (a user unit directory).
+const LEGACY_DROPIN: &str = "systemd/user/xdg-desktop-portal.service.d/50-droidc.conf";
+
+/// The version in `xdg-desktop-portal --version`'s output (`xdg-desktop-portal 1.18.4`).
+pub fn parse_version(out: &str) -> Option<(u32, u32, u32)> {
+    let v = out
+        .split_whitespace()
+        .find(|w| w.starts_with(|c: char| c.is_ascii_digit()))?;
+    let mut parts = v.split('.').map(|p| {
+        p.chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse::<u32>()
+    });
+    let major = parts.next()?.ok()?;
+    let minor = parts.next().and_then(|p| p.ok()).unwrap_or(0);
+    let micro = parts.next().and_then(|p| p.ok()).unwrap_or(0);
+    Some((major, minor, micro))
+}
+
+/// The installed xdg-desktop-portal's version, or `None` when it isn't installed or doesn't say.
+pub fn installed_version() -> Option<(u32, u32, u32)> {
+    let bin = PORTAL_BINARIES
+        .iter()
+        .map(Path::new)
+        .find(|p| p.is_file())?;
+    let out = std::process::Command::new(bin)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    parse_version(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Whether a portal of this version needs [`install_legacy_dir`] to find the droidc backend.
+pub fn needs_legacy_dir(version: Option<(u32, u32, u32)>) -> bool {
+    version.is_some_and(|v| v < DATA_DIRS_SINCE)
+}
+
+/// The directories xdg-desktop-portal 1.18 searches for `portals.conf`, in its order: the user's
+/// config, `$XDG_CONFIG_DIRS`, `/etc`, the user's data, `$XDG_DATA_DIRS` and `/usr/share`.
+pub fn config_search_dirs(data_home: &Path, config_home: &Path) -> Vec<PathBuf> {
+    let list = |var: &str, dflt: &str| -> Vec<PathBuf> {
+        let v = std::env::var(var).ok().filter(|v| !v.is_empty());
+        v.as_deref()
+            .unwrap_or(dflt)
+            .split(':')
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from)
+            .collect()
+    };
+    let sub = |d: &Path| d.join("xdg-desktop-portal");
+    let mut dirs = vec![sub(config_home)];
+    dirs.extend(list("XDG_CONFIG_DIRS", "/etc/xdg").iter().map(|d| sub(d)));
+    dirs.push("/etc/xdg-desktop-portal".into());
+    dirs.push(sub(data_home));
+    dirs.extend(
+        list("XDG_DATA_DIRS", "/usr/local/share:/usr/share")
+            .iter()
+            .map(|d| sub(d)),
+    );
+    dirs.push("/usr/share/xdg-desktop-portal".into());
+    dirs
+}
+
+/// The `portals.conf` an older portal would read: in the first of `dirs` that has one, the first
+/// `<desktop>-portals.conf` for the current desktops, else `portals.conf`.
+pub fn effective_config(dirs: &[PathBuf], desktops: &str) -> Option<PathBuf> {
+    let desktops: Vec<String> = desktops
+        .split(':')
+        .filter(|d| !d.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    dirs.iter().find_map(|dir| {
+        desktops
+            .iter()
+            .map(|d| dir.join(format!("{d}-portals.conf")))
+            .chain(std::iter::once(dir.join("portals.conf")))
+            .find(|p| p.is_file())
+    })
+}
+
+fn storage(path: &Path) -> impl Fn(std::io::Error) -> Error + '_ {
+    move |e| Error::storage(format!("{}: {e}", path.display()))
+}
+
+/// Points `link` at `target`, unless it already does. Returns whether it changed.
+fn link_if_changed(target: &Path, link: &Path) -> Result<bool> {
+    if std::fs::read_link(link).ok().as_deref() == Some(target) {
+        return Ok(false);
+    }
+    match std::fs::remove_file(link) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(storage(link)(e)),
+        _ => {}
+    }
+    std::os::unix::fs::symlink(target, link).map_err(storage(link))?;
+    Ok(true)
+}
+
+/// Gives an xdg-desktop-portal older than 1.20.1 ([`needs_legacy_dir`]) a directory of its own, since
+/// it reads `.portal` files only from `/usr/share` and would never see droidc's.
+///
+/// The directory is `$XDG_RUNTIME_DIR/droidc/xdg-desktop-portal`: every `.portal` file in
+/// `system_portals`, linked, droidc's, and the `portals.conf` the portal would have read
+/// ([`effective_config`] over `config_dirs`) with droidc preferred for the FileChooser. A drop-in in
+/// `$XDG_RUNTIME_DIR/systemd/user` sets [`PORTAL_DIR_ENV`] for the portal's unit. Both are rebuilt each
+/// time, so a change to the image's portals or the user's config shows after the next start. When
+/// `needed` is false, both are removed. Returns whether anything changed, so the unit has to be reloaded
+/// and restarted.
+pub fn install_legacy_dir(
+    runtime: &Path,
+    config_dirs: &[PathBuf],
+    system_portals: &Path,
+    desktops: &str,
+    needed: bool,
+) -> Result<bool> {
+    let dir = runtime.join(LEGACY_DIR);
+    let dropin = runtime.join(LEGACY_DROPIN);
+    if !needed {
+        let had = dropin.exists();
+        if had {
+            std::fs::remove_file(&dropin).map_err(storage(&dropin))?;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        return Ok(had);
+    }
+    std::fs::create_dir_all(&dir).map_err(storage(&dir))?;
+    let ours = format!("{PORTAL_NAME}.portal");
+    let mut want: Vec<String> = vec![ours.clone(), "portals.conf".into()];
+    let mut changed = write_if_changed(&dir.join(&ours), &portal_file())?;
+    if let Ok(entries) = std::fs::read_dir(system_portals) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".portal") || name == ours {
+                continue;
+            }
+            changed |= link_if_changed(&e.path(), &dir.join(&name))?;
+            want.push(name);
+        }
+    }
+    let conf = effective_config(config_dirs, desktops)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default();
+    let conf = add_preference(&conf).unwrap_or(conf);
+    changed |= write_if_changed(&dir.join("portals.conf"), &conf)?;
+    // What the image no longer ships, and anything else in the directory, goes.
+    for e in std::fs::read_dir(&dir).map_err(storage(&dir))?.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !want.contains(&name) {
+            let _ = std::fs::remove_file(e.path());
+            changed = true;
+        }
+    }
+    let unit = format!(
+        "[Service]\nEnvironment=\"{PORTAL_DIR_ENV}={}\"\n",
+        dir.display()
+    );
+    changed |= write_if_changed(&dropin, &unit)?;
+    Ok(changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -775,5 +951,102 @@ mod tests {
             .unwrap()
             .contains("FileChooser=droidc;"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn portal_versions_are_read_and_compared() {
+        assert_eq!(
+            parse_version("xdg-desktop-portal 1.18.4\n"),
+            Some((1, 18, 4))
+        );
+        assert_eq!(parse_version("xdg-desktop-portal 1.21"), Some((1, 21, 0)));
+        assert_eq!(parse_version("xdg-desktop-portal 23.0"), Some((23, 0, 0)));
+        assert_eq!(parse_version("nothing here"), None);
+        assert!(needs_legacy_dir(Some((1, 18, 4))));
+        assert!(needs_legacy_dir(Some((1, 20, 0))));
+        assert!(!needs_legacy_dir(Some((1, 20, 1))));
+        assert!(!needs_legacy_dir(None), "no portal, nothing to do");
+    }
+
+    #[test]
+    fn an_old_portal_gets_a_directory_that_includes_droidc() {
+        let tmp = std::env::temp_dir().join(format!("droidc-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let (runtime, system) = (tmp.join("run"), tmp.join("usr/portals"));
+        let (user, vendor) = (tmp.join("config"), tmp.join("usr"));
+        std::fs::create_dir_all(&system).unwrap();
+        std::fs::create_dir_all(&vendor).unwrap();
+        std::fs::write(system.join("gnome.portal"), "[portal]\n").unwrap();
+        std::fs::write(system.join("README"), "not a portal").unwrap();
+        std::fs::write(
+            vendor.join("gnome-portals.conf"),
+            "[preferred]\ndefault=gnome;gtk;\n",
+        )
+        .unwrap();
+        let dirs = vec![user.clone(), vendor.clone()];
+
+        assert!(install_legacy_dir(&runtime, &dirs, &system, "GNOME", true).unwrap());
+        let dir = runtime.join(LEGACY_DIR);
+        assert_eq!(
+            std::fs::read_link(dir.join("gnome.portal")).unwrap(),
+            system.join("gnome.portal")
+        );
+        assert!(!dir.join("README").exists());
+        assert!(std::fs::read_to_string(dir.join("droidc.portal"))
+            .unwrap()
+            .contains(BUS_NAME));
+        let conf = std::fs::read_to_string(dir.join("portals.conf")).unwrap();
+        assert!(conf.contains("default=gnome;gtk;") && conf.contains("FileChooser=droidc;"));
+        let unit = std::fs::read_to_string(runtime.join(LEGACY_DROPIN)).unwrap();
+        assert_eq!(
+            unit,
+            format!(
+                "[Service]\nEnvironment=\"XDG_DESKTOP_PORTAL_DIR={}\"\n",
+                dir.display()
+            )
+        );
+        assert!(
+            !install_legacy_dir(&runtime, &dirs, &system, "GNOME", true).unwrap(),
+            "nothing changes"
+        );
+
+        // The user's own file wins, and their FileChooser stays; a portal the image dropped goes.
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(
+            user.join("portals.conf"),
+            "[preferred]\norg.freedesktop.impl.portal.FileChooser=gtk;\n",
+        )
+        .unwrap();
+        std::fs::remove_file(system.join("gnome.portal")).unwrap();
+        assert!(install_legacy_dir(&runtime, &dirs, &system, "GNOME", true).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("portals.conf")).unwrap(),
+            "[preferred]\norg.freedesktop.impl.portal.FileChooser=gtk;\n"
+        );
+        assert!(std::fs::symlink_metadata(dir.join("gnome.portal")).is_err());
+
+        // A newer portal: the drop-in and the directory go.
+        assert!(install_legacy_dir(&runtime, &dirs, &system, "GNOME", false).unwrap());
+        assert!(!runtime.join(LEGACY_DROPIN).exists() && !dir.exists());
+        assert!(!install_legacy_dir(&runtime, &dirs, &system, "GNOME", false).unwrap());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn the_config_search_follows_the_portal() {
+        let dirs = config_search_dirs(Path::new("/h/.local/share"), Path::new("/h/.config"));
+        assert_eq!(dirs[0], Path::new("/h/.config/xdg-desktop-portal"));
+        assert!(dirs.contains(&PathBuf::from("/etc/xdg-desktop-portal")));
+        assert_eq!(
+            dirs.last().unwrap(),
+            Path::new("/usr/share/xdg-desktop-portal")
+        );
+        let etc = dirs
+            .iter()
+            .position(|d| d == Path::new("/etc/xdg-desktop-portal"));
+        let data = dirs
+            .iter()
+            .position(|d| d == Path::new("/h/.local/share/xdg-desktop-portal"));
+        assert!(etc < data);
     }
 }

@@ -512,23 +512,69 @@ fn register_file_chooser(restart: bool) {
         return;
     };
     let desktops = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
-    match crate::file_chooser::install_backend(&data, &config, &desktops) {
-        Ok(changed) if changed || restart => {
-            let restarted = Command::new("systemctl")
-                .args(["--user", "try-restart", "xdg-desktop-portal.service"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            match restarted {
-                Ok(s) if s.success() => eprintln!("host-link: file chooser: registered"),
-                _ => eprintln!(
-                    "host-link: file chooser: registered; the portal sees it when it starts"
-                ),
-            }
+    let changed = match crate::file_chooser::install_backend(&data, &config, &desktops) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("host-link: warn: file chooser: {e}");
+            return;
         }
-        Ok(_) => {}
-        Err(e) => eprintln!("host-link: warn: file chooser: {e}"),
+    };
+    let legacy = legacy_portal_dir(&data, &config, &desktops);
+    if !(changed || restart || legacy) {
+        return;
+    }
+    let systemctl = |args: &[&str]| {
+        Command::new("systemctl")
+            .arg("--user")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    if legacy {
+        systemctl(&["daemon-reload"]);
+    }
+    if systemctl(&["try-restart", "xdg-desktop-portal.service"]) {
+        eprintln!("host-link: file chooser: registered");
+    } else {
+        eprintln!("host-link: file chooser: registered; the portal sees it when it starts");
+    }
+}
+
+/// Points an xdg-desktop-portal too old to read `$XDG_DATA_HOME` at a directory that includes droidc
+/// (see [`crate::file_chooser::install_legacy_dir`]). Returns whether its unit changed.
+fn legacy_portal_dir(data: &std::path::Path, config: &std::path::Path, desktops: &str) -> bool {
+    let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    let version = crate::file_chooser::installed_version();
+    let needed = crate::file_chooser::needs_legacy_dir(version);
+    let dirs = crate::file_chooser::config_search_dirs(data, config);
+    let system = std::path::Path::new("/usr/share/xdg-desktop-portal/portals");
+    match crate::file_chooser::install_legacy_dir(
+        std::path::Path::new(&runtime),
+        &dirs,
+        system,
+        desktops,
+        needed,
+    ) {
+        Ok(changed) => {
+            if changed && needed {
+                if let Some((a, b, c)) = version {
+                    eprintln!(
+                        "host-link: file chooser: xdg-desktop-portal {a}.{b}.{c} reads portals from \
+                         /usr/share only; gave it a directory that includes droidc"
+                    );
+                }
+            }
+            changed
+        }
+        Err(e) => {
+            eprintln!("host-link: warn: file chooser: older portal: {e}");
+            false
+        }
     }
 }
 
