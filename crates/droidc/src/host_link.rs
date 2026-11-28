@@ -12,8 +12,10 @@
 //!   see [`crate::open`]), and `keep-awake` while a desktop app holds an idle inhibitor
 //!   (see [`crate::awake`]). From the host, `screen-lock` leaves locking and blanking to Android, and
 //!   `battery` feeds the UPower stand-in on the system bus (see [`crate::upower`]), `power-save` the
-//!   power-profiles-daemon stand-in (see [`crate::power_profiles`]), and `network` the
-//!   `NetworkManager` connectivity stand-in beside them (see [`crate::network`]).
+//!   power-profiles-daemon stand-in (see [`crate::power_profiles`]), `network` the
+//!   `NetworkManager` connectivity stand-in beside them (see [`crate::network`]), and `sensors` the
+//!   iio-sensor-proxy stand-in (see [`crate::sensors`]), which says which sensors the guest reads in
+//!   `sensors-wanted` lines.
 //! - **notifications:** `notify` shows (or updates) a guest notification on the host and
 //!   `close-notification` withdraws one; from the host, `notification-action` runs a mirrored
 //!   notification's button (or its default action, with no `action`), passing typed `text` to a reply,
@@ -96,6 +98,8 @@ pub enum HostMsg {
     /// Android's default network, served to GLib's network monitor as NetworkManager
     /// (see [`crate::network`]).
     Network(crate::network::Network),
+    /// Android's orientation, light and proximity readings, for the iio-sensor-proxy stand-in.
+    Sensors(crate::sensors::Reading),
     /// A tap on a mirrored notification: a button by its id, or the notification itself.
     NotificationAction {
         key: String,
@@ -131,6 +135,8 @@ pub enum GuestMsg {
     FileChooser(crate::file_chooser::Request),
     /// An app finished writing a file saved through the picker: copy it back to Android.
     FileSaved { id: String, path: String },
+    /// The sensors something in the guest reads: listen to these and send `sensors` lines.
+    SensorsWanted(crate::sensors::Wanted),
 }
 
 /// GNOME's accent colors (libadwaita 1.6 / GNOME 47), in `accent-color`'s spelling, with their
@@ -401,6 +407,8 @@ pub struct Link {
     pub power_profiles: Option<crate::power_profiles::Server>,
     /// The NetworkManager stand-in, likewise.
     pub network: Option<crate::network::Server>,
+    /// The iio-sensor-proxy stand-in, likewise.
+    pub sensors: Option<crate::sensors::Server>,
     /// The notification mirror, once it runs.
     pub notifications: Option<Arc<Mirror>>,
     /// Guest commands waiting on the host; none when the link has no socket (tests).
@@ -416,6 +424,7 @@ impl Link {
             upower: None,
             power_profiles: None,
             network: None,
+            sensors: None,
             notifications: None,
             clients: None,
             chooser: None,
@@ -473,6 +482,11 @@ impl Link {
             Ok(HostMsg::Network(n)) => {
                 if let Some(Err(e)) = self.network.as_ref().map(|s| s.set(&n)) {
                     eprintln!("host-link: warn: network: {e}");
+                }
+            }
+            Ok(HostMsg::Sensors(r)) => {
+                if let Some(Err(e)) = self.sensors.as_ref().map(|s| s.set(&r)) {
+                    eprintln!("host-link: warn: sensors: {e}");
                 }
             }
             Ok(HostMsg::NotificationAction { key, action, text }) => {
@@ -670,8 +684,8 @@ pub fn run() -> Result<i32> {
         }
     };
 
-    // Battery, power mode and network: UPower, power-profiles-daemon and NetworkManager on the
-    // container's system bus, unless the real services are there.
+    // Battery, power mode, network and sensors: UPower, power-profiles-daemon, NetworkManager and
+    // iio-sensor-proxy on the container's system bus, unless the real services are there.
     match system_bus() {
         Ok(conn) => {
             link.upower = crate::upower::Server::serve(conn.clone())
@@ -680,11 +694,22 @@ pub fn run() -> Result<i32> {
             link.power_profiles = crate::power_profiles::Server::serve(conn.clone())
                 .map_err(|e| eprintln!("host-link: warn: power mode: {e}"))
                 .ok();
-            link.network = crate::network::Server::serve(conn)
+            link.network = crate::network::Server::serve(conn.clone())
                 .map_err(|e| eprintln!("host-link: warn: network: {e}"))
                 .ok();
+            let wanted: crate::sensors::Notify = {
+                let send = send.clone();
+                Arc::new(move |w| {
+                    if let Err(e) = send(&GuestMsg::SensorsWanted(w)) {
+                        eprintln!("host-link: warn: sensors: {e}");
+                    }
+                })
+            };
+            link.sensors = crate::sensors::Server::serve(conn, wanted)
+                .map_err(|e| eprintln!("host-link: warn: sensors: {e}"))
+                .ok();
         }
-        Err(e) => eprintln!("host-link: warn: battery, power mode and network: {e}"),
+        Err(e) => eprintln!("host-link: warn: battery, power mode, network and sensors: {e}"),
     }
 
     // Guest commands (`droidc adb`): requests on a socket in /run, answers routed back by id.
@@ -797,6 +822,28 @@ mod tests {
                 (INTERFACE, "color-scheme", "'default'".into()),
                 (INTERFACE, "text-scaling-factor", "3.00".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn sensor_lines_parse_both_ways() {
+        let m: HostMsg =
+            serde_json::from_str(r#"{"kind":"sensors","orientation":"normal","light":42.0}"#)
+                .unwrap();
+        let HostMsg::Sensors(r) = m else {
+            panic!("{m:?}")
+        };
+        assert_eq!(r.orientation.as_deref(), Some("normal"));
+        assert_eq!(r.light, Some(42.0));
+        // No stand-in served: the line is taken and dropped.
+        Link::new(Settings::new("true")).handle_line(r#"{"kind":"sensors","has_proximity":true}"#);
+        let w = GuestMsg::SensorsWanted(crate::sensors::Wanted {
+            light: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            serde_json::to_string(&w).unwrap(),
+            r#"{"kind":"sensors-wanted","accelerometer":false,"light":true,"proximity":false}"#
         );
     }
 

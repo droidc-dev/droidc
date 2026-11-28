@@ -40,6 +40,7 @@ pub mod polkit;
 pub mod power_profiles;
 pub mod record;
 pub mod registry;
+pub mod sensors;
 pub mod session;
 pub mod spawn;
 pub mod status;
