@@ -584,3 +584,175 @@ fn open_and_save_dialogs_go_to_androids_picker() {
     drop(link.stdin.take());
     assert!(link.wait().unwrap().success());
 }
+
+#[test]
+fn flatpak_apps_get_picks_through_the_document_store() {
+    use std::os::fd::AsFd;
+    use zbus::zvariant::{Fd, OwnedValue, Value};
+    let Some(bus) = Bus::start() else {
+        eprintln!("skipped: no dbus-daemon");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let files = dir.path().join("run/droidc-files");
+    let runtime = dir.path().join("rt");
+    std::fs::create_dir_all(&runtime).unwrap();
+    let mut link = Command::new(env!("CARGO_BIN_EXE_droidc"))
+        .arg("host-link")
+        .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
+        .env_remove("DBUS_SYSTEM_BUS_ADDRESS")
+        .env("HOME", dir.path())
+        .env("XDG_DATA_HOME", dir.path().join("data"))
+        .env("XDG_CONFIG_HOME", dir.path().join("config"))
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("XDG_CURRENT_DESKTOP", "GNOME")
+        .env("DROIDC_FILES_DIR", &files)
+        .env("DROIDC_DOCUMENTS", "on")
+        .env("FLATPAK_SYSTEM_DIR", dir.path().join("flatpak"))
+        .env("FLATPAK_USER_DIR", dir.path().join("flatpak-user"))
+        .env("DROIDC_HOST_LINK_SOCKET", dir.path().join("link.sock"))
+        .env("DROIDC_GSETTINGS", "/bin/true")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::fs::create_dir_all(dir.path().join("flatpak/app/org.example.Installed")).unwrap();
+    let mut out = BufReader::new(link.stdout.take().unwrap());
+    let mut answer = |line: String| {
+        let stdin = link.stdin.as_mut().unwrap();
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+    };
+    fn next_of(out: &mut impl BufRead, kind: &str) -> serde_json::Value {
+        loop {
+            let v = next_json(out);
+            if v["kind"] == kind {
+                return v;
+            }
+        }
+    }
+    assert_eq!(next_of(&mut out, "ready")["kind"], "ready");
+    let conn = zbus::blocking::connection::Builder::address(bus.address.as_str())
+        .unwrap()
+        .build()
+        .unwrap();
+    let documents = zbus::blocking::Proxy::new(
+        &conn,
+        "org.freedesktop.portal.Documents",
+        "/org/freedesktop/portal/documents",
+        "org.freedesktop.portal.Documents",
+    )
+    .unwrap();
+
+    // `flatpak run` asks for the mount point, then binds `by-app/<app>`, which must be there.
+    let mount: Vec<u8> = documents.call("GetMountPoint", &()).unwrap();
+    let mount = std::path::PathBuf::from(String::from_utf8(mount).unwrap().trim_end_matches('\0'));
+    assert_eq!(mount, runtime.join("doc"));
+    assert!(mount.join("by-app/org.example.Installed").is_dir());
+
+    // An Open dialog for a Flatpak app: the frontend adds the pick for no app, then grants it.
+    let opened = call_chooser(
+        &bus.address,
+        "OpenFile",
+        "/org/freedesktop/portal/desktop/request/1_1/d1",
+        std::collections::HashMap::new(),
+    );
+    let req = next_of(&mut out, "file-chooser");
+    let pick_dir = std::path::PathBuf::from(req["dir"].as_str().unwrap());
+    std::fs::write(pick_dir.join("notes.txt"), "from Android").unwrap();
+    answer(format!(
+        r#"{{"kind":"file-chooser-result","id":"{}","files":["{}"]}}"#,
+        req["id"].as_str().unwrap(),
+        pick_dir.join("notes.txt").display()
+    ));
+    assert_eq!(opened.join().unwrap().0, 0);
+    let picked = std::fs::File::open(pick_dir.join("notes.txt")).unwrap();
+    let (ids, _): (Vec<String>, std::collections::HashMap<String, OwnedValue>) = documents
+        .call(
+            "AddFull",
+            &(vec![Fd::from(picked.as_fd())], 1u32, "", vec!["read"]),
+        )
+        .unwrap();
+    let id = &ids[0];
+    let () = documents
+        .call(
+            "GrantPermissions",
+            &(id.as_str(), "org.example.App", vec!["read"]),
+        )
+        .unwrap();
+    // The app's view (what flatpak binds at /run/flatpak/doc) and the portal's path both reach it.
+    let app_view = mount.join("by-app/org.example.App");
+    assert_eq!(
+        std::fs::read_to_string(app_view.join(id).join("notes.txt")).unwrap(),
+        "from Android"
+    );
+    assert_eq!(
+        std::fs::read_to_string(mount.join(id).join("notes.txt")).unwrap(),
+        "from Android"
+    );
+    let listed: std::collections::HashMap<String, Vec<u8>> =
+        documents.call("List", &("org.example.App",)).unwrap();
+    assert!(listed.contains_key(id));
+
+    // A file that Android's picker didn't deliver stays where it is.
+    std::fs::write(dir.path().join("mine.txt"), "mine").unwrap();
+    let mine = std::fs::File::open(dir.path().join("mine.txt")).unwrap();
+    let refused: zbus::Result<(Vec<String>, std::collections::HashMap<String, OwnedValue>)> =
+        documents.call(
+            "AddFull",
+            &(
+                vec![Fd::from(mine.as_fd())],
+                0u32,
+                "org.example.App",
+                vec!["read"],
+            ),
+        );
+    assert!(refused.is_err());
+    assert!(dir.path().join("mine.txt").is_file());
+
+    // A save: the app writes inside its sandbox, and the host still hears about it.
+    let mut opts = std::collections::HashMap::new();
+    opts.insert("current_name", Value::from("out.txt"));
+    let saved = call_chooser(
+        &bus.address,
+        "SaveFile",
+        "/org/freedesktop/portal/desktop/request/1_1/d2",
+        opts,
+    );
+    let req = next_of(&mut out, "file-chooser");
+    let save_dir = std::path::PathBuf::from(req["dir"].as_str().unwrap());
+    let save_id = req["id"].as_str().unwrap().to_string();
+    answer(format!(
+        r#"{{"kind":"file-chooser-result","id":"{save_id}","files":["{}"]}}"#,
+        save_dir.join("out.txt").display()
+    ));
+    assert_eq!(saved.join().unwrap().0, 0);
+    let parent = std::fs::File::open(&save_dir).unwrap();
+    let (doc, _): (String, std::collections::HashMap<String, OwnedValue>) = documents
+        .call(
+            "AddNamedFull",
+            &(
+                Fd::from(parent.as_fd()),
+                b"out.txt\0".to_vec(),
+                0u32,
+                "org.example.App",
+                vec!["read", "write"],
+            ),
+        )
+        .unwrap();
+    std::fs::write(
+        app_view.join(&doc).join("out.txt"),
+        "written in the sandbox",
+    )
+    .unwrap();
+    let line = next_of(&mut out, "file-saved");
+    assert_eq!(line["id"], save_id.as_str());
+    // The host reads it back through the path it was given.
+    assert_eq!(
+        std::fs::read_to_string(save_dir.join("out.txt")).unwrap(),
+        "written in the sandbox"
+    );
+    drop(link.stdin.take());
+    let _ = link.wait();
+}
