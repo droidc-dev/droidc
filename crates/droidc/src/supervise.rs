@@ -908,7 +908,8 @@ fn start_standin(name: &str, env: &str) -> Option<Child> {
     }
 }
 
-/// The system bus (unless one is given) and the logind and polkit stand-ins on it.
+/// The system bus (unless one is given) and the logind, polkit and hostnamed/timedated/localed
+/// stand-ins on it.
 fn start_system_services() -> Vec<Child> {
     let mut out = Vec::new();
     if std::env::var_os("DBUS_SYSTEM_BUS_ADDRESS").is_none() {
@@ -919,6 +920,7 @@ fn start_system_services() -> Vec<Child> {
     if std::env::var_os("DBUS_SYSTEM_BUS_ADDRESS").is_some() {
         out.extend(start_standin("login1", "DROIDC_LOGIN1"));
         out.extend(start_standin("polkit", "DROIDC_POLKIT"));
+        out.extend(start_standin("system-settings", "DROIDC_SYSTEM_SETTINGS"));
     }
     out
 }
@@ -2105,6 +2107,10 @@ mod tests {
             ),
         );
         std::env::set_var("DROIDC_POLKIT", script(d.path(), "polkit", "exec sleep 30"));
+        std::env::set_var(
+            "DROIDC_SYSTEM_SETTINGS",
+            script(d.path(), "system-settings", "exec sleep 30"),
+        );
         let opts = session_opts(
             d.path(),
             SessionSpec {
@@ -2141,6 +2147,7 @@ mod tests {
         std::env::remove_var("DROIDC_BRIDGE");
         std::env::remove_var("DROIDC_LOGIN1");
         std::env::remove_var("DROIDC_POLKIT");
+        std::env::remove_var("DROIDC_SYSTEM_SETTINGS");
 
         // --session without a configured session is not-found
         let empty = tempfile::tempdir().unwrap();
