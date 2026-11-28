@@ -629,6 +629,11 @@ some to the app), and the spawn-server starts a sibling proot:
   (proot's) root, and descriptors are put back at their numbers. `--info-fd` gets the proot's pid,
   `--json-status-fd` the pid and the exit code, `--sync-fd` closes when the sandbox ends, and the
   sandbox is killed when the shim goes. The staging directory is removed afterwards.
+- The command gets the caller's environment, as with bubblewrap, but proot does not: it runs on the
+  host, and the host's linker would act on the guest's `LD_*` (ifshim and cgshim in `LD_PRELOAD`) and
+  refuse to start it. proot starts with `PROOT_*` and the rest, and when the request has loader
+  variables the guest droidc is bound in the sandbox at `/run/droidc/sandbox-env`, sets them and
+  `execvp`s the command.
 - It is a filesystem view, not isolation: no namespaces (`--unshare-*`, `--userns`, `--pidns` are
   ignored), no seccomp, `--ro-*` binds are writable, overlays are refused, and portals that read
   `/proc/PID/root` see the guest's root, not the sandbox's.

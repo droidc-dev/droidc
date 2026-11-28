@@ -454,6 +454,8 @@ fn run(cli: &Cli, em: &Emitter) -> Result<(&'static str, Value)> {
 fn run_shim(name: &str, args: &[String]) -> i32 {
     let done = if name == "bwrap" {
         droidc::bwrap::client(args)
+    } else if name == "sandbox-env" {
+        droidc::bwrap::exec_with_env(args)
     } else {
         droidc::spawn::client(name, args)
     };
@@ -467,6 +469,14 @@ fn run_shim(name: &str, args: &[String]) -> i32 {
 }
 
 fn main() {
+    // Bound into a bwrap sandbox when its command has loader variables: set them, run the command.
+    if std::env::args_os().next().is_some_and(|a0| {
+        std::path::Path::new(&a0).file_name()
+            == std::path::Path::new(droidc::bwrap::ENV_EXEC).file_name()
+    }) {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        std::process::exit(run_shim("sandbox-env", &args));
+    }
     // Bound into the guest as /usr/bin/{sudo,su,pkexec} (shell-spec), so argv[0] names the shim; clap
     // never sees these, and their own flags (-u, -c, ...) stay out of droidc's parser.
     if let Some(shim) = std::env::args().next().and_then(|a0| {
