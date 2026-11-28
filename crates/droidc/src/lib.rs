@@ -20,6 +20,7 @@ pub mod enter;
 pub mod error;
 pub mod etcmerge;
 pub mod events;
+pub mod file_chooser;
 pub mod fsutil;
 pub mod host_link;
 pub mod journal;

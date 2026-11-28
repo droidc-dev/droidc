@@ -103,6 +103,8 @@ pub enum HostMsg {
     NotificationClosed {
         key: String,
     },
+    /// What the user picked in Android's document picker (see [`crate::file_chooser`]).
+    FileChooserResult(crate::file_chooser::Answer),
 }
 
 /// One line to the host.
@@ -119,6 +121,10 @@ pub enum GuestMsg {
     Notify(crate::notifications::Notification),
     /// Take a guest notification down.
     CloseNotification { key: String },
+    /// Show Android's document picker for an Open or Save dialog (see [`crate::file_chooser`]).
+    FileChooser(crate::file_chooser::Request),
+    /// An app finished writing a file saved through the picker: copy it back to Android.
+    FileSaved { id: String, path: String },
 }
 
 /// GNOME's accent colors (libadwaita 1.6 / GNOME 47), in `accent-color`'s spelling, with their
@@ -391,6 +397,8 @@ pub struct Link {
     pub notifications: Option<Arc<Mirror>>,
     /// Guest commands waiting on the host; none when the link has no socket (tests).
     pub clients: Option<Arc<Clients>>,
+    /// Open and Save dialogs waiting on Android's picker.
+    pub chooser: Option<Arc<crate::file_chooser::Chooser>>,
 }
 
 impl Link {
@@ -401,6 +409,7 @@ impl Link {
             network: None,
             notifications: None,
             clients: None,
+            chooser: None,
         }
     }
 
@@ -465,6 +474,12 @@ impl Link {
                     eprintln!("host-link: warn: closing {key}: {e}");
                 }
             }
+            Ok(HostMsg::FileChooserResult(a)) => {
+                let id = a.id.clone();
+                if !self.chooser.as_ref().is_some_and(|c| c.answer(a)) {
+                    eprintln!("host-link: warn: a file chooser answer ({id}) nobody waits on");
+                }
+            }
             Err(e) => eprintln!("host-link: warn: skipped a line from the host: {e}"),
         }
     }
@@ -488,8 +503,36 @@ fn system_bus() -> Result<zbus::blocking::Connection> {
         .map_err(|e| Error::internal(format!("system bus: {e}")))
 }
 
+/// Registers the FileChooser backend and, when that changed anything, restarts a running
+/// xdg-desktop-portal, which reads its configuration only when it starts.
+fn register_file_chooser() {
+    let Some((data, config)) = crate::open::xdg_dirs() else {
+        eprintln!("host-link: warn: file chooser: HOME is not set; not registered");
+        return;
+    };
+    let desktops = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    match crate::file_chooser::install_backend(&data, &config, &desktops) {
+        Ok(true) => {
+            let restarted = Command::new("systemctl")
+                .args(["--user", "try-restart", "xdg-desktop-portal.service"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            match restarted {
+                Ok(s) if s.success() => eprintln!("host-link: file chooser: registered"),
+                _ => eprintln!(
+                    "host-link: file chooser: registered; the portal sees it when it starts"
+                ),
+            }
+        }
+        Ok(false) => {}
+        Err(e) => eprintln!("host-link: warn: file chooser: {e}"),
+    }
+}
+
 /// Writes one line to the host, from any thread.
-type SendLine = Arc<dyn Fn(&GuestMsg) -> Result<()> + Send + Sync>;
+pub type SendLine = Arc<dyn Fn(&GuestMsg) -> Result<()> + Send + Sync>;
 
 /// Runs the link until stdin closes. Returns the exit code.
 pub fn run() -> Result<i32> {
@@ -555,6 +598,21 @@ pub fn run() -> Result<i32> {
         Ok(()) => link.clients = Some(clients),
         Err(e) => eprintln!("host-link: warn: no socket for guest commands: {e}"),
     }
+
+    // Open and Save dialogs: a FileChooser portal backend answered by Android's picker.
+    let chooser = crate::file_chooser::Chooser::new(send.clone(), crate::file_chooser::files_dir());
+    chooser.prune();
+    let _chooser_bus = match crate::file_chooser::serve(Arc::clone(&chooser)) {
+        Ok(c) => {
+            link.chooser = Some(chooser);
+            register_file_chooser();
+            Some(c)
+        }
+        Err(e) => {
+            eprintln!("host-link: warn: file chooser: {e}");
+            None
+        }
+    };
 
     send(&GuestMsg::Ready {
         version: crate::VERSION,
