@@ -1272,22 +1272,46 @@ pub fn supervise_with(cmd: &[String], opts: &Opts) -> Result<i32> {
     }
     // Long-running helpers (session services), stopped when the session ends.
     let mut background: Vec<Child> = Vec::new();
+    let record = SessionRecord::new(&dir);
     if spec.is_some() {
         // Before the compositor picks its display: a dead session's leftovers would push it to the next.
         crate::displays::sweep_and_report(&dir);
     }
     // The first of these to exit ends the supervisor; the first one's status wins ties.
     let critical = match (&spec, &opts.session) {
-        (Some(spec), Some(so)) => {
-            start_session(spec, &so.params, &dir, cmd, user_manager, &mut background)?
+        (Some(spec), Some(so)) => start_session(
+            spec,
+            &so.params,
+            &dir,
+            cmd,
+            user_manager,
+            &record,
+            &mut background,
+        )?,
+        _ => {
+            // A terminal opened while the desktop runs: GUI programs started from it open there (#169).
+            let from_session = crate::session_env::for_command(
+                |k| std::env::var_os(k),
+                &dir,
+                &crate::displays::x_tmp(),
+            );
+            if !from_session.is_empty() {
+                let names: Vec<&str> = from_session.iter().map(|(k, _)| k.as_str()).collect();
+                eprintln!("note: from the running desktop: {}", names.join(", "));
+            }
+            let env: Vec<(&str, Option<&str>)> = from_session
+                .iter()
+                .map(|(k, v)| (k.as_str(), Some(v.as_str())))
+                .collect();
+            vec![spawn(cmd, &env)?]
         }
-        _ => vec![spawn(cmd, &[])?],
     };
     let code = wait_for_any(&critical)?;
     let mut all: Vec<u32> = critical.iter().map(Child::id).collect();
     all.extend(background.iter().map(Child::id));
     stop_all(&all, Duration::from_secs(3));
     if spec.is_some() {
+        record.end();
         if user_manager {
             deactivate_graphical_session();
         }
@@ -1324,6 +1348,7 @@ fn start_session(
     dir: &std::path::Path,
     cmd: &[String],
     user_manager: bool,
+    record: &SessionRecord,
     background: &mut Vec<Child>,
 ) -> Result<Vec<Child>> {
     // The host compositor (Selkie) listens on $XDG_RUNTIME_DIR/<display>.
@@ -1354,7 +1379,7 @@ fn start_session(
         }
     }
     let exec = session::fill(&spec.exec, &params);
-    announce_session_display(dir, &host_display, user_manager);
+    announce_session_display(dir, &host_display, user_manager, record);
     Ok(match spec.renderer {
         Renderer::Wayland => {
             let session = spawn(&exec, &host)?;
@@ -1395,13 +1420,61 @@ fn start_session(
     })
 }
 
+/// This session's display variables in `$XDG_RUNTIME_DIR` for the container's terminals (see
+/// [`crate::session_env`]). Written from the background until [`SessionRecord::end`], then removed.
+struct SessionRecord {
+    runtime: PathBuf,
+    /// Set once the session ended: nothing is written after that.
+    ended: std::sync::Arc<std::sync::Mutex<bool>>,
+}
+
+impl SessionRecord {
+    fn new(runtime: &std::path::Path) -> Self {
+        SessionRecord {
+            runtime: runtime.to_path_buf(),
+            ended: Default::default(),
+        }
+    }
+
+    /// Writes `vars` as this session's, unless it has ended.
+    fn write(runtime: &std::path::Path, ended: &std::sync::Mutex<bool>, vars: &[(&str, String)]) {
+        let ended = ended.lock().unwrap_or_else(|e| e.into_inner());
+        if *ended {
+            return;
+        }
+        if let Err(e) = crate::session_env::write(runtime, std::process::id(), vars) {
+            eprintln!("warn: {}: {e}", crate::session_env::path(runtime).display());
+        }
+    }
+
+    /// The session is over: removes its record, and nothing is written again.
+    fn end(&self) {
+        let mut ended = self.ended.lock().unwrap_or_else(|e| e.into_inner());
+        *ended = true;
+        crate::session_env::remove_if_ours(&self.runtime, std::process::id());
+    }
+}
+
+/// How long after the session's Wayland socket an X server for it is still looked for.
+const X_WAIT: Duration = Duration::from_secs(60);
+
 /// Waits (in the background) for the session compositor's own Wayland socket and passes it to the
 /// session bus's activation environment, so D-Bus-activated apps open in the session rather than on
 /// the host compositor. Best effort; gives up after a minute.
-fn announce_session_display(dir: &std::path::Path, host_display: &str, user_manager: bool) {
+fn announce_session_display(
+    dir: &std::path::Path,
+    host_display: &str,
+    user_manager: bool,
+    record: &SessionRecord,
+) {
     let dir = dir.to_path_buf();
     let host = host_display.to_string();
     let existing: Vec<String> = wayland_sockets(&dir);
+    // What answers before the compositor starts isn't the session's.
+    let x_tmp = crate::displays::x_tmp();
+    let x_before = crate::session_env::live_x_displays(&x_tmp);
+    let auth_before = crate::session_env::mutter_auth_files(&dir);
+    let ended = std::sync::Arc::clone(&record.ended);
     std::thread::spawn(move || {
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         while std::time::Instant::now() < deadline {
@@ -1409,18 +1482,41 @@ fn announce_session_display(dir: &std::path::Path, host_display: &str, user_mana
                 .into_iter()
                 .find(|n| *n != host && !existing.contains(n))
             {
-                // The bus belongs to the container, not to this session: tell it what a session-started
-                // bus would have inherited (xdg-desktop-portal picks its backend by the desktop's name).
-                let mut env = std::collections::HashMap::from([("WAYLAND_DISPLAY", name.clone())]);
+                let mut vars: Vec<(&str, String)> = vec![("WAYLAND_DISPLAY", name.clone())];
                 for k in [
                     "XDG_CURRENT_DESKTOP",
                     "XDG_SESSION_DESKTOP",
                     "XDG_SESSION_TYPE",
                 ] {
                     if let Ok(v) = std::env::var(k) {
-                        env.insert(k, v);
+                        vars.push((k, v));
                     }
                 }
+                // For terminals: the session's display, then its X server once one answers. Kept off
+                // the bus's thread, so a stalled bus doesn't keep terminals from it.
+                let (rdir, rended, x_tmp) =
+                    (dir.clone(), std::sync::Arc::clone(&ended), x_tmp.clone());
+                let (x_before, auth_before) = (x_before.clone(), auth_before.clone());
+                let mut rvars = vars.clone();
+                std::thread::spawn(move || {
+                    SessionRecord::write(&rdir, &rended, &rvars);
+                    let x_deadline = std::time::Instant::now() + X_WAIT;
+                    while std::time::Instant::now() < x_deadline {
+                        if let Some(d) = crate::session_env::new_x_display(&x_tmp, &x_before) {
+                            rvars.push(("DISPLAY", d));
+                            if let Some(a) = crate::session_env::new_auth_file(&rdir, &auth_before)
+                            {
+                                rvars.push(("XAUTHORITY", a.display().to_string()));
+                            }
+                            SessionRecord::write(&rdir, &rended, &rvars);
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                });
+                // The bus belongs to the container, not to this session: tell it what a session-started
+                // bus would have inherited (xdg-desktop-portal picks its backend by the desktop's name).
+                let env: std::collections::HashMap<&str, String> = vars.into_iter().collect();
                 let r = zbus::blocking::Connection::session().and_then(|c| {
                     c.call_method(
                         Some("org.freedesktop.DBus"),
@@ -2316,6 +2412,79 @@ mod tests {
         std::env::remove_var("DROIDC_LOGIN1");
         std::env::remove_var("DROIDC_POLKIT");
         std::env::remove_var("DROIDC_SYSTEM_SETTINGS");
+
+        // The session's display is recorded for terminals once its own sockets answer, then removed.
+        {
+            let (run2, xtmp) = (run.clone(), d.path().join("tmp"));
+            let opened = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                fs::create_dir_all(xtmp.join(".X11-unix")).unwrap();
+                let w = UnixListener::bind(run2.join("wayland-1")).unwrap();
+                let x = UnixListener::bind(xtmp.join(".X11-unix/X0")).unwrap();
+                std::thread::sleep(Duration::from_millis(2500));
+                (w, x)
+            });
+            std::env::set_var("XDG_CURRENT_DESKTOP", "GNOME");
+            let opts = session_opts(d.path(), spec.clone());
+            let seen = o("record.out");
+            assert_eq!(
+                supervise_with(
+                    &[
+                        "sh".into(),
+                        "-c".into(),
+                        format!(
+                            "sleep 2; cat {}/{} > {seen}",
+                            run.display(),
+                            crate::session_env::FILE
+                        )
+                    ],
+                    &opts,
+                )
+                .unwrap(),
+                0
+            );
+            let record = fs::read_to_string(&seen).unwrap();
+            assert!(record.contains("WAYLAND_DISPLAY=wayland-1\n"), "{record}");
+            assert!(record.contains("DISPLAY=:0\n"), "{record}");
+            assert!(record.contains("XDG_CURRENT_DESKTOP=Test\n"), "{record}");
+            assert!(record.contains("XDG_SESSION_TYPE=wayland\n"), "{record}");
+            assert!(
+                !crate::session_env::path(&run).exists(),
+                "the session removes its record when it ends"
+            );
+
+            // A terminal (no display of its own) started while that session runs gets its display.
+            let (w, x) = opened.join().unwrap();
+            crate::session_env::write(
+                &run,
+                1,
+                &[
+                    ("WAYLAND_DISPLAY", "wayland-1".to_string()),
+                    ("DISPLAY", ":0".to_string()),
+                    ("XDG_CURRENT_DESKTOP", "GNOME".to_string()),
+                ],
+            )
+            .unwrap();
+            std::env::remove_var("WAYLAND_DISPLAY");
+            std::env::remove_var("XDG_CURRENT_DESKTOP");
+            let term = o("terminal.out");
+            let show = format!("echo \"$WAYLAND_DISPLAY $DISPLAY $XDG_CURRENT_DESKTOP\" > {term}");
+            assert_eq!(
+                supervise(&["sh".into(), "-c".into(), show.clone()]).unwrap(),
+                0
+            );
+            assert_eq!(
+                fs::read_to_string(&term).unwrap().trim(),
+                "wayland-1 :0 GNOME"
+            );
+            // Once the session is gone its record means nothing.
+            drop((w, x));
+            assert_eq!(supervise(&["sh".into(), "-c".into(), show]).unwrap(), 0);
+            assert_eq!(fs::read_to_string(&term).unwrap().trim(), "");
+            let _ = fs::remove_file(crate::session_env::path(&run));
+            let _ = fs::remove_file(run.join("wayland-1"));
+            std::env::set_var("WAYLAND_DISPLAY", "wayland-0");
+        }
 
         // --session without a configured session is not-found
         let empty = tempfile::tempdir().unwrap();

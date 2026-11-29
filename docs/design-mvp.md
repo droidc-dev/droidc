@@ -464,6 +464,14 @@ already set; once the session compositor's own `wayland-N` socket appears, droid
 `UpdateActivationEnvironment`, so D-Bus-activated apps open in the session, not on the host compositor.
 The session bus is the container's (see "One bus per container" below), shared with its terminals.
 
+Terminals get the session's display too (#169). droidc writes `$XDG_RUNTIME_DIR/droidc/session.env`
+(mode 0600, owned by the supervising pid) with `WAYLAND_DISPLAY` and the `XDG_*` desktop variables once
+the compositor's socket appears, and adds `DISPLAY` and `XAUTHORITY` once Xwayland's
+`/tmp/.X11-unix/X<n>` answers. A plain `droidc supervise -- …` (how Selkie starts a terminal) that has no
+`WAYLAND_DISPLAY` of its own takes the record's variables, but only while its Wayland socket still
+answers; `DISPLAY` and `XAUTHORITY` only while that X socket answers. The session removes the record when
+it ends, and a stale one is ignored rather than trusted.
+
 Before the compositor starts, and again when the session ends, droidc clears what dead sessions left
 (#12): `wayland-N` sockets that refuse connections and whose `.lock` nobody holds (libwayland keeps an
 exclusive `flock` on it), `/tmp/.X11-unix/X<n>` sockets that refuse connections with their
