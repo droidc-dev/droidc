@@ -8,6 +8,11 @@ fi
 
 dist=$1
 out=$2
+protocol=${DROIDC_HOST_LINK_PROTOCOL:-}
+if [[ ! $protocol =~ ^[0-9]+$ ]]; then
+  echo "DROIDC_HOST_LINK_PROTOCOL must be set to a plain non-negative integer" >&2
+  exit 1
+fi
 root=$(cd "$(dirname "$0")/.." && pwd)
 version=${DROIDC_ARTIFACT_VERSION:-$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version = "\(.*\)"/\1/p;}' "$root/Cargo.toml")}
 revision=${DROIDC_ARTIFACT_REVISION:-$(git -C "$root" rev-parse HEAD)}
@@ -34,10 +39,13 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 jq -n --arg version "$version" --arg revision "$revision" --arg source "$source" \
-  --arg created "$created" --arg licenses "$licenses" \
+  --arg created "$created" --arg licenses "$licenses" --arg protocol "$protocol" \
+  --arg selkie_min_version "${DROIDC_SELKIE_MIN_VERSION:-}" \
   '{"org.opencontainers.image.version":$version,"org.opencontainers.image.revision":$revision,
     "org.opencontainers.image.source":$source,"org.opencontainers.image.created":$created,
-    "org.opencontainers.image.licenses":$licenses}' > "$tmp/annotations.json"
+    "org.opencontainers.image.licenses":$licenses,"io.github.droidc.host-link.protocol":$protocol}
+    + (if $selkie_min_version == "" then {} else {"io.github.droidc.selkie.min-version":$selkie_min_version} end)' \
+  > "$tmp/annotations.json"
 
 blob_descriptor() {
   local file=$1 media_type=$2 title=${3:-} digest size

@@ -17,6 +17,7 @@ done
 export DROIDC_ARTIFACT_VERSION=1.2.3 DROIDC_ARTIFACT_REVISION=0123456789
 export DROIDC_ARTIFACT_SOURCE=https://github.com/droidc-dev/droidc
 export DROIDC_ARTIFACT_CREATED=2026-01-02T03:04:05Z DROIDC_ARTIFACT_LICENSES=MIT
+export DROIDC_HOST_LINK_PROTOCOL=0 DROIDC_SELKIE_MIN_VERSION=1.2.0
 "$root/scripts/pack-engine-artifact.sh" "$dist" "$out"
 
 jq -e '.imageLayoutVersion == "1.0.0"' "$out/oci-layout" > /dev/null
@@ -29,7 +30,9 @@ jq -e '
     "org.opencontainers.image.revision":"0123456789",
     "org.opencontainers.image.source":"https://github.com/droidc-dev/droidc",
     "org.opencontainers.image.created":"2026-01-02T03:04:05Z",
-    "org.opencontainers.image.licenses":"MIT"
+    "org.opencontainers.image.licenses":"MIT",
+    "io.github.droidc.host-link.protocol":"0",
+    "io.github.droidc.selkie.min-version":"1.2.0"
   }' "$out/index.json" > /dev/null
 
 check_descriptor() {
@@ -70,6 +73,38 @@ for platform in arm64 amd64; do
     cmp "$dist/$file" "$out/blobs/sha256/$(jq -r '.digest | ltrimstr("sha256:")' <<< "$layer")"
   done
 done
+
+export DROIDC_HOST_LINK_PROTOCOL=42
+for min_version in unset empty; do
+  if [ "$min_version" = unset ]; then
+    unset DROIDC_SELKIE_MIN_VERSION
+  else
+    export DROIDC_SELKIE_MIN_VERSION=
+  fi
+  optional_out=$tmp/layout-$min_version
+  "$root/scripts/pack-engine-artifact.sh" "$dist" "$optional_out"
+  jq -e '.annotations["io.github.droidc.host-link.protocol"] == "42" and
+    (.annotations | has("io.github.droidc.selkie.min-version") | not)' "$optional_out/index.json" > /dev/null
+  while IFS= read -r digest; do
+    jq -e --slurpfile index "$optional_out/index.json" '.annotations == $index[0].annotations' \
+      "$optional_out/blobs/sha256/$digest" > /dev/null
+  done < <(jq -r '.manifests[].digest | ltrimstr("sha256:")' "$optional_out/index.json")
+done
+
+for protocol in unset '' -1 1.0 abc '1 2' '+1'; do
+  if [ "$protocol" = unset ]; then
+    unset DROIDC_HOST_LINK_PROTOCOL
+  else
+    export DROIDC_HOST_LINK_PROTOCOL=$protocol
+  fi
+  if "$root/scripts/pack-engine-artifact.sh" "$dist" "$tmp/invalid" 2>"$tmp/error"; then
+    echo "Expected invalid host-link protocol to be rejected: $protocol" >&2
+    exit 1
+  fi
+  grep -q 'DROIDC_HOST_LINK_PROTOCOL must be set to a plain non-negative integer' "$tmp/error"
+  [ ! -e "$tmp/invalid" ]
+done
+export DROIDC_HOST_LINK_PROTOCOL=0
 
 if "$root/scripts/pack-engine-artifact.sh" "$dist" "$out" 2>/dev/null; then
   echo "Expected nonempty output directory to be rejected" >&2

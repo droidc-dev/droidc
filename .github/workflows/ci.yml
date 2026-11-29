@@ -161,6 +161,9 @@ jobs:
         run: |
           shellcheck scripts/pack-engine-artifact.sh tests/pack-engine-artifact.sh
           tests/pack-engine-artifact.sh
+          chmod +x dist/droidc-x86_64-linux-musl
+          DROIDC_HOST_LINK_PROTOCOL=$(dist/droidc-x86_64-linux-musl --json version | jq -er '.data.host_link_protocol')
+          export DROIDC_HOST_LINK_PROTOCOL
           scripts/pack-engine-artifact.sh dist engine-oci
           jq -e '([.manifests[].platform] | sort_by(.architecture)) ==
             [{"os":"android","architecture":"amd64"},{"os":"android","architecture":"arm64"}]' engine-oci/index.json
