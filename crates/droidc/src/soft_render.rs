@@ -177,11 +177,16 @@ fn write_marker(path: &Path, marked: &[String]) -> std::io::Result<()> {
     std::fs::write(path, marked.join("\n") + "\n")
 }
 
-/// Whether `exec` starts GNOME Shell, the only session these extensions belong to.
+/// Whether `exec` starts GNOME Shell, the only session these extensions belong to. A leading
+/// `env NAME=value ...`, as desktop entries often write it, is skipped.
 pub fn is_gnome_shell(exec: &[String]) -> bool {
-    exec.first()
-        .and_then(|p| Path::new(p).file_name())
-        .is_some_and(|n| n == "gnome-shell")
+    let name = |p: &String| Path::new(p).file_name().map(|n| n.to_owned());
+    let mut args = exec.iter();
+    let mut first = args.next();
+    if first.and_then(name).is_some_and(|n| n == "env") {
+        first = args.find(|a| !a.contains('='));
+    }
+    first.and_then(name).is_some_and(|n| n == "gnome-shell")
 }
 
 /// Applies the policy for a session about to start. Every failure is a warning: the session starts
@@ -297,6 +302,20 @@ mod tests {
         assert!(is_gnome_shell(&s(&["gnome-shell"])));
         assert!(!is_gnome_shell(&s(&["phosh-session"])));
         assert!(!is_gnome_shell(&[]));
+        assert!(is_gnome_shell(&s(&[
+            "env",
+            "MUTTER_DEBUG=screen-cast",
+            "gnome-shell",
+            "--headless"
+        ])));
+        assert!(is_gnome_shell(&s(&[
+            "/usr/bin/env",
+            "A=1",
+            "B=2",
+            "/usr/bin/gnome-shell"
+        ])));
+        assert!(!is_gnome_shell(&s(&["env", "A=1", "phosh-session"])));
+        assert!(!is_gnome_shell(&s(&["env", "A=1"])));
     }
 
     #[test]
