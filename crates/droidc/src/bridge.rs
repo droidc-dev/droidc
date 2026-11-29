@@ -94,6 +94,10 @@ const CHECK_EVERY: Duration = Duration::from_secs(2);
 const MAX_RESTARTS_PER_MINUTE: usize = 5;
 /// How long after Mutter's monitors change the bridge reports what the stream did meanwhile.
 const REPORT_AFTER_CHANGE: Duration = Duration::from_secs(3);
+/// With no frame from gst this long after Mutter's monitors change, the bridge logs the
+/// PipeWire state of the stream (see [`stream_report`]): it tells a stream Mutter paused or
+/// renegotiated apart from one that just has nothing new to draw.
+const STALL_AFTER_CHANGE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub struct Opts {
@@ -631,6 +635,92 @@ pub fn run(opts: &Opts) -> Result<i32> {
 struct Frames {
     latest: Option<Vec<u8>>,
     ended: bool,
+    /// Frames read from gst, shown or not.
+    read: u64,
+}
+
+/// The PipeWire state of Mutter's stream node `node`, our capture node and the links between
+/// them, from `pw-dump`, as one line for the log.
+fn stream_report(node: u32) -> String {
+    match Command::new("pw-dump").stderr(Stdio::null()).output() {
+        Ok(o) if o.status.success() => {
+            summarize_dump(&String::from_utf8_lossy(&o.stdout), node, &capture_name())
+        }
+        Ok(o) => format!("pw-dump exited with {}", o.status),
+        Err(e) => format!("pw-dump: {e}"),
+    }
+}
+
+/// See [`stream_report`]: `dump` is `pw-dump`'s JSON.
+fn summarize_dump(dump: &str, node: u32, capture: &str) -> String {
+    use serde_json::Value;
+    let Ok(Value::Array(objs)) = serde_json::from_str::<Value>(dump) else {
+        return "pw-dump printed no JSON array".into();
+    };
+    let id_of = |o: &Value| o.get("id").and_then(Value::as_u64);
+    let info = |o: &Value, k: &str| o.pointer(&format!("/info/{k}")).cloned();
+    let text = |v: Option<Value>| match v {
+        Some(Value::String(s)) => s,
+        Some(Value::Null) | None => "-".into(),
+        Some(v) => v.to_string(),
+    };
+    let is = |o: &Value, t: &str| {
+        o.get("type").and_then(Value::as_str) == Some(&format!("PipeWire:Interface:{t}"))
+    };
+    let cap_id = objs
+        .iter()
+        .find(|o| {
+            is(o, "Node")
+                && o.pointer("/info/props/node.name").and_then(Value::as_str) == Some(capture)
+        })
+        .and_then(id_of);
+    let format = |o: &Value| match o.pointer("/info/params/Format/0") {
+        Some(f) => format!(
+            " {} {}x{} @{}",
+            text(f.get("format").cloned()),
+            text(f.pointer("/size/width").cloned()),
+            text(f.pointer("/size/height").cloned()),
+            text(f.pointer("/framerate").cloned()),
+        ),
+        None => " (no format)".into(),
+    };
+    let mut parts = Vec::new();
+    for (label, id) in [
+        ("Mutter's node", Some(node as u64)),
+        ("capture node", cap_id),
+    ] {
+        match id.and_then(|id| objs.iter().find(|o| is(o, "Node") && id_of(o) == Some(id))) {
+            Some(o) => parts.push(format!(
+                "{label} {} {} error {}{}",
+                id.unwrap_or_default(),
+                text(info(o, "state")),
+                text(info(o, "error")),
+                format(o)
+            )),
+            None => parts.push(format!("{label} not found")),
+        }
+    }
+    let links: Vec<String> = objs
+        .iter()
+        .filter(|o| {
+            is(o, "Link")
+                && info(o, "output-node-id").and_then(|v| v.as_u64()) == Some(node as u64)
+                && (cap_id.is_none() || info(o, "input-node-id").and_then(|v| v.as_u64()) == cap_id)
+        })
+        .map(|o| {
+            format!(
+                "{} error {}",
+                text(info(o, "state")),
+                text(info(o, "error"))
+            )
+        })
+        .collect();
+    if links.is_empty() {
+        parts.push("no link between them".into());
+    } else {
+        parts.push(format!("link(s): {}", links.join(", ")));
+    }
+    parts.join("; ")
 }
 
 /// One gst capture of the recorded monitor, at the window size.
@@ -668,6 +758,7 @@ impl Capture {
                     let mut f = frames.lock().unwrap();
                     if ok {
                         f.latest = Some(buf);
+                        f.read += 1;
                     } else {
                         f.ended = true;
                     }
@@ -747,15 +838,20 @@ fn present(opts: &Opts, remote: Arc<Remote>) -> Result<i32> {
     // showing them.
     let mut taken: u64 = 0;
     let mut since_change: Option<(Instant, u64, u64)> = None;
+    // When the monitors last changed and how many frames gst had given then, until a frame
+    // comes or the stall is reported.
+    let mut stall_watch: Option<(Instant, u64)> = None;
     let code = loop {
         queue.dispatch_pending(&mut st).map_err(wl_err)?;
         if st.closed {
             break 0;
         }
+        let read = cap.frames.lock().unwrap().read;
         if changed.swap(false, Ordering::SeqCst) {
             quick_checks = 4;
             next_check = Instant::now() + Duration::from_millis(250);
             since_change = Some((Instant::now(), taken, st.commits));
+            stall_watch = Some((Instant::now(), read));
         }
         if let Some((at, t0, c0)) = since_change {
             if at.elapsed() >= REPORT_AFTER_CHANGE {
@@ -766,6 +862,24 @@ fn present(opts: &Opts, remote: Arc<Remote>) -> Result<i32> {
                     taken - t0,
                     st.commits - c0,
                     st.waiting_note(),
+                );
+            }
+        }
+        if let Some((at, r0)) = stall_watch {
+            if read != r0 {
+                if at.elapsed() >= REPORT_AFTER_CHANGE {
+                    eprintln!(
+                        "bridge: the stream's first frame after the monitor change came {:.1}s after it",
+                        at.elapsed().as_secs_f32()
+                    );
+                }
+                stall_watch = None;
+            } else if at.elapsed() >= STALL_AFTER_CHANGE {
+                stall_watch = None;
+                eprintln!(
+                    "bridge: no frame from the stream {}s after Mutter's monitors changed; {}",
+                    at.elapsed().as_secs(),
+                    stream_report(st.remote.node)
                 );
             }
         }
@@ -1372,6 +1486,35 @@ wayland_client::delegate_noop!(State: ignore wl_surface::WlSurface);
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_stall_report_names_the_nodes_states_formats_and_link() {
+        let dump = r#"[
+          {"id": 56, "type": "PipeWire:Interface:Node", "info": {"state": "paused", "error": null,
+            "props": {"node.name": "gnome-shell"},
+            "params": {"Format": [{"format": "BGRx", "size": {"width": 1080, "height": 1920},
+              "framerate": {"num": 0, "denom": 1}}]}}},
+          {"id": 70, "type": "PipeWire:Interface:Node", "info": {"state": "running", "error": null,
+            "props": {"node.name": "droidc-bridge-1"}, "params": {}}},
+          {"id": 80, "type": "PipeWire:Interface:Link", "info": {"output-node-id": 56,
+            "input-node-id": 70, "state": "active", "error": null}},
+          {"id": 81, "type": "PipeWire:Interface:Link", "info": {"output-node-id": 9,
+            "input-node-id": 70, "state": "error", "error": "x"}}
+        ]"#;
+        assert_eq!(
+            super::summarize_dump(dump, 56, "droidc-bridge-1"),
+            "Mutter's node 56 paused error - BGRx 1080x1920 @{\"num\":0,\"denom\":1}; \
+             capture node 70 running error - (no format); link(s): active error -"
+        );
+        assert_eq!(
+            super::summarize_dump("[]", 56, "droidc-bridge-1"),
+            "Mutter's node not found; capture node not found; no link between them"
+        );
+        assert_eq!(
+            super::summarize_dump("not json", 56, "x"),
+            "pw-dump printed no JSON array"
+        );
+    }
+
     use super::*;
 
     #[test]
