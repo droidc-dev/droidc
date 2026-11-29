@@ -58,6 +58,23 @@ fn trace(msg: std::fmt::Arguments) {
     }
 }
 
+// ---- socket --------------------------------------------------------------------------------------
+
+#[unsafe(no_mangle)]
+pub extern "C" fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int {
+    if domain == libc::AF_NETLINK && protocol == libc::NETLINK_AUDIT {
+        set_errno(libc::EPROTONOSUPPORT);
+        return -1;
+    }
+    type Socket = unsafe extern "C" fn(c_int, c_int, c_int) -> c_int;
+    let Some(real) = real!("socket", Socket) else {
+        set_errno(libc::ENOSYS);
+        return -1;
+    };
+    // SAFETY: socket takes only integer arguments, forwarded unchanged.
+    unsafe { real(domain, ty, protocol) }
+}
+
 // ---- gathering -----------------------------------------------------------------------------------
 
 struct Sock(c_int);
