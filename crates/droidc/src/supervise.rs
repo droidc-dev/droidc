@@ -1383,8 +1383,13 @@ fn start_session(
         // Before the shell reads its extension list: blur on llvmpipe pins several cores (#67).
         crate::soft_render::apply(|k| std::env::var(k).ok());
     }
+    let gnome = crate::soft_render::is_gnome_shell(&exec);
+    if gnome {
+        // Before the shell, which (with Mutter) calls it as it starts (#68).
+        start_session_manager(services);
+    }
     // GNOME's settings daemons, once the shell's display is up (#68).
-    let gsd = crate::soft_render::is_gnome_shell(&exec).then(|| std::sync::Arc::clone(services));
+    let gsd = gnome.then(|| std::sync::Arc::clone(services));
     announce_session_display(dir, &host_display, user_manager, record, gsd);
     Ok(match spec.renderer {
         Renderer::Wayland => {
@@ -1554,6 +1559,24 @@ fn announce_session_display(
     });
 }
 
+/// `droidc session-manager` (this binary; DROIDC_SESSION_MANAGER replaces it in tests), watched like the
+/// session's services, its [`crate::session_manager::LOGGED_OUT`] exit ending the session.
+fn start_session_manager(services: &Services) {
+    let argv = match std::env::var("DROIDC_SESSION_MANAGER") {
+        Ok(b) if !b.is_empty() => vec![b],
+        _ => vec![
+            std::env::current_exe()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "droidc".into()),
+            "session-manager".into(),
+        ],
+    };
+    match services.start("session-manager".into(), argv, Vec::new()) {
+        Ok(_) => services.last_ends_session(),
+        Err(e) => eprintln!("warn: session-manager: {e}"),
+    }
+}
+
 /// Starts the image's gnome-settings-daemon plugins ([`crate::gsd`]): those that need X (`x11`) once
 /// the session's X display answers, the others once its Wayland display does. `vars` is the session's
 /// environment (display, desktop). A daemon whose bus name already has an owner is left alone.
@@ -1672,14 +1695,13 @@ fn wait_for_any(critical: &[Child], services: &Services) -> Result<i32> {
         match rustix::process::wait(rustix::process::WaitOptions::empty()) {
             Ok(Some((p, st))) => {
                 let p = p.as_raw_nonzero().get();
-                let status = || {
-                    st.exit_status()
-                        .map(|c| format!("status {c}"))
-                        .or_else(|| st.terminating_signal().map(|s| format!("signal {s}")))
-                        .unwrap_or_else(|| "unknown status".into())
-                };
-                if services.reaped(p as u32, status) {
-                    continue;
+                match services.reaped(p as u32, st.exit_status(), st.terminating_signal()) {
+                    Reaped::Watched => continue,
+                    Reaped::LoggedOut => {
+                        eprintln!("droidc supervise: logged out");
+                        return Ok(0);
+                    }
+                    Reaped::NotOurs => {}
                 }
                 if let Some(i) = pids.iter().position(|&c| c == p) {
                     if i > 0 {
@@ -1706,6 +1728,17 @@ struct Service {
     child: Child,
     started: Instant,
     restarts: u32,
+    /// The session manager stand-in, whose exit with [`crate::session_manager::LOGGED_OUT`] ends the
+    /// session.
+    ends_session: bool,
+}
+
+/// What a reaped pid was.
+#[derive(Debug, PartialEq, Eq)]
+enum Reaped {
+    NotOurs,
+    Watched,
+    LoggedOut,
 }
 
 /// The session's services, shared with the threads that start some once the session is up (gsd,
@@ -1744,21 +1777,32 @@ impl Services {
             child,
             started: Instant::now(),
             restarts: 0,
+            ends_session: false,
         });
         Ok(true)
     }
 
+    /// Marks the service started last as the session manager ([`Service::ends_session`]).
+    fn last_ends_session(&self) {
+        if let Some(s) = self.lock().0.last_mut() {
+            s.ends_session = true;
+        }
+    }
+
     /// Whether `pid` was one of these; if so its exit is logged (and an early one restarted).
-    fn reaped(&self, pid: u32, status: impl FnOnce() -> String) -> bool {
+    fn reaped(&self, pid: u32, code: Option<i32>, signal: Option<i32>) -> Reaped {
         let mut g = self.lock();
         let closed = g.1;
         match g.0.iter_mut().find(|s| s.child.id() == pid) {
-            Some(_) if closed => true,
-            Some(svc) => {
-                svc.exited(&status());
-                true
+            None => Reaped::NotOurs,
+            Some(_) if closed => Reaped::Watched,
+            Some(svc) if svc.ends_session && code == Some(crate::session_manager::LOGGED_OUT) => {
+                Reaped::LoggedOut
             }
-            None => false,
+            Some(svc) => {
+                svc.exited(code, signal);
+                Reaped::Watched
+            }
         }
     }
 
@@ -1784,15 +1828,24 @@ const MAX_RESTARTS: u32 = 3;
 const PIPEWIRE_WAIT: Duration = Duration::from_secs(10);
 
 impl Service {
-    /// Called once its process was reaped: logs it and, after an early exit, starts it again after a
+    /// Called once its process was reaped: logs it and, after an early failure, starts it again after a
     /// short backoff (250 ms, then doubling).
-    fn exited(&mut self, status: &str) {
+    fn exited(&mut self, code: Option<i32>, signal: Option<i32>) {
         let ran = self.started.elapsed();
+        let status = match (code, signal) {
+            (Some(c), _) => format!("status {c}"),
+            (None, Some(s)) => format!("signal {s}"),
+            (None, None) => "unknown status".into(),
+        };
         eprintln!(
             "droidc supervise: session service {} exited ({status}) after {:.1}s",
             self.name,
             ran.as_secs_f64()
         );
+        // Exiting 0 is meant (another instance already serves, say), not a lost race.
+        if code == Some(0) {
+            return;
+        }
         if ran >= EARLY_EXIT || self.restarts >= MAX_RESTARTS {
             if ran < EARLY_EXIT {
                 eprintln!(
@@ -2435,7 +2488,7 @@ mod tests {
     }
 
     #[test]
-    fn restarts_only_early_exits() {
+    fn restarts_only_early_failures() {
         let _lock = child_lock();
         let start = |argv: &[&str]| {
             let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
@@ -2446,26 +2499,39 @@ mod tests {
                 env: vec![("WAYLAND_DISPLAY".into(), Some("wayland-0".into()))],
                 started: Instant::now(),
                 restarts: 0,
+                ends_session: false,
             }
         };
-        let mut s = start(&["true"]);
+        let mut s = start(&["false"]);
         for n in 1..=MAX_RESTARTS {
             let _ = s.child.wait();
             let pid = s.child.id();
-            s.exited("status 0");
+            s.exited(Some(1), None);
             assert_eq!(s.restarts, n);
             assert_ne!(s.child.id(), pid, "restarted");
         }
         let _ = s.child.wait();
         let pid = s.child.id();
-        s.exited("status 0");
+        s.exited(Some(1), None);
         assert_eq!((s.restarts, s.child.id()), (MAX_RESTARTS, pid), "gave up");
-        // one that ran past the first seconds stays stopped
+        // killed by a signal counts as a failure
+        let mut s = start(&["false"]);
+        let _ = s.child.wait();
+        s.exited(None, Some(11));
+        assert_eq!(s.restarts, 1);
+        let _ = s.child.wait();
+        // exiting 0 is meant, even at once
         let mut s = start(&["true"]);
+        let _ = s.child.wait();
+        let pid = s.child.id();
+        s.exited(Some(0), None);
+        assert_eq!((s.restarts, s.child.id()), (0, pid));
+        // one that ran past the first seconds stays stopped
+        let mut s = start(&["false"]);
         let _ = s.child.wait();
         s.started = Instant::now() - EARLY_EXIT;
         let pid = s.child.id();
-        s.exited("status 1");
+        s.exited(Some(1), None);
         assert_eq!((s.restarts, s.child.id()), (0, pid));
     }
 
@@ -2478,8 +2544,18 @@ mod tests {
         let argv = vec![
             "sh".to_string(),
             "-c".into(),
-            format!("echo $GSD_TEST > {}", out.display()),
+            format!("echo $GSD_TEST > {}; exit 1", out.display()),
         ];
+        let reap = |pid: u32| {
+            rustix::process::waitpid(
+                Some(rustix::process::Pid::from_raw(pid as i32).unwrap()),
+                rustix::process::WaitOptions::empty(),
+            )
+            .unwrap()
+            .unwrap()
+            .1
+            .exit_status()
+        };
         assert!(svcs
             .start(
                 "t".into(),
@@ -2488,27 +2564,34 @@ mod tests {
             )
             .unwrap());
         let pid = svcs.lock().0[0].child.id();
-        let (p, _) = rustix::process::waitpid(
-            Some(rustix::process::Pid::from_raw(pid as i32).unwrap()),
-            rustix::process::WaitOptions::empty(),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(p.as_raw_nonzero().get() as u32, pid);
+        let code = reap(pid);
         assert_eq!(fs::read_to_string(&out).unwrap().trim(), "x11");
-        // reaped: logged and restarted (it exited at once)
-        assert!(svcs.reaped(pid, || "status 0".into()));
+        // reaped: logged and restarted (it failed at once)
+        assert_eq!(svcs.reaped(pid, code, None), Reaped::Watched);
         assert_eq!(svcs.lock().0[0].restarts, 1);
-        assert!(!svcs.reaped(1, || unreachable!()), "not ours");
+        assert_eq!(svcs.reaped(1, Some(0), None), Reaped::NotOurs);
+        // the session manager's log-out exit ends the session; another exit of it is a failure
+        let sm = vec![
+            "sh".to_string(),
+            "-c".into(),
+            format!("exit {}", crate::session_manager::LOGGED_OUT),
+        ];
+        assert!(svcs.start("session-manager".into(), sm, vec![]).unwrap());
+        svcs.last_ends_session();
+        let sm_pid = svcs.lock().0[1].child.id();
+        let code = reap(sm_pid);
+        assert_eq!(svcs.reaped(sm_pid, code, None), Reaped::LoggedOut);
+        let restarted = svcs.lock().0[0].child.id();
         let pids = svcs.close();
-        assert_eq!(pids.len(), 1);
+        assert_eq!(pids.len(), 2);
         assert!(!svcs.start("late".into(), argv, vec![]).unwrap(), "closed");
-        assert!(
-            svcs.reaped(pids[0], || unreachable!()),
+        let code = reap(restarted);
+        assert_eq!(
+            svcs.reaped(restarted, code, None),
+            Reaped::Watched,
             "no restart once closed"
         );
         assert_eq!(svcs.lock().0[0].restarts, 1);
-        let _ = svcs.lock().0[0].child.wait();
     }
 
     #[test]
