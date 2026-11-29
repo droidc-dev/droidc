@@ -24,8 +24,9 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # proot for the bwrap sandbox round trip (spawn::tests::a_sandbox_request_runs_under_proot);
-      # PipeWire, WirePlumber and their tools for tests/audio_out.rs
-      - run: sudo apt-get update && sudo apt-get install -y proot pipewire pipewire-bin wireplumber dbus-daemon
+      # PipeWire, WirePlumber and their tools for tests/audio_out.rs; dbus-broker for
+      # broker::tests::a_bus_with_activation
+      - run: sudo apt-get update && sudo apt-get install -y proot pipewire pipewire-bin wireplumber dbus-daemon dbus-broker
       - run: cargo test --workspace
         # includes tests/net.rs: real keyless verification of ghcr.io/projectbluefin/bluefin-lts
         # from manifests + .sig only (no layers)

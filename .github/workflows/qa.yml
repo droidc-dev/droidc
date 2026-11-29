@@ -185,8 +185,8 @@ jobs:
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-llvm-cov
-      # Same system packages as ci.yml's test job (proot, PipeWire).
-      - run: sudo apt-get update && sudo apt-get install -y proot pipewire pipewire-bin wireplumber dbus-daemon
+      # Same system packages as ci.yml's test job (proot, PipeWire, both D-Bus daemons).
+      - run: sudo apt-get update && sudo apt-get install -y proot pipewire pipewire-bin wireplumber dbus-daemon dbus-broker
       - name: Run the tests under coverage
         run: |
           mkdir -p coverage

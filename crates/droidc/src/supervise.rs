@@ -14,10 +14,8 @@
 use crate::error::{Context, Error, Result};
 use crate::session::{self, Renderer, SessionSpec};
 use std::fs;
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::CommandExt;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -112,8 +110,10 @@ fn start_dbus(
     Ok((addr, child))
 }
 
-/// A bus on `socket`, exported as `var`. `dbus-daemon` first: it activates `.service` files itself,
-/// while `dbus-broker-launch` hands activation to systemd, which can't run here. Best effort.
+/// A bus on `socket`, exported as `var`. `dbus-daemon` first, as most images ship it; on images
+/// with only dbus-broker (RHEL 10 and its rebuilds), `dbus-broker` itself with droidc as its
+/// controller (see `broker.rs`): `dbus-broker-launch` hands activation to systemd and can't run
+/// here (#173, #194). Best effort.
 fn start_bus(socket: &std::path::Path, scope: &str, var: &str) -> Option<Child> {
     // Another supervisor (a terminal next to the desktop) may own a live bus here: share it rather
     // than replacing the socket under its clients.
@@ -121,31 +121,33 @@ fn start_bus(socket: &std::path::Path, scope: &str, var: &str) -> Option<Child> 
         std::env::set_var(var, format!("unix:path={}", socket.display()));
         return None;
     }
+    let system = scope == "system";
     let started = if let Some(bin) = find_in_path("dbus-daemon") {
         // The system configuration switches to the `dbus` user, which an app uid can't: the system
         // bus gets a configuration of its own (see `system_bus_config`), the session bus the image's.
-        let config = if scope == "system" {
+        let config = if system {
             system_bus_config(socket, std::path::Path::new(SYSTEM_SERVICES_DIR))
         } else {
             Ok(std::path::PathBuf::from("/usr/share/dbus-1/session.conf"))
         };
         config.and_then(|config| start_dbus(socket, &bin, &config, var))
-    } else {
-        let bin = find_in_path("dbus-broker-launch")?;
-        crate::journal::start(false);
-        if scope == "system" {
-            // Images with dbus-broker alone (Fedora 44 and later): its system.conf has
-            // `<user>dbus</user>`, and dropping to it fails as an app uid (`util_audit_drop_permissions`,
-            // EPERM or EINVAL), so the broker gets droidc's configuration too.
-            system_bus_config(socket, std::path::Path::new(SYSTEM_SERVICES_DIR)).and_then(
-                |config| {
-                    let config = config.to_string_lossy().into_owned();
-                    start_broker(socket, &bin, &["--scope", scope, "--config-file", &config])
-                },
+    } else if let Some(bin) = crate::broker::find() {
+        let (kind, dirs) = if system {
+            (
+                crate::broker::Scope::System,
+                system_services(socket, std::path::Path::new(SYSTEM_SERVICES_DIR)).map(|d| vec![d]),
             )
         } else {
-            start_broker(socket, &bin, &["--scope", scope])
-        }
+            (
+                crate::broker::Scope::Session,
+                Ok(crate::broker::session_service_dirs()),
+            )
+        };
+        dirs.and_then(|dirs| crate::broker::start(socket, &bin, kind, dirs))
+    } else {
+        Err(Error::not_found(
+            "the image has neither dbus-daemon nor dbus-broker",
+        ))
     };
     match started {
         Ok((addr, child)) => {
@@ -176,13 +178,10 @@ const SYSTEM_ACTIVATABLE: [(&str, &[&str]); 1] = [(
     &["FLATPAK_DISABLE_REVOKEFS=1"],
 )];
 
-/// Writes the configuration of the system bus on `socket` beside it: a session-style policy
-/// (everyone may own and call anything; it is all one uid), typed `system` so activated services get
-/// `DBUS_SYSTEM_BUS_ADDRESS`, and a service directory with copies of the image's `.service` files for
-/// `SYSTEM_ACTIVATABLE` from `services`, without `User=` (only a setuid launch helper could honour it)
-/// and `SystemdService=` (there is no system manager), and with their environment put in front of
-/// `Exec=` through `/usr/bin/env`. Returns the configuration's path.
-fn system_bus_config(
+/// The system bus's service directory beside `socket`: copies of the image's `.service` files for
+/// `SYSTEM_ACTIVATABLE` from `services`, without `User=` and `SystemdService=` and with their
+/// environment put in front of `Exec=` through `/usr/bin/env`. Returns its path.
+fn system_services(
     socket: &std::path::Path,
     services: &std::path::Path,
 ) -> Result<std::path::PathBuf> {
@@ -213,6 +212,23 @@ fn system_bus_config(
             .collect();
         fs::write(svc_dir.join(&file), kept).context(&file)?;
     }
+    Ok(svc_dir)
+}
+
+/// Writes the configuration of the system bus on `socket` beside it: a session-style policy
+/// (everyone may own and call anything; it is all one uid), typed `system` so activated services get
+/// `DBUS_SYSTEM_BUS_ADDRESS`, and a service directory with copies of the image's `.service` files for
+/// `SYSTEM_ACTIVATABLE` from `services`, without `User=` (only a setuid launch helper could honour it)
+/// and `SystemdService=` (there is no system manager), and with their environment put in front of
+/// `Exec=` through `/usr/bin/env`. Returns the configuration's path.
+fn system_bus_config(
+    socket: &std::path::Path,
+    services: &std::path::Path,
+) -> Result<std::path::PathBuf> {
+    let svc_dir = system_services(socket, services)?;
+    let dir = socket
+        .parent()
+        .ok_or_else(|| Error::invalid("system bus socket has no directory"))?;
     let config = dir.join("droidc-system.conf");
     let xml = format!(
         r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
@@ -238,9 +254,9 @@ fn system_bus_config(
     Ok(config)
 }
 
-const MACHINE_ID: &str = "/etc/machine-id";
+pub(crate) const MACHINE_ID: &str = "/etc/machine-id";
 
-fn is_valid_machine_id(s: &str) -> bool {
+pub(crate) fn is_valid_machine_id(s: &str) -> bool {
     let s = s.trim();
     s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()) && s.bytes().any(|b| b != b'0')
 }
@@ -249,7 +265,7 @@ fn is_valid_machine_id(s: &str) -> bool {
 /// in. There is no first boot here, and `sd_id128_get_machine` (dbus-broker-launch, systemd tools)
 /// fails with ENOMEDIUM until it is set. Generate a random id once; it is per-installation state,
 /// so droidc's `/etc` merge keeps it across upgrades. Returns whether it wrote the file.
-fn ensure_machine_id(path: &std::path::Path) -> std::io::Result<bool> {
+pub(crate) fn ensure_machine_id(path: &std::path::Path) -> std::io::Result<bool> {
     use std::io::Read;
     match fs::read_to_string(path) {
         Ok(cur) if is_valid_machine_id(&cur) => return Ok(false),
@@ -262,62 +278,6 @@ fn ensure_machine_id(path: &std::path::Path) -> std::io::Result<bool> {
     let id: String = raw.iter().map(|b| format!("{b:02x}")).collect();
     fs::write(path, format!("{id}\n"))?;
     Ok(true)
-}
-
-/// Socket-activate `dbus-broker-launch --scope user` by hand (without `--systemd`, nothing here runs
-/// the systemd user manager it expects): bind+listen `<dir>/bus`, pass it as fd 3 with `LISTEN_FDS=1`, `LISTEN_PID=<child pid>`.
-/// Returns the bus address and the running broker.
-fn start_broker(
-    path: &std::path::Path,
-    bin: &std::path::Path,
-    args: &[&str],
-) -> Result<(String, Child)> {
-    let _ = fs::remove_file(path);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).context(parent.display())?;
-    }
-    let listener = UnixListener::bind(path).context(path.display())?;
-    let fd = listener.as_raw_fd();
-    // `sh` sets LISTEN_PID to its own pid and execs the broker (same pid): no setenv between
-    // fork and exec, which could deadlock in a multithreaded process.
-    let mut cmd = Command::new("/bin/sh");
-    cmd.arg("-c")
-        .arg("LISTEN_PID=$$; export LISTEN_PID; exec \"$0\" \"$@\"")
-        .arg(bin)
-        .args(args)
-        .env_remove("WAYLAND_DISPLAY")
-        .env("LISTEN_FDS", "1")
-        .env("LISTEN_FDNAMES", "dbus.socket")
-        .stdin(Stdio::null());
-    // SAFETY: runs in the forked child before exec; only dup2/fcntl (async-signal-safe).
-    unsafe {
-        cmd.pre_exec(move || {
-            use rustix::io::{dup2, fcntl_setfd, FdFlags};
-            use std::os::fd::{BorrowedFd, FromRawFd, OwnedFd};
-            let src = BorrowedFd::borrow_raw(fd);
-            if fd == 3 {
-                fcntl_setfd(src, FdFlags::empty()).map_err(std::io::Error::from)?;
-            } else {
-                // dup2 onto fd 3 yields an fd without CLOEXEC.
-                let mut dst = OwnedFd::from_raw_fd(3);
-                dup2(src, &mut dst).map_err(std::io::Error::from)?;
-                std::mem::forget(dst);
-            }
-            Ok(())
-        });
-    }
-    let mut child = cmd.spawn().context(bin.display())?;
-    drop(listener);
-    // If it dies right away (no systemd environment), report failure.
-    std::thread::sleep(Duration::from_millis(250));
-    if let Some(st) = child.try_wait()? {
-        let _ = fs::remove_file(path);
-        return Err(Error::internal(format!(
-            "{} exited with {st}",
-            bin.display()
-        )));
-    }
-    Ok((format!("unix:path={}", path.display()), child))
 }
 
 fn start_session_bus(dir: &std::path::Path) -> Option<Child> {
@@ -999,8 +959,8 @@ fn start_system_services() -> Vec<Child> {
     if std::env::var_os("DBUS_SYSTEM_BUS_ADDRESS").is_none() {
         out.extend(start_system_bus());
     }
-    // They answer on that bus; without one (a dbus-broker-only image has no dbus-daemon to run a
-    // system bus on, and dbus-broker's system scope needs systemd and root) there is nothing to serve.
+    // They answer on that bus; without one (neither dbus-daemon nor dbus-broker started) there is
+    // nothing to serve.
     if std::env::var_os("DBUS_SYSTEM_BUS_ADDRESS").is_some() {
         out.extend(start_standin("login1", "DROIDC_LOGIN1"));
         out.extend(start_standin("polkit", "DROIDC_POLKIT"));
@@ -1216,7 +1176,7 @@ pub(crate) fn start_user_services(
             Err(_) => {
                 svc.stop();
                 return Err(Error::not_found(
-                    "no session bus: the image has neither dbus-daemon nor dbus-broker-launch",
+                    "no session bus: none could be started (see the warnings above)",
                 ));
             }
         }
@@ -1708,6 +1668,7 @@ pub(crate) static CHILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixListener;
 
     #[test]
     fn tmp_dirs_become_1777() {
@@ -1915,39 +1876,6 @@ mod tests {
             assert!(!ensure_machine_id(&p).unwrap());
             assert_eq!(fs::read_to_string(&p).unwrap(), id);
         }
-    }
-
-    #[test]
-    fn broker_gets_socket_activation_env() {
-        let _lock = child_lock();
-        let d = tempfile::tempdir().unwrap();
-        let out = d.path().join("out");
-        let script = d.path().join("fake-broker");
-        fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\nif [ -S /dev/fd/3 ]; then s=sock; else s=nosock; fi\necho \"$LISTEN_FDS $LISTEN_PID $$ $LISTEN_FDNAMES $s\" > {}\nsleep 2\n",
-                out.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        let (addr, mut child) = start_broker(&d.path().join("bus"), &script, &[]).unwrap();
-        assert_eq!(addr, format!("unix:path={}/bus", d.path().display()));
-        std::thread::sleep(Duration::from_millis(300));
-        let got = fs::read_to_string(&out).unwrap();
-        let f: Vec<&str> = got.split_whitespace().collect();
-        assert_eq!(f[0], "1");
-        assert_eq!(f[1], f[2], "LISTEN_PID must be the broker's pid");
-        assert_eq!(f[3], "dbus.socket");
-        assert_eq!(f[4], "sock");
-        let _ = child.kill();
-        let _ = child.wait();
-        // a broker that exits immediately is reported as a failure
-        let bad = d.path().join("bad");
-        fs::write(&bad, "#!/bin/sh\nexit 1\n").unwrap();
-        fs::set_permissions(&bad, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(start_broker(&d.path().join("bus"), &bad, &[]).is_err());
     }
 
     #[test]
