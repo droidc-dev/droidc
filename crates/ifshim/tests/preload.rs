@@ -122,6 +122,90 @@ fn deny_netlink() {
     }
 }
 
+/// Child half: exercise socket calls under the same netlink denial as Android.
+#[test]
+fn socket_helper() {
+    let Some(expected) = std::env::var_os("IFSHIM_SOCKET_ERRNO") else {
+        return;
+    };
+    let expected: i32 = expected.to_str().unwrap().parse().unwrap();
+    deny_netlink();
+    // SAFETY: socket and fcntl take integer arguments; successful fds are closed once.
+    unsafe {
+        for ty in [
+            libc::SOCK_RAW,
+            libc::SOCK_DGRAM,
+            libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        ] {
+            assert_eq!(libc::socket(libc::AF_NETLINK, ty, libc::NETLINK_AUDIT), -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(expected)
+            );
+        }
+        // Other netlink protocols must still reach the denied syscall.
+        assert_eq!(
+            libc::socket(libc::AF_NETLINK, libc::SOCK_RAW, libc::NETLINK_ROUTE),
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EACCES)
+        );
+        for domain in [libc::AF_UNIX, libc::AF_INET] {
+            let fd = libc::socket(
+                domain,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            );
+            assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+            assert_ne!(libc::fcntl(fd, libc::F_GETFL) & libc::O_NONBLOCK, 0);
+            assert_ne!(libc::fcntl(fd, libc::F_GETFD) & libc::FD_CLOEXEC, 0);
+            assert_eq!(libc::close(fd), 0);
+        }
+        assert_eq!(libc::socket(libc::AF_UNIX, 0, 0), -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESOCKTNOSUPPORT)
+        );
+    }
+}
+
+#[test]
+fn audit_socket_is_unsupported_and_other_sockets_are_unchanged() {
+    for preload in [false, true] {
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args([
+            "--exact",
+            "socket_helper",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(
+            "IFSHIM_SOCKET_ERRNO",
+            if preload {
+                libc::EPROTONOSUPPORT
+            } else {
+                libc::EACCES
+            }
+            .to_string(),
+        );
+        if preload {
+            c.env("LD_PRELOAD", shim());
+        } else {
+            c.env_remove("LD_PRELOAD");
+        }
+        let out = c.output().unwrap();
+        assert!(
+            out.status.success(),
+            "socket helper failed (preload {preload}): {}\n{}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}
+
 /// SAFETY: `a` is null or a sockaddr of the family it says.
 unsafe fn describe(a: *const libc::sockaddr) -> String {
     if a.is_null() {

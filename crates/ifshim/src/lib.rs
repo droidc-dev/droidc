@@ -15,6 +15,10 @@
 //! glibc's is, so the real `freeifaddrs` (a plain `free`) releases it; `if_nameindex` allocates the
 //! array and each name separately, as glibc's `if_freenameindex` expects. Neither is overridden.
 //!
+//! `socket(AF_NETLINK, ..., NETLINK_AUDIT)` returns `EPROTONOSUPPORT` so audit-aware programs
+//! (including Red Hat's sshd) treat auditing as unavailable rather than fatally forbidden.
+//! All other socket calls go to libc unchanged.
+//!
 //! Not covered: programs that open netlink themselves (`ip`, Go's `net.Interfaces()`, static
 //! binaries). That needs netlink emulation in proot.
 //!

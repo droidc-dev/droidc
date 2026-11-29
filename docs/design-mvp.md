@@ -597,6 +597,11 @@ glibc 2.28) answers both from the ioctls that still work (`SIOCGIFCONF` and the 
 `SIOCGIF*`), plus `/proc/net/if_inet6` and `/proc/net/dev` where they are readable. It calls the
 real function first, so it changes nothing where netlink works.
 
+The shim also makes `socket(AF_NETLINK, ..., NETLINK_AUDIT)` fail with `EPROTONOSUPPORT`,
+regardless of socket type. Android denies audit sockets with `EACCES`, which Red Hat's sshd
+treats as fatal during login; reporting audit as unavailable lets audit-aware programs continue
+without it. All other `socket()` calls are forwarded unchanged.
+
 supervise prepends it to its own `LD_PRELOAD` before it starts anything, so the shell, the buses
 and the session inherit it; proot's environment stays clean (proot is bionic). It does so only when
 the file exists and the guest's `/bin/sh` runs on glibc's loader: a glibc library preloaded into a
