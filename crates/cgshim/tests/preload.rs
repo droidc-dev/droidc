@@ -322,3 +322,40 @@ fn installing_a_seccomp_filter_is_reported_as_done_and_nothing_else_changes() {
         "without the shim the same calls fail (EFAULT): the test proves something"
     );
 }
+
+#[test]
+fn opens_allocate_nothing_while_the_programs_allocator_starts() {
+    // A program that replaces malloc and refuses every allocation while it opens files (Bun's
+    // mimalloc starting up on aarch64, droidc #221); see usbshim's tests/startup-malloc.c.
+    let dir = std::env::temp_dir().join(format!("cgshim-startup-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("startup-malloc");
+    let status = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
+        .arg("-O1")
+        .arg("-o")
+        .arg(&exe)
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../usbshim/tests/startup-malloc.c"
+        ))
+        .status()
+        .expect("run cc");
+    assert!(status.success(), "cc startup-malloc.c failed");
+    let out = Command::new(&exe)
+        .args([
+            "/proc/self/stat",
+            "/sys/kernel/mm/transparent_hugepage/hpage_pmd_size",
+            "/no/such/file",
+        ])
+        .env("LD_PRELOAD", shim())
+        .env_remove("CGSHIM_ROOT")
+        .env_remove("CGSHIM_TRACE")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

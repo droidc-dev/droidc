@@ -25,14 +25,18 @@ pub const CGROUP_FILES: [&str; 9] = [
 ];
 
 /// The tree's root, read once.
+///
+/// Allocates nothing unless `CGSHIM_ROOT` is set: the hooks call this on every open, and a program
+/// that replaces `malloc` may be inside its allocator's start-up when it opens a file (droidc #221).
 pub fn root() -> &'static Path {
-    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     ROOT.get_or_init(|| {
         std::env::var_os("CGSHIM_ROOT")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_ROOT))
     })
+    .as_deref()
+    .unwrap_or(Path::new(DEFAULT_ROOT))
 }
 
 /// Is `p` the root or something below it? (A prefix test on whole components, so
