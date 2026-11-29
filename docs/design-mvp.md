@@ -336,6 +336,12 @@ followed inside the rootfs and its target created. A failing `optional` mount is
 
 `DROIDC_ENTER_NO_NS=pid,ipc,...` skips those namespaces as if the kernel lacked them (testing).
 
+`DROIDC_SELF` gives the real droidc executable path for host-side re-exec. If `DROIDC_LAUNCHER`
+is also set, droidc runs `<launcher> <self> <args>` (for example, `/system/bin/linker64` for a
+[downloaded Android engine](design/engine-artifact.md#running-a-downloaded-engine-on-android)).
+Without `DROIDC_SELF`, droidc uses `current_exe()` and ignores `DROIDC_LAUNCHER`. Neither variable
+changes how droidc re-execs inside the guest.
+
 Unverified on Android: the link2symlink self-bind assumes `<root>` canonicalizes to the same path in
 su's mount namespace as in the app's when the chains were written (Magisk's namespace modes and
 Android's app data isolation may differ). If not, the record needs the canonical root used at unpack.
