@@ -23,10 +23,11 @@
 //!   `--virtual-monitor WxH`), it records that monitor. Its size is fixed, so when the window
 //!   changes size (the device turns) the frames are scaled to fit and input is scaled back.
 //! - When the session compositor has no monitor at all (`gnome-shell --headless` alone), it asks
-//!   for a virtual monitor (`RecordVirtual`) the size of the window. Mutter sizes that monitor to
-//!   the stream, so when the window changes size the bridge restarts the stream at the new size
-//!   and Mutter resizes the monitor in place: the session follows the device as it turns, keeps
-//!   its scale, and nothing restarts.
+//!   for a virtual monitor (`RecordVirtual`) the size of the window, each side rounded down to a
+//!   multiple of [`SIZE_STEP`] (see [`virtual_size`]). Mutter sizes that monitor to the stream, so
+//!   when the window changes size the bridge restarts the stream at the new size and Mutter
+//!   resizes the monitor in place: the session follows the device as it turns, keeps its scale,
+//!   and nothing restarts.
 //!
 //! Mutter stops a monitor stream when the monitor's logical size changes, as it does when the
 //! scale changes with fractional scaling on (GNOME Settings > Displays). The bridge then records
@@ -56,6 +57,20 @@ const SC_SESSION: &str = "org.gnome.Mutter.ScreenCast.Session";
 const SC_STREAM: &str = "org.gnome.Mutter.ScreenCast.Stream";
 const DISPLAY_CONFIG: &str = "org.gnome.Mutter.DisplayConfig";
 const DISPLAY_CONFIG_PATH: &str = "/org/gnome/Mutter/DisplayConfig";
+
+/// A virtual monitor's sides are a multiple of this. Mutter offers a fractional scale only where
+/// the monitor's logical size comes out in whole pixels on both sides, so a 1920x1600 monitor
+/// gets no 150% (1600 / 1.5 is not whole) and 1080x1857 no 200%. With both sides a multiple of 12,
+/// 133%, 150%, 200%, 300% and 400% always come out whole. The few pixels left over stay outside
+/// the buffer: the window is up to 11 pixels larger on each side than what the bridge draws.
+pub const SIZE_STEP: u32 = 12;
+
+/// The size of a virtual monitor for a `width`x`height` window: each side rounded down to
+/// [`SIZE_STEP`] (a side shorter than that is kept).
+pub fn virtual_size(width: u32, height: u32) -> (u32, u32) {
+    let step = |v: u32| if v >= SIZE_STEP { v - v % SIZE_STEP } else { v };
+    (step(width), step(height))
+}
 
 /// How often the bridge checks that its stream is still there.
 const CHECK_EVERY: Duration = Duration::from_secs(2);
@@ -573,7 +588,9 @@ pub fn run(opts: &Opts) -> Result<i32> {
     let code = match &opts.dump_frame {
         Some(out) => dump_frame(
             remote.node,
-            remote.is_virtual().then_some((opts.width, opts.height)),
+            remote
+                .is_virtual()
+                .then(|| virtual_size(opts.width, opts.height)),
             out,
         ),
         None => present(opts, remote.clone()),
@@ -670,7 +687,11 @@ fn watch_monitors(changed: Arc<AtomicBool>, wake: Arc<OwnedFd>) {
 }
 
 fn present(opts: &Opts, remote: Arc<Remote>) -> Result<i32> {
-    let (w, h) = (opts.width, opts.height);
+    let (w, h) = if remote.is_virtual() {
+        virtual_size(opts.width, opts.height)
+    } else {
+        (opts.width, opts.height)
+    };
     let (wake_r, wake_w) =
         rustix::pipe::pipe().map_err(|e| Error::internal(format!("pipe: {e}")))?;
     let wake_w = Arc::new(wake_w);
@@ -847,13 +868,18 @@ fn input_scale(start: (u32, u32), now: (u32, u32), virt: bool) -> (f64, f64) {
 }
 
 /// The size a configure asks for, if it is one to resize to: xdg_toplevel sends 0x0 when the
-/// client may choose, and the same size again on other changes (focus, states).
-fn configured_size(asked: (i32, i32), now: (u32, u32)) -> Option<(u32, u32)> {
+/// client may choose, and the same size again on other changes (focus, states). For a virtual
+/// monitor that is the [`virtual_size`] of the window.
+fn configured_size(asked: (i32, i32), now: (u32, u32), virt: bool) -> Option<(u32, u32)> {
     let (w, h) = asked;
     if w <= 0 || h <= 0 {
         return None;
     }
-    let size = (w as u32, h as u32);
+    let size = if virt {
+        virtual_size(w as u32, h as u32)
+    } else {
+        (w as u32, h as u32)
+    };
     (size != now).then_some(size)
 }
 
@@ -1093,7 +1119,8 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for State {
         if let xdg_surface::Event::Configure { serial } = ev {
             s.ack_configure(serial);
             st.configured = true;
-            if let Some(size) = configured_size(st.asked, (st.width, st.height)) {
+            let virt = st.remote.is_virtual();
+            if let Some(size) = configured_size(st.asked, (st.width, st.height), virt) {
                 st.resize = Some(size);
             }
         }
@@ -1327,13 +1354,48 @@ mod tests {
 
     #[test]
     fn resize_only_on_a_new_size() {
-        assert_eq!(configured_size((0, 0), (2560, 1600)), None);
-        assert_eq!(configured_size((2560, 1600), (2560, 1600)), None);
+        assert_eq!(configured_size((0, 0), (2560, 1600), false), None);
+        assert_eq!(configured_size((2560, 1600), (2560, 1600), false), None);
         assert_eq!(
-            configured_size((1600, 2560), (2560, 1600)),
+            configured_size((1600, 2560), (2560, 1600), false),
             Some((1600, 2560))
         );
-        assert_eq!(configured_size((-1, 2560), (2560, 1600)), None);
+        assert_eq!(configured_size((-1, 2560), (2560, 1600), false), None);
+    }
+
+    #[test]
+    fn virtual_monitors_are_sized_for_fractional_scales() {
+        // A tablet's 1920x1600 window: 1600 / 1.5 is not whole, 1596 / 1.5 is.
+        assert_eq!(virtual_size(1920, 1600), (1920, 1596));
+        assert_eq!(virtual_size(1080, 1857), (1080, 1848));
+        assert_eq!(virtual_size(1080, 1920), (1080, 1920));
+        assert_eq!(virtual_size(8, 1), (8, 1));
+        for (w, h) in [
+            (1920, 1600),
+            (1080, 1857),
+            (2560, 1600),
+            (1200, 1920),
+            (1366, 768),
+        ] {
+            let (vw, vh) = virtual_size(w, h);
+            assert!(w - vw < SIZE_STEP && h - vh < SIZE_STEP);
+            for scale in [4.0 / 3.0, 1.5, 2.0, 3.0, 4.0] {
+                for side in [vw, vh] {
+                    let logical = side as f64 / scale;
+                    assert!(
+                        (logical - logical.round()).abs() < 1e-9,
+                        "{side} at {scale}"
+                    );
+                }
+            }
+        }
+        // The window's size is compared after rounding, so the same configure again (focus,
+        // states) is no resize.
+        assert_eq!(configured_size((1920, 1600), (1920, 1596), true), None);
+        assert_eq!(
+            configured_size((1600, 1920), (1920, 1596), true),
+            Some((1596, 1920))
+        );
     }
 
     #[test]
