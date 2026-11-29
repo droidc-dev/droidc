@@ -246,3 +246,59 @@ fn other_files_are_untouched() {
         "ok descriptors cloexec=0"
     );
 }
+
+/// `startup-malloc.c`, built with the system C compiler: a program that replaces `malloc` and
+/// refuses every allocation while it opens files, like Bun's mimalloc starting up on aarch64.
+pub fn startup_malloc() -> PathBuf {
+    static BUILT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let dir = std::env::temp_dir().join(format!("usbshim-startup-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let exe = dir.join("startup-malloc");
+            let status = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
+                .arg("-O1")
+                .arg("-o")
+                .arg(&exe)
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/startup-malloc.c"
+                ))
+                .status()
+                .expect("run cc");
+            assert!(status.success(), "cc startup-malloc.c failed");
+            exe
+        })
+        .clone()
+}
+
+#[test]
+fn opens_allocate_nothing_while_the_programs_allocator_starts() {
+    // Without the shim the program is fine, so a failure below is the shim's.
+    let bare = Command::new(startup_malloc())
+        .args([
+            "/proc/self/stat",
+            "/sys/kernel/mm/transparent_hugepage/hpage_pmd_size",
+        ])
+        .output()
+        .unwrap();
+    assert!(bare.status.success(), "{bare:?}");
+    let out = Command::new(startup_malloc())
+        .args([
+            "/proc/self/stat",
+            "/sys/kernel/mm/transparent_hugepage/hpage_pmd_size",
+            "/no/such/file",
+            "/dev/bus/usb",
+        ])
+        .env("LD_PRELOAD", shim())
+        .env_remove("USBSHIM_USBFS")
+        .env_remove("USBSHIM_TRACE")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

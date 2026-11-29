@@ -5,12 +5,16 @@
 //! any compositor implementing the API works). The bridge:
 //!
 //! 1. creates a RemoteDesktop session and a ScreenCast session linked to it, records the monitor
-//!    and waits for its PipeWire node;
+//!    and waits for its PipeWire node, then presses and releases Shift so the seat has a
+//!    keyboard before the first key (see [`keyboard_priming`]);
 //! 2. reads BGRx frames from `gst-launch-1.0 pipewiresrc` (the image's own PipeWire client: a
 //!    static binary can't load libpipewire), linked to the stream with `pw-link`;
 //! 3. presents them as one fullscreen `xdg_toplevel` through `wl_shm` on the host compositor
 //!    (`$WAYLAND_DISPLAY`), and sends the toplevel's pointer, touch and keyboard input back
 //!    through RemoteDesktop.
+//!
+//! It also joins the session's clipboard to the host's (see [`clipboard`]), and types what the
+//! host's input method commits into the session (see [`text_input`]).
 //!
 //! `--dump-frame <png>` writes one frame and exits, with no Wayland connection (used by CI).
 //!
@@ -33,6 +37,9 @@
 //! scale changes with fractional scaling on (GNOME Settings > Displays). The bridge then records
 //! the monitor again in the same window, so changing the scale does not end the session.
 
+mod clipboard;
+mod text_input;
+
 use crate::error::{Error, Result};
 use std::collections::HashMap;
 use std::io::Read;
@@ -40,6 +47,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wayland_client::protocol::{
@@ -57,6 +65,21 @@ const SC_SESSION: &str = "org.gnome.Mutter.ScreenCast.Session";
 const SC_STREAM: &str = "org.gnome.Mutter.ScreenCast.Stream";
 const DISPLAY_CONFIG: &str = "org.gnome.Mutter.DisplayConfig";
 const DISPLAY_CONFIG_PATH: &str = "/org/gnome/Mutter/DisplayConfig";
+/// evdev `KEY_LEFTSHIFT`, the key [`keyboard_priming`] presses and releases.
+const PRIME_KEY: u32 = 42;
+
+/// The key events the bridge sends as soon as its RemoteDesktop session starts.
+///
+/// Mutter makes a session's virtual input devices lazily, on the first event of each kind, and
+/// the seat advertises `wl_seat.capabilities: keyboard` only while that device exists. Until then
+/// a fresh session has no keyboard, so wl-clipboard (`wl-copy`, `wl-paste`, editors' clipboard
+/// providers) refuses to run ("This seat has no keyboard"), and apps that only look at the seat
+/// once at start-up never get one. A lone Shift press and release types nothing.
+///
+/// The pointer is left alone: a pointer event would show the cursor on a touch-only session.
+fn keyboard_priming() -> [(u32, bool); 2] {
+    [(PRIME_KEY, true), (PRIME_KEY, false)]
+}
 
 /// A virtual monitor's sides are a multiple of this. Mutter offers a fractional scale only where
 /// the monitor's logical size comes out in whole pixels on both sides, so a 1920x1600 monitor
@@ -76,6 +99,21 @@ pub fn virtual_size(width: u32, height: u32) -> (u32, u32) {
 const CHECK_EVERY: Duration = Duration::from_secs(2);
 /// Re-recording more often than this many times a minute ends the bridge instead.
 const MAX_RESTARTS_PER_MINUTE: usize = 5;
+/// How long after Mutter's monitors change the bridge reports what the stream did meanwhile.
+const REPORT_AFTER_CHANGE: Duration = Duration::from_secs(3);
+/// With no frame from gst this long after Mutter's monitors change, the bridge logs the
+/// PipeWire state of the stream (see [`stream_report`]): it tells a stream Mutter paused or
+/// renegotiated apart from one that just has nothing new to draw.
+const STALL_AFTER_CHANGE: Duration = Duration::from_secs(10);
+/// How long after Mutter's monitors last changed the bridge starts a fresh capture of a
+/// virtual monitor, so Mutter's own renegotiation of the stream is done by then.
+///
+/// A pipewiresrc that has been through format changes stops handing Mutter's buffers back
+/// once they have all been used (PipeWire issue 1701): Mutter then logs "Couldn't dequeue a
+/// buffer" on every frame and the picture freezes, which is what a second scale change in one
+/// session did (#204). A capture started after the change negotiates the new format from the
+/// start, so it never renegotiates.
+const RECAPTURE_AFTER_CHANGE: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone)]
 pub struct Opts {
@@ -105,6 +143,8 @@ struct Remote {
     /// The monitor recorded; None for a virtual one until Mutter has made it (see
     /// [`only_connector`]).
     connector: Option<String>,
+    /// The session's clipboard signals, until the present loop takes them.
+    clip_signals: Mutex<Option<zbus::blocking::MessageIterator>>,
 }
 
 /// What [`Remote::open`] records.
@@ -247,6 +287,11 @@ impl Remote {
             .build();
         let mut signals = zbus::blocking::MessageIterator::for_match_rule(rule, &conn, Some(4))
             .map_err(dbus_err)?;
+        // Subscribed before Start, so no clipboard signal is missed.
+        let clip_signals = clipboard::signal_rule(rd.as_str())
+            .and_then(|r| zbus::blocking::MessageIterator::for_match_rule(r, &conn, Some(16)))
+            .map_err(|e| eprintln!("bridge: clipboard signals: {e}"))
+            .ok();
         call(REMOTE_DESKTOP, rd.as_str(), RD_SESSION, "Start", &())?;
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -258,7 +303,7 @@ impl Remote {
             .recv_timeout(Duration::from_secs(30))
             .map_err(|_| Error::internal("no PipeWireStreamAdded for the recorded monitor"))?
             .map_err(dbus_err)?;
-        Ok(Remote {
+        let remote = Remote {
             conn,
             rd,
             stream,
@@ -267,7 +312,18 @@ impl Remote {
                 Target::Monitor(c) => Some(c),
                 Target::Virtual => None,
             },
-        })
+            clip_signals: Mutex::new(clip_signals),
+        };
+        remote.prime_keyboard();
+        remote.enable_clipboard();
+        Ok(remote)
+    }
+
+    /// Makes Mutter create the session's virtual keyboard now (see [`keyboard_priming`]).
+    fn prime_keyboard(&self) {
+        for event in keyboard_priming() {
+            self.notify("NotifyKeyboardKeycode", &event);
+        }
     }
 
     fn is_virtual(&self) -> bool {
@@ -604,6 +660,92 @@ pub fn run(opts: &Opts) -> Result<i32> {
 struct Frames {
     latest: Option<Vec<u8>>,
     ended: bool,
+    /// Frames read from gst, shown or not.
+    read: u64,
+}
+
+/// The PipeWire state of Mutter's stream node `node`, our capture node and the links between
+/// them, from `pw-dump`, as one line for the log.
+fn stream_report(node: u32) -> String {
+    match Command::new("pw-dump").stderr(Stdio::null()).output() {
+        Ok(o) if o.status.success() => {
+            summarize_dump(&String::from_utf8_lossy(&o.stdout), node, &capture_name())
+        }
+        Ok(o) => format!("pw-dump exited with {}", o.status),
+        Err(e) => format!("pw-dump: {e}"),
+    }
+}
+
+/// See [`stream_report`]: `dump` is `pw-dump`'s JSON.
+fn summarize_dump(dump: &str, node: u32, capture: &str) -> String {
+    use serde_json::Value;
+    let Ok(Value::Array(objs)) = serde_json::from_str::<Value>(dump) else {
+        return "pw-dump printed no JSON array".into();
+    };
+    let id_of = |o: &Value| o.get("id").and_then(Value::as_u64);
+    let info = |o: &Value, k: &str| o.pointer(&format!("/info/{k}")).cloned();
+    let text = |v: Option<Value>| match v {
+        Some(Value::String(s)) => s,
+        Some(Value::Null) | None => "-".into(),
+        Some(v) => v.to_string(),
+    };
+    let is = |o: &Value, t: &str| {
+        o.get("type").and_then(Value::as_str) == Some(&format!("PipeWire:Interface:{t}"))
+    };
+    let cap_id = objs
+        .iter()
+        .find(|o| {
+            is(o, "Node")
+                && o.pointer("/info/props/node.name").and_then(Value::as_str) == Some(capture)
+        })
+        .and_then(id_of);
+    let format = |o: &Value| match o.pointer("/info/params/Format/0") {
+        Some(f) => format!(
+            " {} {}x{} @{}",
+            text(f.get("format").cloned()),
+            text(f.pointer("/size/width").cloned()),
+            text(f.pointer("/size/height").cloned()),
+            text(f.pointer("/framerate").cloned()),
+        ),
+        None => " (no format)".into(),
+    };
+    let mut parts = Vec::new();
+    for (label, id) in [
+        ("Mutter's node", Some(node as u64)),
+        ("capture node", cap_id),
+    ] {
+        match id.and_then(|id| objs.iter().find(|o| is(o, "Node") && id_of(o) == Some(id))) {
+            Some(o) => parts.push(format!(
+                "{label} {} {} error {}{}",
+                id.unwrap_or_default(),
+                text(info(o, "state")),
+                text(info(o, "error")),
+                format(o)
+            )),
+            None => parts.push(format!("{label} not found")),
+        }
+    }
+    let links: Vec<String> = objs
+        .iter()
+        .filter(|o| {
+            is(o, "Link")
+                && info(o, "output-node-id").and_then(|v| v.as_u64()) == Some(node as u64)
+                && (cap_id.is_none() || info(o, "input-node-id").and_then(|v| v.as_u64()) == cap_id)
+        })
+        .map(|o| {
+            format!(
+                "{} error {}",
+                text(info(o, "state")),
+                text(info(o, "error"))
+            )
+        })
+        .collect();
+    if links.is_empty() {
+        parts.push("no link between them".into());
+    } else {
+        parts.push(format!("link(s): {}", links.join(", ")));
+    }
+    parts.join("; ")
 }
 
 /// One gst capture of the recorded monitor, at the window size.
@@ -641,6 +783,7 @@ impl Capture {
                     let mut f = frames.lock().unwrap();
                     if ok {
                         f.latest = Some(buf);
+                        f.read += 1;
                     } else {
                         f.ended = true;
                     }
@@ -706,23 +849,94 @@ fn present(opts: &Opts, remote: Arc<Remote>) -> Result<i32> {
     let mut queue = conn.new_event_queue();
     let qh = queue.handle();
     conn.display().get_registry(&qh, ());
-    let mut st = State::new(remote, w, h);
+    let (clip_tx, clip_rx): (Sender<clipboard::Event>, Receiver<clipboard::Event>) =
+        std::sync::mpsc::channel();
+    watch_clipboard(&remote, &clip_tx, &wake_w);
+    let mut st = State::new(remote, w, h, clip_tx.clone(), wake_w.clone());
     queue.roundtrip(&mut st).map_err(wl_err)?;
     st.create_window(&qh)?;
+    st.create_data_devices(&qh);
     queue.roundtrip(&mut st).map_err(wl_err)?;
 
     let mut next_check = Instant::now() + CHECK_EVERY;
     // Quick re-checks after a monitor change: Mutter may drop the stream a moment later.
     let mut quick_checks = 0u32;
     let mut restarts: Vec<Instant> = Vec::new();
+    // Frames taken from the capture, and the counts when the monitors last changed, so the log
+    // shows whether a stalled picture is Mutter not sending frames or the compositor not
+    // showing them.
+    let mut taken: u64 = 0;
+    let mut since_change: Option<(Instant, u64, u64)> = None;
+    // When the monitors last changed and how many frames gst had given then, until a frame
+    // comes or the stall is reported.
+    let mut stall_watch: Option<(Instant, u64)> = None;
+    // When to start a fresh capture after the monitors changed (see [`RECAPTURE_AFTER_CHANGE`]).
+    let mut recapture_at: Option<Instant> = None;
     let code = loop {
         queue.dispatch_pending(&mut st).map_err(wl_err)?;
+        while let Ok(ev) = clip_rx.try_recv() {
+            st.clipboard_event(&qh, ev);
+        }
         if st.closed {
             break 0;
         }
+        let read = cap.frames.lock().unwrap().read;
         if changed.swap(false, Ordering::SeqCst) {
             quick_checks = 4;
             next_check = Instant::now() + Duration::from_millis(250);
+            since_change = Some((Instant::now(), taken, st.commits));
+            stall_watch = Some((Instant::now(), read));
+            if st.remote.is_virtual() {
+                recapture_at = Some(Instant::now() + RECAPTURE_AFTER_CHANGE);
+            }
+        }
+        let mut recapture_failed = false;
+        if recapture_at.is_some_and(|t| Instant::now() >= t) {
+            recapture_at = None;
+            cap.stop();
+            match Capture::start(&st.remote, st.width, st.height, wake_w.clone()) {
+                Ok(c) => {
+                    eprintln!("bridge: started a fresh capture after the monitor change");
+                    cap = c;
+                    // The new capture counts its frames from 0.
+                    stall_watch = stall_watch.map(|(at, _)| (at, 0));
+                }
+                Err(e) => {
+                    eprintln!("bridge: could not capture again after the monitor change: {e}");
+                    recapture_failed = true;
+                }
+            }
+        }
+        let read = cap.frames.lock().unwrap().read;
+        if let Some((at, t0, c0)) = since_change {
+            if at.elapsed() >= REPORT_AFTER_CHANGE {
+                since_change = None;
+                eprintln!(
+                    "bridge: Mutter's monitors changed; in the {}s after, {} frame(s) came from the stream and {} were shown{}",
+                    at.elapsed().as_secs(),
+                    taken - t0,
+                    st.commits - c0,
+                    st.waiting_note(),
+                );
+            }
+        }
+        if let Some((at, r0)) = stall_watch {
+            if read != r0 {
+                if at.elapsed() >= REPORT_AFTER_CHANGE {
+                    eprintln!(
+                        "bridge: the stream's first frame after the monitor change came {:.1}s after it",
+                        at.elapsed().as_secs_f32()
+                    );
+                }
+                stall_watch = None;
+            } else if at.elapsed() >= STALL_AFTER_CHANGE {
+                stall_watch = None;
+                eprintln!(
+                    "bridge: no frame from the stream {}s after Mutter's monitors changed; {}",
+                    at.elapsed().as_secs(),
+                    stream_report(st.remote.node)
+                );
+            }
         }
         if let Some((nw, nh)) = st.resize.take() {
             eprintln!(
@@ -744,7 +958,9 @@ fn present(opts: &Opts, remote: Arc<Remote>) -> Result<i32> {
             let mut f = cap.frames.lock().unwrap();
             (f.latest.take(), f.ended)
         };
-        let lost = if ended {
+        let lost = if recapture_failed {
+            Some(1)
+        } else if ended {
             let s = cap.gst.wait().ok().and_then(|s| s.code()).unwrap_or(1);
             eprintln!("bridge: capture ended (gst-launch-1.0 exited with {s})");
             Some(if s == 0 { 1 } else { s })
@@ -791,7 +1007,9 @@ fn present(opts: &Opts, remote: Arc<Remote>) -> Result<i32> {
                     return Err(e);
                 }
             };
+            watch_clipboard(&remote, &clip_tx, &wake_w);
             st.remote = remote;
+            st.clipboard_session_started();
             st.touches.clear();
             next_check = Instant::now() + CHECK_EVERY;
             continue;
@@ -804,6 +1022,7 @@ fn present(opts: &Opts, remote: Arc<Remote>) -> Result<i32> {
             }
         }
         if let Some(frame) = frame {
+            taken += 1;
             if !st.present(&qh, &frame) {
                 // No free buffer or the last frame isn't shown yet: keep it for the next wakeup.
                 cap.frames.lock().unwrap().latest.get_or_insert(frame);
@@ -819,7 +1038,8 @@ fn present(opts: &Opts, remote: Arc<Remote>) -> Result<i32> {
             rustix::event::PollFd::new(&wl_fd, rustix::event::PollFlags::IN),
             rustix::event::PollFd::new(&wake_r, rustix::event::PollFlags::IN),
         ];
-        let wait = next_check.saturating_duration_since(Instant::now());
+        let wake_at = recapture_at.map_or(next_check, |t| t.min(next_check));
+        let wait = wake_at.saturating_duration_since(Instant::now());
         let timeout = rustix::event::Timespec {
             tv_sec: wait.as_secs() as _,
             tv_nsec: wait.subsec_nanos() as _,
@@ -845,6 +1065,13 @@ fn present(opts: &Opts, remote: Arc<Remote>) -> Result<i32> {
     // `run` stops the session it started; stop the one we hold if it is a later one.
     st.remote.stop();
     Ok(code)
+}
+
+/// Passes `remote`'s clipboard signals to the present loop.
+fn watch_clipboard(remote: &Remote, tx: &Sender<clipboard::Event>, wake: &Arc<OwnedFd>) {
+    if let Some(signals) = remote.clip_signals.lock().unwrap().take() {
+        clipboard::watch(signals, tx.clone(), wake.clone());
+    }
 }
 
 fn wl_err(e: impl std::fmt::Display) -> Error {
@@ -904,15 +1131,28 @@ struct State {
     toplevel: Option<xdg_toplevel::XdgToplevel>,
     configured: bool,
     frame_pending: bool,
+    /// Frames committed to the host compositor.
+    commits: u64,
     bufs: Vec<Buf>,
     mem: Option<(OwnedFd, *mut u8, usize)>,
     pointer: (f64, f64),
     touches: HashMap<i32, (f64, f64)>,
     closed: bool,
+    clip: clipboard::HostClipboard,
+    /// For the clipboard threads to reach the present loop.
+    clip_tx: Sender<clipboard::Event>,
+    wake: Arc<OwnedFd>,
+    text: text_input::HostTextInput,
 }
 
 impl State {
-    fn new(remote: Arc<Remote>, width: u32, height: u32) -> Self {
+    fn new(
+        remote: Arc<Remote>,
+        width: u32,
+        height: u32,
+        clip_tx: Sender<clipboard::Event>,
+        wake: Arc<OwnedFd>,
+    ) -> Self {
         State {
             remote,
             width,
@@ -929,11 +1169,16 @@ impl State {
             toplevel: None,
             configured: false,
             frame_pending: false,
+            commits: 0,
             bufs: Vec::new(),
             mem: None,
             pointer: (0.0, 0.0),
             touches: HashMap::new(),
             closed: false,
+            clip: clipboard::HostClipboard::default(),
+            clip_tx,
+            wake,
+            text: text_input::HostTextInput::default(),
         }
     }
 
@@ -1048,7 +1293,24 @@ impl State {
         s.commit();
         self.bufs[i].busy = true;
         self.frame_pending = true;
+        self.commits += 1;
         true
+    }
+
+    /// What the window is waiting on from the host compositor, for the log.
+    fn waiting_note(&self) -> String {
+        let busy = self.bufs.iter().filter(|b| b.busy).count();
+        match (self.configured, self.frame_pending, busy) {
+            (false, ..) => " (the window is not configured yet)".into(),
+            (true, true, _) => format!(
+                " (waiting for the compositor's frame callback; {busy} of {} buffers held)",
+                self.bufs.len()
+            ),
+            (true, false, b) if b == self.bufs.len() => {
+                " (the compositor holds every buffer)".into()
+            }
+            _ => String::new(),
+        }
     }
 
     fn stream(&self) -> &str {
@@ -1085,7 +1347,20 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 "wl_compositor" => st.compositor = Some(reg.bind(name, version.min(4), qh, ())),
                 "wl_shm" => st.shm = Some(reg.bind(name, 1, qh, ())),
                 "xdg_wm_base" => st.wm_base = Some(reg.bind(name, version.min(2), qh, ())),
-                "wl_seat" => st.seats.push(reg.bind(name, version.min(5), qh, ())),
+                "wl_seat" => {
+                    let seat = reg.bind(name, version.min(5), qh, ());
+                    st.text.add_seat(&seat, qh);
+                    st.seats.push(seat);
+                }
+                "zwp_text_input_manager_v3" => {
+                    st.text.manager = Some(reg.bind(name, 1, qh, ()));
+                    for seat in st.seats.clone() {
+                        st.text.add_seat(&seat, qh);
+                    }
+                }
+                "wl_data_device_manager" => {
+                    st.clip.manager = Some(reg.bind(name, version.min(3), qh, ()));
+                }
                 _ => {}
             }
         }
@@ -1256,6 +1531,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let wl_keyboard::Event::Enter { serial, .. } = ev {
+            st.clip.serial = serial;
+        }
         // wl_keyboard key codes are evdev codes, which is what NotifyKeyboardKeycode takes.
         if let wl_keyboard::Event::Key { key, state, .. } = ev {
             let pressed = matches!(state, WEnum::Value(wl_keyboard::KeyState::Pressed));
@@ -1306,7 +1584,44 @@ wayland_client::delegate_noop!(State: ignore wl_surface::WlSurface);
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_stall_report_names_the_nodes_states_formats_and_link() {
+        let dump = r#"[
+          {"id": 56, "type": "PipeWire:Interface:Node", "info": {"state": "paused", "error": null,
+            "props": {"node.name": "gnome-shell"},
+            "params": {"Format": [{"format": "BGRx", "size": {"width": 1080, "height": 1920},
+              "framerate": {"num": 0, "denom": 1}}]}}},
+          {"id": 70, "type": "PipeWire:Interface:Node", "info": {"state": "running", "error": null,
+            "props": {"node.name": "droidc-bridge-1"}, "params": {}}},
+          {"id": 80, "type": "PipeWire:Interface:Link", "info": {"output-node-id": 56,
+            "input-node-id": 70, "state": "active", "error": null}},
+          {"id": 81, "type": "PipeWire:Interface:Link", "info": {"output-node-id": 9,
+            "input-node-id": 70, "state": "error", "error": "x"}}
+        ]"#;
+        assert_eq!(
+            super::summarize_dump(dump, 56, "droidc-bridge-1"),
+            "Mutter's node 56 paused error - BGRx 1080x1920 @{\"num\":0,\"denom\":1}; \
+             capture node 70 running error - (no format); link(s): active error -"
+        );
+        assert_eq!(
+            super::summarize_dump("[]", 56, "droidc-bridge-1"),
+            "Mutter's node not found; capture node not found; no link between them"
+        );
+        assert_eq!(
+            super::summarize_dump("not json", 56, "x"),
+            "pw-dump printed no JSON array"
+        );
+    }
+
     use super::*;
+
+    #[test]
+    fn keyboard_priming_presses_and_releases_shift() {
+        let events = keyboard_priming();
+        // Shift on its own types nothing, and a release leaves no key held.
+        assert_eq!(events, [(PRIME_KEY, true), (PRIME_KEY, false)]);
+        assert_eq!(PRIME_KEY, 42, "evdev KEY_LEFTSHIFT");
+    }
 
     #[test]
     fn closest_supported_scale() {
@@ -1350,6 +1665,29 @@ mod tests {
         let mon = capture_tail(2560, 1600, false);
         assert!(mon.iter().any(|e| e == "videoscale"));
         assert_eq!(mon.last().map(String::as_str), Some("fd=1"));
+    }
+
+    #[test]
+    fn capture_command_preserves_source_and_pipeline_arguments() {
+        let name = format!("droidc-bridge-{}", std::process::id());
+        assert_eq!(capture_name(), name);
+        let tail = vec!["videoconvert".to_string(), "fd=1".to_string()];
+        assert_eq!(
+            gst_argv(&["do-timestamp=true", "path=42"], &tail),
+            vec![
+                "gst-launch-1.0".to_string(),
+                "-q".to_string(),
+                "pipewiresrc".to_string(),
+                "autoconnect=false".to_string(),
+                "always-copy=true".to_string(),
+                format!("stream-properties=props,node.name={name}"),
+                "do-timestamp=true".to_string(),
+                "path=42".to_string(),
+                "!".to_string(),
+                "videoconvert".to_string(),
+                "fd=1".to_string(),
+            ]
+        );
     }
 
     #[test]

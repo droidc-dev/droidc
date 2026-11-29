@@ -41,14 +41,55 @@ impl VerifyError {
     /// Rank used to pick the "most informative" error among several failed signatures.
     pub(crate) fn rank(&self) -> u8 {
         match self {
-            VerifyError::Invalid(_) => 0,
+            VerifyError::Invalid(_)
+            | VerifyError::NoPolicyMatch(_)
+            | VerifyError::NoSignatures
+            | VerifyError::Policy(_) => 0,
             VerifyError::DigestMismatch(_) => 1,
             VerifyError::CertChain(_) => 2,
             VerifyError::BadSignature(_) => 3,
             VerifyError::Tlog(_) => 4,
             VerifyError::CertExpired(_) => 5,
             VerifyError::IdentityMismatch(_) => 6,
-            _ => 0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::VerifyError;
+
+    #[test]
+    fn ranks_match_verification_progress_for_all_error_variants() {
+        for (name, error, rank) in [
+            ("Invalid", VerifyError::Invalid("invalid".into()), 0),
+            (
+                "DigestMismatch",
+                VerifyError::DigestMismatch("digest".into()),
+                1,
+            ),
+            ("CertChain", VerifyError::CertChain("chain".into()), 2),
+            (
+                "BadSignature",
+                VerifyError::BadSignature("signature".into()),
+                3,
+            ),
+            ("Tlog", VerifyError::Tlog("tlog".into()), 4),
+            ("CertExpired", VerifyError::CertExpired("expired".into()), 5),
+            (
+                "IdentityMismatch",
+                VerifyError::IdentityMismatch("identity".into()),
+                6,
+            ),
+            (
+                "NoPolicyMatch",
+                VerifyError::NoPolicyMatch("repo".into()),
+                0,
+            ),
+            ("NoSignatures", VerifyError::NoSignatures, 0),
+            ("Policy", VerifyError::Policy("policy".into()), 0),
+        ] {
+            assert_eq!(error.rank(), rank, "{name}");
         }
     }
 }

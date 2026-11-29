@@ -17,6 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: bash .github/scripts/apt-retries.sh
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
@@ -140,6 +141,46 @@ jobs:
           name: droidc-x86_64-linux-android
           path: dist/droidc-x86_64-linux-android
 
+  engine-artifact:
+    needs: [build, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: droidc-*-linux-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: '*shim-*'
+          path: dist
+          merge-multiple: true
+      - name: Test and pack the engine OCI layout
+        run: |
+          shellcheck scripts/pack-engine-artifact.sh tests/pack-engine-artifact.sh
+          tests/pack-engine-artifact.sh
+          chmod +x dist/droidc-x86_64-linux-musl
+          DROIDC_HOST_LINK_PROTOCOL=$(dist/droidc-x86_64-linux-musl --json version | jq -er '.data.host_link_protocol')
+          export DROIDC_HOST_LINK_PROTOCOL
+          scripts/pack-engine-artifact.sh dist engine-oci
+          jq -e '([.manifests[].platform] | sort_by(.architecture)) ==
+            [{"os":"android","architecture":"amd64"},{"os":"android","architecture":"arm64"}]' engine-oci/index.json
+          for digest in $(jq -r '.manifests[].digest | ltrimstr("sha256:")' engine-oci/index.json); do
+            jq -e '.artifactType == "application/vnd.droidc.engine.v1" and
+              ([.layers[].mediaType] | all(. == "application/octet-stream")) and
+              ([.layers[].annotations["org.opencontainers.image.title"]] | sort) ==
+                (["libdroidc.so","libdroidc-guest.so","libcgshim.so","libifshim.so","libusbshim.so"] | sort)' \
+              "engine-oci/blobs/sha256/$digest"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: droidc-engine-oci-layout
+          path: engine-oci/
+          if-no-files-found: error
+
   integration:
     needs: build
     strategy:
@@ -151,6 +192,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: bash .github/scripts/apt-retries.sh
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: droidc-${{ matrix.arch }}-linux-musl

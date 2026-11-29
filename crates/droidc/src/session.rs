@@ -283,6 +283,33 @@ impl Entry {
         }
     }
 
+    /// Environment defaults for the session compositor, without overriding its inherited values.
+    pub fn compositor_env(
+        &self,
+        wlr_backends_set: bool,
+    ) -> Vec<(&'static str, Option<&'static str>)> {
+        let phosh = if self.desktop_names.is_empty() {
+            self.name
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case("Phosh"))
+        } else {
+            self.desktop_names
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case("Phosh"))
+        };
+        if !wlr_backends_set
+            && phosh
+            && self
+                .spec
+                .as_ref()
+                .is_some_and(|s| s.renderer == Renderer::Wayland)
+        {
+            vec![("WLR_BACKENDS", Some("wayland"))]
+        } else {
+            vec![]
+        }
+    }
+
     pub fn to_json(&self) -> serde_json::Value {
         let s = self.spec.as_ref();
         serde_json::json!({
@@ -399,7 +426,7 @@ pub fn xdg_entries(g: &GuestFs) -> Vec<Entry> {
 
 /// Parses one session desktop entry; `None` when it is not to be listed.
 /// Shells whose display-manager entry runs as it is nested in Selkie's compositor: Phosh's
-/// `phosh-session` starts phoc, and wlroots picks its Wayland backend when `WAYLAND_DISPLAY` is set.
+/// `phosh-session` starts phoc, using the Wayland backend to nest under `WAYLAND_DISPLAY`.
 /// Their entries need no `X-Droidc-*` keys; an image can still set them to change anything.
 const KNOWN_NESTED: &[&str] = &["Phosh"];
 
@@ -791,6 +818,28 @@ mod tests {
             .find(|e| e.id == "gnome-wayland")
             .unwrap()
             .runnable());
+    }
+
+    #[test]
+    fn nested_phosh_defaults_to_wayland_backend() {
+        let (_t, g) = guest();
+        let es = xdg_entries(&g);
+        let phosh = es.iter().find(|e| e.id == "sm.puri.Phosh").unwrap();
+        assert_eq!(
+            phosh.compositor_env(false),
+            [("WLR_BACKENDS", Some("wayland"))]
+        );
+        assert!(phosh.compositor_env(true).is_empty());
+
+        let gnome = es.iter().find(|e| e.id == "gnome-droidc").unwrap();
+        assert!(gnome.compositor_env(false).is_empty());
+        let mut gnome_wayland = gnome.clone();
+        gnome_wayland.spec.as_mut().unwrap().renderer = Renderer::Wayland;
+        assert!(gnome_wayland.compositor_env(false).is_empty());
+
+        let mut phosh_headless = phosh.clone();
+        phosh_headless.spec.as_mut().unwrap().renderer = Renderer::Screencast;
+        assert!(phosh_headless.compositor_env(false).is_empty());
     }
 
     #[test]

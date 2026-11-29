@@ -104,6 +104,10 @@ unsafe fn path_arg<'a>(p: *const c_char) -> Option<&'a Path> {
 /// `p`, made absolute against `dirfd`, when it is under the tree.
 fn tree_path(dirfd: c_int, p: &Path) -> Option<PathBuf> {
     let abs = if p.is_absolute() {
+        // Test before copying: most opens are elsewhere, and this must not allocate for them.
+        if !paths::under(paths::root(), p) {
+            return None;
+        }
         p.to_path_buf()
     } else if dirfd == libc::AT_FDCWD {
         return None;

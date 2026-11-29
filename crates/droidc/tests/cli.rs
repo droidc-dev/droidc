@@ -19,6 +19,39 @@ fn version_starts_with_the_package_version() {
 }
 
 #[test]
+fn version_reports_the_host_link_protocol() {
+    let expected = serde_json::json!({
+        "version": droidc::VERSION,
+        "git_rev": droidc::git_rev(),
+        "host_link_protocol": 1,
+    });
+    for json in [false, true] {
+        let mut cmd = droidc();
+        if json {
+            cmd.arg("--json");
+        }
+        let out = cmd
+            .env("DROIDC_CONTAINER", "invalid/name")
+            .arg("version")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let output: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        if json {
+            assert_eq!(output["event"], "result");
+            assert_eq!(output["ok"], true);
+            assert_eq!(output["data"], expected);
+        } else {
+            assert_eq!(output, expected);
+        }
+    }
+}
+
+#[test]
 fn status_reports_the_version() {
     let d = tempfile::tempdir().unwrap();
     let out = droidc()

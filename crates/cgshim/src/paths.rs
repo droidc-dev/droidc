@@ -25,14 +25,18 @@ pub const CGROUP_FILES: [&str; 9] = [
 ];
 
 /// The tree's root, read once.
+///
+/// Allocates nothing unless `CGSHIM_ROOT` is set: the hooks call this on every open, and a program
+/// that replaces `malloc` may be inside its allocator's start-up when it opens a file (droidc #221).
 pub fn root() -> &'static Path {
-    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     ROOT.get_or_init(|| {
         std::env::var_os("CGSHIM_ROOT")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_ROOT))
     })
+    .as_deref()
+    .unwrap_or(Path::new(DEFAULT_ROOT))
 }
 
 /// Is `p` the root or something below it? (A prefix test on whole components, so
@@ -124,6 +128,26 @@ mod tests {
     }
 
     #[test]
+    fn proc_cgroup_pid_numeric_and_shape_boundaries() {
+        for (path, expected) in [
+            (&b"/proc/0/cgroup"[..], Some(0)),
+            (b"/proc/00042/cgroup", Some(42)),
+            (b"/proc/2147483647/cgroup", Some(i32::MAX)),
+            (b"/proc/2147483648/cgroup", None),
+            (b"/proc/-1/cgroup", None),
+            (b"/proc/+1/cgroup", None),
+            (b"/proc/1/task/2147483647/cgroup", Some(1)),
+            (b"/proc/1/task/2147483648/cgroup", None),
+            (b"/proc/1/task//cgroup", None),
+            (b"/proc/self/task/1/cgroup", None),
+            (b"/proc/1/task/2/cgroup/", None),
+            (b"/proc/1/task/2/extra/cgroup", None),
+        ] {
+            assert_eq!(proc_cgroup_pid(path), expected, "{path:?}");
+        }
+    }
+
+    #[test]
     fn cgroup_procs_is_appended_when_written() {
         let r = Path::new("/sys/fs/cgroup");
         let f = Path::new("/sys/fs/cgroup/a/cgroup.procs");
@@ -139,6 +163,13 @@ mod tests {
             r,
             Path::new("/tmp/cgroup.procs"),
             libc::O_WRONLY
+        ));
+        assert!(!wants_append(r, f, libc::O_RDONLY | libc::O_CLOEXEC));
+        assert!(wants_append(r, f, libc::O_WRONLY | libc::O_APPEND));
+        assert!(!wants_append(
+            r,
+            Path::new("/sys/fs/cgroupfoo/cgroup.procs"),
+            libc::O_RDWR
         ));
     }
 
@@ -159,5 +190,11 @@ mod tests {
             Some(Path::new("/x/y"))
         );
         assert_eq!(cgroup_file_dir(Path::new("/x/y/other")), None);
+        assert_eq!(
+            cgroup_file_dir(Path::new("/x/y/cgroup.")),
+            Some(Path::new("/x/y"))
+        );
+        assert_eq!(cgroup_file_dir(Path::new("/x/y/xcgroup.procs")), None);
+        assert_eq!(cgroup_file_dir(Path::new("/")), None);
     }
 }

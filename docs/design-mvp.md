@@ -10,6 +10,8 @@ of droidc. Read `droiddeck-runtime-internals.md` first for background.
   `jniLibs/<abi>/libdroidc.so`, exec'd from `nativeLibraryDir`) and *inside* the guest under proot
   (bound to `/usr/bin/droidc`), so `droidc status --json` works in the in-app terminal and the
   session supervisor can be the same binary.
+  - How Selkie gets these binaries as a signed OCI artifact instead of building them, and how it
+    updates them, is in [design/engine-artifact.md](design/engine-artifact.md).
   - No NDK is needed for droidc. Android has no `/etc/resolv.conf` and no system CA store usable by
     musl, so networking uses **rustls + webpki-roots** and a resolver that takes nameservers from
     `--dns`/`DROIDC_DNS` (comma-separated IPs; Selkie passes Android's current DNS servers),
@@ -182,6 +184,7 @@ locally → keep local; deleted locally → stays deleted. First deployment: liv
 
 ```
 droidc [--root DIR] [--container NAME] [--json] [--dns IPS] <command>
+  version                       engine version and host-link protocol version
   switch <ref> [--insecure-allow-unsigned] [--platform os/arch] [--links auto|hardlink|link2symlink|copy]
          [--apply-ownership]    (root) fix-ownership the deployment it activates
   upgrade                       re-pull current ref; no-op if digest unchanged
@@ -229,6 +232,13 @@ The last line is always a `result`. Exit status is 0 iff `ok`.
 
 `--version` prints `droidc 0.1.0 (9cf69ff)`: the git revision droidc was built from, with `-dirty` for
 uncommitted changes (`build.rs`; set `DROIDC_GIT_REV` to build without a git checkout).
+
+`version` data: `{"version":"0.1.0 (9cf69ff)", "git_rev":"9cf69ff"|null,
+"host_link_protocol":1}`. The protocol is bumped on breaking changes to CLI output or NDJSON events
+that Selkie parses. Plain `version` prints the same data as a JSON object.
+
+`host-link` writes `{"kind":"ready","version":"0.1.0 (9cf69ff)","protocol":1}` as its first
+guest-to-host line; `protocol` is the same host-link protocol version.
 
 `status` data: `{"version":"0.1.0 (9cf69ff)", "git_rev":"9cf69ff"|null, "root":..., "container":"default", "platform":{...}, "current":<record>|null, "previous":<record>|null,
 "staged":<PENDING>|null}` (`staged` is non-null only while an operation runs or was interrupted).
@@ -334,6 +344,12 @@ followed inside the rootfs and its target created. A failing `optional` mount is
 
 `DROIDC_ENTER_NO_NS=pid,ipc,...` skips those namespaces as if the kernel lacked them (testing).
 
+`DROIDC_SELF` gives the real droidc executable path for host-side re-exec. If `DROIDC_LAUNCHER`
+is also set, droidc runs `<launcher> <self> <args>` (for example, `/system/bin/linker64` for a
+[downloaded Android engine](design/engine-artifact.md#running-a-downloaded-engine-on-android)).
+Without `DROIDC_SELF`, droidc uses `current_exe()` and ignores `DROIDC_LAUNCHER`. Neither variable
+changes how droidc re-execs inside the guest.
+
 Unverified on Android: the link2symlink self-bind assumes `<root>` canonicalizes to the same path in
 su's mount namespace as in the app's when the chains were written (Magisk's namespace modes and
 Android's app data isolation may differ). If not, the record needs the canonical root used at unpack.
@@ -384,7 +400,7 @@ host compositor (Selkie's in-app Wayland compositor, listening on `$XDG_RUNTIME_
 | --- | --- |
 | `containers.droidc.session.renderer` | `wayland`: the session compositor runs nested, as a Wayland client of the host compositor (KWin `--wayland-display`, cosmic-comp, gamescope, weston, sway, labwc...). `screencast`: it runs headless with a virtual monitor and exposes Mutter's `org.gnome.Mutter.ScreenCast`/`RemoteDesktop` D-Bus API (gnome-shell 49+, which has no nested mode); `droidc bridge` presents it. |
 | `containers.droidc.session.exec` | JSON argv of the session compositor. Placeholders: `{width}`, `{height}`, `{scale}`, `{wayland_display}`. |
-| `containers.droidc.session.services` | Optional JSON list of argv started first, e.g. `[["pipewire"],["wireplumber"]]`. |
+| `containers.droidc.session.services` | Optional JSON list of argv started first, in order, e.g. `[["pipewire"],["wireplumber"]]`. The services after `pipewire` start once its socket (`$XDG_RUNTIME_DIR/pipewire-0`, or `$PIPEWIRE_CORE`) answers, up to 10 s; `pipewire-pulse` is added after them when PipeWire is listed without it and the image has it. A service that fails (a non-zero status or a signal) within 5 s of starting is restarted (up to 3 times, 250 ms backoff doubling); every exit is logged with its status (#66). |
 
 For example, in a Containerfile:
 
@@ -444,8 +460,9 @@ tmpfs mounted `0755`).
 `/run/dbus/system_bus_socket` (`DBUS_SYSTEM_BUS_ADDRESS`; nothing system-wide runs on it, but
 gnome-shell 50 aborts without a connection), the `services`, then by renderer:
 
-- `wayland`: `exec` with `WAYLAND_DISPLAY` = the host socket. A command given after `--` runs as an
-  extra client.
+- `wayland`: `exec` with `WAYLAND_DISPLAY` = the host socket. For Phosh, droidc also defaults
+  `WLR_BACKENDS` to `wayland` if it is unset, so phoc nests instead of trying DRM. A command given
+  after `--` runs as an extra client.
 - `screencast`: `exec` with `WAYLAND_DISPLAY` unset, then `droidc bridge --width W --height H` (or the
   command given after `--`). The bridge waits for the ScreenCast service, records a monitor with a
   linked RemoteDesktop session: the compositor's first monitor (`Meta-0` from `--virtual-monitor
@@ -457,7 +474,13 @@ gnome-shell 50 aborts without a connection), the `services`, then by renderer:
   `gst-launch-1.0 pipewiresrc autoconnect=false` (the image's own PipeWire client: the static droidc
   can't load libpipewire), linked to Mutter's node with `pw-link` because WirePlumber's policy won't
   link a stream to a stream (`target-object` fails with "target not found"), presents them as one fullscreen `xdg_toplevel` over `wl_shm`, and sends the toplevel's
-  pointer, touch and key events (evdev codes) back through RemoteDesktop.
+  pointer, touch and key events (evdev codes) back through RemoteDesktop. It also joins the session's
+  clipboard (RemoteDesktop `EnableClipboard`, `SelectionRead`, `SetSelection`, `SelectionWrite`) to
+  the host's `wl_data_device` selection, for text, so copy and paste reach the host and, through
+  Selkie, Android. And it keeps the host's `zwp_text_input_v3` enabled while focused, typing each
+  `commit_string` with `NotifyKeyboardKeysym` (a keysym per character, so GNOME's own layout
+  applies) and each `delete_surrounding_text` as BackSpace and Delete: the Android keyboard's
+  voice typing and pasted text arrive whole.
 
 The buses start without the host's `WAYLAND_DISPLAY` and with `XDG_SESSION_TYPE`/`XDG_CURRENT_DESKTOP`
 already set; once the session compositor's own `wayland-N` socket appears, droidc passes it to
@@ -494,6 +517,26 @@ image for `screencast`: `gst-launch-1.0` with the PipeWire plugin, `pw-link`, an
 (e.g. `services=[["pipewire"],["wireplumber"]]`). On Android, PipeWire's Flatpak check
 (`/proc/<pid>/root`) fails for every client and restricts it to nothing, so Selkie sets
 `PIPEWIRE_REMOTE=pipewire-0-manager` (the default configuration's unrestricted socket) for the session.
+
+Software rendering and heavy extensions (#67): with `LIBGL_ALWAYS_SOFTWARE` set (or `GALLIUM_DRIVER` a
+software rasteriser), a `gnome-shell` session adds `blur-my-shell@aunetx` to `org.gnome.shell
+disabled-extensions` before the shell starts, because on llvmpipe it repaints the whole frame for as
+long as a notification banner is shown (GNOME holds banners while nobody touches the session), which
+kept three to six cores busy on a Galaxy Tab S11. droidc does this once per extension and notes it in
+`$XDG_STATE_HOME/droidc/software-render-disabled`: an extension turned back on in Extensions stays on,
+and a session with a GPU takes back what droidc turned off. The value is read back before it counts
+(`gsettings` exits 0 when dconf could not save). The image is not changed.
+
+Settings daemons (#68): a `gnome-shell` session has no `gnome-session`, and the image's
+`org.gnome.SettingsDaemon.*.target` units require `gnome-session-initialized.target`, so systemd won't
+start them. The daemons themselves only try to register with `org.gnome.SessionManager` and carry on
+when that fails, so droidc starts the binaries (from each unit's `ExecStart=`, else `gsd-<plugin>` in
+`/usr/libexec`, `/usr/lib/gnome-settings-daemon` or `/usr/lib`) as watched session services:
+A11ySettings, Color (night light), Datetime, Housekeeping, Keyboard, MediaKeys and Sound once the
+shell's Wayland display is up, and XSettings (X11 apps' theme, fonts and scale) once its X display
+answers. Left out: Power (Android owns suspend and the screen), ScreensaverProxy (it only forwards to
+the session manager), and Sharing, Wacom, Smartcard, UsbProtection, PrintNotifications, Rfkill and Wwan.
+A daemon whose bus name already has an owner is left alone.
 
 ## `supervise`
 
@@ -678,3 +721,12 @@ the system installation, and the helper asks polkit first.
 `os-release`, `/etc/localtime`, `/etc/locale.conf`, `/etc/vconsole.conf`), and writes the same files
 when asked. Android owns the clock, the time zone and the running hostname, so those setters are
 refused. Each name it finds already owned (a guest with its own systemd) is left alone.
+
+`droidc session-manager` (`session_manager.rs`) answers `org.gnome.SessionManager` on the session bus
+in a `gnome-shell` session, which has no `gnome-session` (#68). It is started before the shell as a
+watched session service. `Inhibit`/`Uninhibit` keep inhibitors (with `Inhibitor` objects for the
+shell's log-out dialog) and publish their flags as `InhibitedActions`, which host-link turns into
+`keep-awake`; an inhibitor goes when its caller leaves the bus. `Setenv` (Mutter's `DISPLAY`) updates the
+bus's activation environment and the user manager's. `RegisterClient` hands out a path and nothing more.
+`Logout` ends the session: the stand-in exits 64 and the supervisor stops the session with status 0.
+`Shutdown` and `Reboot` are refused, and `CanShutdown` is false. A real gnome-session keeps the name.

@@ -18,6 +18,8 @@
 //!   [`crate::power_profiles`]), `network` the `NetworkManager` connectivity stand-in beside them
 //!   (see [`crate::network`]), and `sensors` the iio-sensor-proxy stand-in (see [`crate::sensors`]),
 //!   which says which sensors the guest reads in `sensors-wanted` lines.
+//! - **storage:** from the host, `storage` lists the Android volumes it bound into the guest and which
+//!   of their folders are the XDG user dirs; see [`crate::storage`].
 //! - **notifications:** `notify` shows (or updates) a guest notification on the host and
 //!   `close-notification` withdraws one; from the host, `notification-action` runs a mirrored
 //!   notification's button (or its default action, with no `action`), passing typed `text` to a reply,
@@ -143,6 +145,9 @@ pub enum HostMsg {
     },
     /// What the user picked in Android's document picker (see [`crate::file_chooser`]).
     FileChooserResult(crate::file_chooser::Answer),
+    /// Android's storage volumes as the host bound them, and which of their folders are the guest's
+    /// XDG user dirs (see [`crate::storage`]). Empty when the guest has no access.
+    Storage(crate::storage::Storage),
 }
 
 /// One line to the host.
@@ -150,7 +155,10 @@ pub enum HostMsg {
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum GuestMsg {
     /// The link is up: the host can send state.
-    Ready { version: &'static str },
+    Ready {
+        version: &'static str,
+        protocol: u32,
+    },
     /// Open this link on Android (see [`crate::open`]).
     OpenUri { uri: String },
     /// Keep the screen on (a desktop app holds an idle inhibitor), or let it sleep again.
@@ -554,6 +562,8 @@ pub struct Link {
     pub clients: Option<Arc<Clients>>,
     /// Open and Save dialogs waiting on Android's picker.
     pub chooser: Option<Arc<crate::file_chooser::Chooser>>,
+    /// Where the guest's user dirs and bookmarks are, for `storage` lines; none without a home.
+    pub storage: Option<crate::storage::Files>,
 }
 
 impl Link {
@@ -568,6 +578,7 @@ impl Link {
             notifications: None,
             clients: None,
             chooser: None,
+            storage: crate::storage::Files::from_env(),
         }
     }
 
@@ -663,7 +674,31 @@ impl Link {
                     eprintln!("host-link: warn: a file chooser answer ({id}) nobody waits on");
                 }
             }
+            Ok(HostMsg::Storage(st)) => self.storage(&st),
             Err(e) => eprintln!("host-link: warn: skipped a line from the host: {e}"),
+        }
+    }
+
+    fn storage(&self, line: &crate::storage::Storage) {
+        let Some(files) = &self.storage else {
+            eprintln!("host-link: warn: storage: HOME is not set; user dirs left alone");
+            return;
+        };
+        match crate::storage::apply(files, line, &|p| p.is_dir()) {
+            Ok(a) => {
+                for w in &a.warnings {
+                    eprintln!("host-link: warn: storage: {w}");
+                }
+                if a.user_dirs + a.bookmarks > 0 {
+                    eprintln!(
+                        "host-link: storage: {} volume(s); {} user dir(s) and {} bookmark(s) changed",
+                        line.volumes.len(),
+                        a.user_dirs,
+                        a.bookmarks
+                    );
+                }
+            }
+            Err(e) => eprintln!("host-link: warn: storage: {e}"),
         }
     }
 }
@@ -906,6 +941,7 @@ pub fn run() -> Result<i32> {
 
     send(&GuestMsg::Ready {
         version: crate::VERSION,
+        protocol: crate::HOST_LINK_PROTOCOL,
     })?;
     // Notifications: a bus monitor whose lines share stdout with ours, after `ready`.
     link.notifications = Some(crate::notifications::start(out.clone()));

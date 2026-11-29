@@ -45,26 +45,40 @@ fn trace(msg: std::fmt::Arguments) {
 }
 
 /// The usbfs directory: `/dev/bus/usb/`, or `USBSHIM_USBFS` for tests.
+///
+/// Allocates nothing unless `USBSHIM_USBFS` is set (see [`usbfs_node`]).
 fn usbfs() -> &'static [u8] {
-    static U: OnceLock<Vec<u8>> = OnceLock::new();
+    static U: OnceLock<Option<Vec<u8>>> = OnceLock::new();
     U.get_or_init(|| match std::env::var_os("USBSHIM_USBFS") {
         Some(v) if !v.is_empty() => {
             let mut v = v.as_bytes().to_vec();
             if !v.ends_with(b"/") {
                 v.push(b'/');
             }
-            v
+            Some(v)
         }
-        _ => node::USBFS.to_vec(),
+        _ => None,
     })
+    .as_deref()
+    .unwrap_or(node::USBFS)
 }
 
-/// The guest path an open names: `path` itself when absolute, else joined to the directory of
-/// `dirfd` (the working directory for `AT_FDCWD`). `None` when it can't be a usbfs node.
-fn full_path(dirfd: c_int, path: &[u8]) -> Option<Vec<u8>> {
+/// The usbfs node an open of `path` names, if any.
+///
+/// An absolute path is tested where it is, without a copy. Every open in the process passes
+/// through here, and a program that replaces `malloc` (Bun's mimalloc, in Claude Code) opens files
+/// with libc's `open` while its allocator starts up on aarch64, which has no `open` syscall. An
+/// allocation then gets NULL and Rust aborts with "memory allocation of N bytes failed" (droidc #221).
+fn usbfs_node(dirfd: c_int, path: &[u8]) -> Option<(u16, u16)> {
     if path.starts_with(b"/") {
-        return Some(path.to_vec());
+        return node::parse_under(usbfs(), path);
     }
+    node::parse_under(usbfs(), &full_path(dirfd, path)?)
+}
+
+/// A relative `path` joined to the directory of `dirfd` (the working directory for `AT_FDCWD`).
+/// `None` when it can't be a usbfs node.
+fn full_path(dirfd: c_int, path: &[u8]) -> Option<Vec<u8>> {
     // A relative usbfs open names the device ("005") or "BBB/DDD"; skip the lookup for the rest.
     if !path.first().is_some_and(u8::is_ascii_digit) {
         return None;
@@ -92,7 +106,7 @@ fn swap(dirfd: c_int, path: *const c_char, flags: c_int, r: c_int) -> c_int {
     }
     // SAFETY: `path` is the caller's NUL-terminated argument to an open function.
     let p = unsafe { CStr::from_ptr(path) }.to_bytes();
-    let Some((bus, dev)) = full_path(dirfd, p).and_then(|f| node::parse_under(usbfs(), &f)) else {
+    let Some((bus, dev)) = usbfs_node(dirfd, p) else {
         return r;
     };
     if !is_regular_file(r) {
