@@ -689,7 +689,7 @@ mod tests {
         fs::write(
             svc.join("org.droidc.Test.service"),
             format!(
-                "[D-BUS Service]\nName=org.droidc.Test\nExec={}\n",
+                "[D-BUS Service]\nName=org.droidc.Test\nExec={}\nSystemdService=org.droidc.Test.service\n",
                 script.display()
             ),
         )
