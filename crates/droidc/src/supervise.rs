@@ -1253,7 +1253,7 @@ pub fn supervise_with(cmd: &[String], opts: &Opts) -> Result<i32> {
     // Long-running helpers (session services), stopped when the session ends.
     let mut background: Vec<Child> = Vec::new();
     // The session's own services, watched: an exit is logged, an early one restarted (#66).
-    let mut services: Vec<Service> = Vec::new();
+    let services = Services::new();
     let record = SessionRecord::new(&dir);
     if spec.is_some() {
         // Before the compositor picks its display: a dead session's leftovers would push it to the next.
@@ -1269,7 +1269,7 @@ pub fn supervise_with(cmd: &[String], opts: &Opts) -> Result<i32> {
             user_manager,
             &record,
             &mut background,
-            &mut services,
+            &services,
         )?,
         _ => {
             // A terminal opened while the desktop runs: GUI programs started from it open there (#169).
@@ -1289,10 +1289,10 @@ pub fn supervise_with(cmd: &[String], opts: &Opts) -> Result<i32> {
             vec![spawn(cmd, &env)?]
         }
     };
-    let code = wait_for_any(&critical, &mut services)?;
+    let code = wait_for_any(&critical, &services)?;
     let mut all: Vec<u32> = critical.iter().map(Child::id).collect();
     all.extend(background.iter().map(Child::id));
-    all.extend(services.iter().map(|s| s.child.id()));
+    all.extend(services.close());
     stop_all(&all, Duration::from_secs(3));
     if spec.is_some() {
         record.end();
@@ -1335,7 +1335,7 @@ fn start_session(
     user_manager: bool,
     record: &SessionRecord,
     background: &mut Vec<Child>,
-    services: &mut Vec<Service>,
+    services: &std::sync::Arc<Services>,
 ) -> Result<Vec<Child>> {
     // The host compositor (Selkie) listens on $XDG_RUNTIME_DIR/<display>.
     let host_display = std::env::var("WAYLAND_DISPLAY")
@@ -1361,16 +1361,9 @@ fn start_session(
     // In order, each PipeWire waited for before what follows it connects (#66).
     for svc in session_services(&spec.services, pipewire_pulse()) {
         let argv = session::fill(&svc, &params);
-        match spawn(&argv, &host) {
-            Ok(child) => {
-                services.push(Service {
-                    name: service_name(&svc),
-                    argv,
-                    host_display: host_display.clone(),
-                    child,
-                    started: Instant::now(),
-                    restarts: 0,
-                });
+        let env = vec![("WAYLAND_DISPLAY".to_string(), Some(host_display.clone()))];
+        match services.start(service_name(&svc), argv, env) {
+            Ok(_) => {
                 if service_programs(&svc).iter().any(|p| p == "pipewire") {
                     let sock = dir.join(pipewire_socket_name());
                     if !wait_for_socket(&sock, PIPEWIRE_WAIT) {
@@ -1390,7 +1383,9 @@ fn start_session(
         // Before the shell reads its extension list: blur on llvmpipe pins several cores (#67).
         crate::soft_render::apply(|k| std::env::var(k).ok());
     }
-    announce_session_display(dir, &host_display, user_manager, record);
+    // GNOME's settings daemons, once the shell's display is up (#68).
+    let gsd = crate::soft_render::is_gnome_shell(&exec).then(|| std::sync::Arc::clone(services));
+    announce_session_display(dir, &host_display, user_manager, record, gsd);
     Ok(match spec.renderer {
         Renderer::Wayland => {
             let session = spawn(&exec, &host)?;
@@ -1477,6 +1472,7 @@ fn announce_session_display(
     host_display: &str,
     user_manager: bool,
     record: &SessionRecord,
+    gsd: Option<std::sync::Arc<Services>>,
 ) {
     let dir = dir.to_path_buf();
     let host = host_display.to_string();
@@ -1509,6 +1505,7 @@ fn announce_session_display(
                     (dir.clone(), std::sync::Arc::clone(&ended), x_tmp.clone());
                 let (x_before, auth_before) = (x_before.clone(), auth_before.clone());
                 let mut rvars = vars.clone();
+                let xgsd = gsd.clone();
                 std::thread::spawn(move || {
                     SessionRecord::write(&rdir, &rended, &rvars);
                     let x_deadline = std::time::Instant::now() + X_WAIT;
@@ -1520,6 +1517,9 @@ fn announce_session_display(
                                 rvars.push(("XAUTHORITY", a.display().to_string()));
                             }
                             SessionRecord::write(&rdir, &rended, &rvars);
+                            if let Some(s) = &xgsd {
+                                start_gsd(s, true, &rvars);
+                            }
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(500));
@@ -1527,6 +1527,7 @@ fn announce_session_display(
                 });
                 // The bus belongs to the container, not to this session: tell it what a session-started
                 // bus would have inherited (xdg-desktop-portal picks its backend by the desktop's name).
+                let gsd_vars = vars.clone();
                 let env: std::collections::HashMap<&str, String> = vars.into_iter().collect();
                 let r = zbus::blocking::Connection::session().and_then(|c| {
                     c.call_method(
@@ -1543,11 +1544,43 @@ fn announce_session_display(
                 if user_manager {
                     activate_graphical_session(name.as_str());
                 }
+                if let Some(s) = &gsd {
+                    start_gsd(s, false, &gsd_vars);
+                }
                 return;
             }
             std::thread::sleep(Duration::from_millis(250));
         }
     });
+}
+
+/// Starts the image's gnome-settings-daemon plugins ([`crate::gsd`]): those that need X (`x11`) once
+/// the session's X display answers, the others once its Wayland display does. `vars` is the session's
+/// environment (display, desktop). A daemon whose bus name already has an owner is left alone.
+fn start_gsd(services: &Services, x11: bool, vars: &[(&str, String)]) {
+    let finder = crate::gsd::Finder::from_env();
+    let env: Vec<(String, Option<String>)> = vars
+        .iter()
+        .map(|(k, v)| (k.to_string(), Some(v.clone())))
+        .collect();
+    let mut started = Vec::new();
+    for d in crate::gsd::DAEMONS.iter().filter(|d| d.x11 == x11) {
+        let Some(argv) = finder.argv(d) else { continue };
+        if crate::gsd::owned(&d.bus_name()) {
+            continue;
+        }
+        match services.start(format!("gsd-{}", d.plugin), argv, env.clone()) {
+            Ok(true) => started.push(d.plugin),
+            Ok(false) => return,
+            Err(e) => eprintln!("warn: gsd-{}: {e}", d.plugin),
+        }
+    }
+    if !started.is_empty() {
+        eprintln!(
+            "note: started gnome-settings-daemon: {}",
+            started.join(", ")
+        );
+    }
 }
 
 /// Tells the user manager which display the session has (units it activates, the portal among them, are
@@ -1633,19 +1666,19 @@ fn wayland_sockets(dir: &std::path::Path) -> Vec<String> {
 
 /// Reaps every child (including orphans re-parented to us) until one of `critical` exits;
 /// returns its exit code (128 + signal when killed).
-fn wait_for_any(critical: &[Child], services: &mut [Service]) -> Result<i32> {
+fn wait_for_any(critical: &[Child], services: &Services) -> Result<i32> {
     let pids: Vec<i32> = critical.iter().map(|c| c.id() as i32).collect();
     loop {
         match rustix::process::wait(rustix::process::WaitOptions::empty()) {
             Ok(Some((p, st))) => {
                 let p = p.as_raw_nonzero().get();
-                if let Some(svc) = services.iter_mut().find(|s| s.child.id() as i32 == p) {
-                    let status = st
-                        .exit_status()
+                let status = || {
+                    st.exit_status()
                         .map(|c| format!("status {c}"))
                         .or_else(|| st.terminating_signal().map(|s| format!("signal {s}")))
-                        .unwrap_or_else(|| "unknown status".into());
-                    svc.exited(&status);
+                        .unwrap_or_else(|| "unknown status".into())
+                };
+                if services.reaped(p as u32, status) {
                     continue;
                 }
                 if let Some(i) = pids.iter().position(|&c| c == p) {
@@ -1669,10 +1702,78 @@ fn wait_for_any(critical: &[Child], services: &mut [Service]) -> Result<i32> {
 struct Service {
     name: String,
     argv: Vec<String>,
-    host_display: String,
+    env: Vec<(String, Option<String>)>,
     child: Child,
     started: Instant,
     restarts: u32,
+}
+
+/// The session's services, shared with the threads that start some once the session is up (gsd,
+/// #68). Each is spawned under the lock, so the supervisor, which reaps any child, always finds the
+/// one that exited; once closed, nothing new starts.
+#[derive(Default)]
+struct Services {
+    inner: std::sync::Mutex<(Vec<Service>, bool)>,
+}
+
+impl Services {
+    fn new() -> std::sync::Arc<Services> {
+        std::sync::Arc::default()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, (Vec<Service>, bool)> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Starts and watches `argv`. Ok(false) once the session is ending.
+    fn start(
+        &self,
+        name: String,
+        argv: Vec<String>,
+        env: Vec<(String, Option<String>)>,
+    ) -> Result<bool> {
+        let mut g = self.lock();
+        if g.1 {
+            return Ok(false);
+        }
+        let child = spawn(&argv, &env_refs(&env))?;
+        g.0.push(Service {
+            name,
+            argv,
+            env,
+            child,
+            started: Instant::now(),
+            restarts: 0,
+        });
+        Ok(true)
+    }
+
+    /// Whether `pid` was one of these; if so its exit is logged (and an early one restarted).
+    fn reaped(&self, pid: u32, status: impl FnOnce() -> String) -> bool {
+        let mut g = self.lock();
+        let closed = g.1;
+        match g.0.iter_mut().find(|s| s.child.id() == pid) {
+            Some(_) if closed => true,
+            Some(svc) => {
+                svc.exited(&status());
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Stops new starts and restarts; returns the pids to stop.
+    fn close(&self) -> Vec<u32> {
+        let mut g = self.lock();
+        g.1 = true;
+        g.0.iter().map(|s| s.child.id()).collect()
+    }
+}
+
+fn env_refs(env: &[(String, Option<String>)]) -> Vec<(&str, Option<&str>)> {
+    env.iter()
+        .map(|(k, v)| (k.as_str(), v.as_deref()))
+        .collect()
 }
 
 /// A service that exits this soon after it started is restarted: most often it lost a start-up race
@@ -1703,10 +1804,7 @@ impl Service {
         }
         std::thread::sleep(Duration::from_millis(250 << self.restarts));
         self.restarts += 1;
-        match spawn(
-            &self.argv,
-            &[("WAYLAND_DISPLAY", Some(self.host_display.as_str()))],
-        ) {
+        match spawn(&self.argv, &env_refs(&self.env)) {
             Ok(c) => {
                 eprintln!(
                     "droidc supervise: restarted session service {} ({} of {MAX_RESTARTS})",
@@ -2345,7 +2443,7 @@ mod tests {
                 name: service_name(&argv),
                 child: spawn(&argv, &[]).unwrap(),
                 argv,
-                host_display: "wayland-0".into(),
+                env: vec![("WAYLAND_DISPLAY".into(), Some("wayland-0".into()))],
                 started: Instant::now(),
                 restarts: 0,
             }
@@ -2369,6 +2467,48 @@ mod tests {
         let pid = s.child.id();
         s.exited("status 1");
         assert_eq!((s.restarts, s.child.id()), (0, pid));
+    }
+
+    #[test]
+    fn services_started_later_are_watched_until_closed() {
+        let _lock = child_lock();
+        let svcs = Services::new();
+        let d = tempfile::tempdir().unwrap();
+        let out = d.path().join("env");
+        let argv = vec![
+            "sh".to_string(),
+            "-c".into(),
+            format!("echo $GSD_TEST > {}", out.display()),
+        ];
+        assert!(svcs
+            .start(
+                "t".into(),
+                argv.clone(),
+                vec![("GSD_TEST".into(), Some("x11".into()))]
+            )
+            .unwrap());
+        let pid = svcs.lock().0[0].child.id();
+        let (p, _) = rustix::process::waitpid(
+            Some(rustix::process::Pid::from_raw(pid as i32).unwrap()),
+            rustix::process::WaitOptions::empty(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(p.as_raw_nonzero().get() as u32, pid);
+        assert_eq!(fs::read_to_string(&out).unwrap().trim(), "x11");
+        // reaped: logged and restarted (it exited at once)
+        assert!(svcs.reaped(pid, || "status 0".into()));
+        assert_eq!(svcs.lock().0[0].restarts, 1);
+        assert!(!svcs.reaped(1, || unreachable!()), "not ours");
+        let pids = svcs.close();
+        assert_eq!(pids.len(), 1);
+        assert!(!svcs.start("late".into(), argv, vec![]).unwrap(), "closed");
+        assert!(
+            svcs.reaped(pids[0], || unreachable!()),
+            "no restart once closed"
+        );
+        assert_eq!(svcs.lock().0[0].restarts, 1);
+        let _ = svcs.lock().0[0].child.wait();
     }
 
     #[test]

@@ -28,6 +28,7 @@ pub mod etcmerge;
 pub mod events;
 pub mod file_chooser;
 pub mod fsutil;
+pub mod gsd;
 pub mod host_link;
 pub mod journal;
 pub mod layout;

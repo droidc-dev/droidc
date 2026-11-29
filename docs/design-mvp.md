@@ -520,6 +520,17 @@ kept three to six cores busy on a Galaxy Tab S11. droidc does this once per exte
 and a session with a GPU takes back what droidc turned off. The value is read back before it counts
 (`gsettings` exits 0 when dconf could not save). The image is not changed.
 
+Settings daemons (#68): a `gnome-shell` session has no `gnome-session`, and the image's
+`org.gnome.SettingsDaemon.*.target` units require `gnome-session-initialized.target`, so systemd won't
+start them. The daemons themselves only try to register with `org.gnome.SessionManager` and carry on
+when that fails, so droidc starts the binaries (from each unit's `ExecStart=`, else `gsd-<plugin>` in
+`/usr/libexec`, `/usr/lib/gnome-settings-daemon` or `/usr/lib`) as watched session services:
+A11ySettings, Color (night light), Datetime, Housekeeping, Keyboard, MediaKeys and Sound once the
+shell's Wayland display is up, and XSettings (X11 apps' theme, fonts and scale) once its X display
+answers. Left out: Power (Android owns suspend and the screen), ScreensaverProxy (it only forwards to
+the session manager), and Sharing, Wacom, Smartcard, UsbProtection, PrintNotifications, Rfkill and Wwan.
+A daemon whose bus name already has an owner is left alone.
+
 ## `supervise`
 
 `droidc supervise -- cmd...` runs inside the guest: creates `XDG_RUNTIME_DIR` (0700) if needed, joins
