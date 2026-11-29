@@ -1260,8 +1260,9 @@ pub fn supervise_with(cmd: &[String], opts: &Opts) -> Result<i32> {
         crate::displays::sweep_and_report(&dir);
     }
     // The first of these to exit ends the supervisor; the first one's status wins ties.
-    let critical = match (&spec, &opts.session) {
-        (Some(spec), Some(so)) => start_session(
+    let critical = match (&entry, &spec, &opts.session) {
+        (Some(entry), Some(spec), Some(so)) => start_session(
+            entry,
             spec,
             &so.params,
             &dir,
@@ -1328,6 +1329,7 @@ fn spawn(argv: &[String], env: &[(&str, Option<&str>)]) -> Result<Child> {
 /// exit status the supervisor reports first.
 #[allow(clippy::too_many_arguments)]
 fn start_session(
+    entry: &session::Entry,
     spec: &SessionSpec,
     params: &session::Params,
     dir: &std::path::Path,
@@ -1393,7 +1395,9 @@ fn start_session(
     announce_session_display(dir, &host_display, user_manager, record, gsd);
     Ok(match spec.renderer {
         Renderer::Wayland => {
-            let session = spawn(&exec, &host)?;
+            let mut env = entry.compositor_env(std::env::var_os("WLR_BACKENDS").is_some());
+            env.extend_from_slice(&host);
+            let session = spawn(&exec, &env)?;
             if cmd.is_empty() {
                 vec![session]
             } else {
@@ -2819,6 +2823,33 @@ mod tests {
             supervise_with(&["sh".into(), "-c".into(), "exit 9".into()], &opts).unwrap(),
             9
         );
+
+        let wlr = script(
+            d.path(),
+            "wlr",
+            &format!("printf '%s' \"${{WLR_BACKENDS-unset}}\" > {}", o("wlr.out")),
+        );
+        let phosh_opts = session_opts(
+            d.path(),
+            SessionSpec {
+                name: Some("Phosh".into()),
+                exec: vec![wlr],
+                services: vec![],
+                ..spec.clone()
+            },
+        );
+        let saved_wlr = std::env::var_os("WLR_BACKENDS");
+        std::env::remove_var("WLR_BACKENDS");
+        assert_eq!(supervise_with(&[], &phosh_opts).unwrap(), 0);
+        assert_eq!(fs::read_to_string(o("wlr.out")).unwrap(), "wayland");
+        std::env::set_var("WLR_BACKENDS", "headless");
+        assert_eq!(supervise_with(&[], &phosh_opts).unwrap(), 0);
+        assert_eq!(fs::read_to_string(o("wlr.out")).unwrap(), "headless");
+        if let Some(value) = saved_wlr {
+            std::env::set_var("WLR_BACKENDS", value);
+        } else {
+            std::env::remove_var("WLR_BACKENDS");
+        }
 
         // The session's display is recorded for terminals once its own sockets answer, then removed.
         {

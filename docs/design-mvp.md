@@ -460,8 +460,9 @@ tmpfs mounted `0755`).
 `/run/dbus/system_bus_socket` (`DBUS_SYSTEM_BUS_ADDRESS`; nothing system-wide runs on it, but
 gnome-shell 50 aborts without a connection), the `services`, then by renderer:
 
-- `wayland`: `exec` with `WAYLAND_DISPLAY` = the host socket. A command given after `--` runs as an
-  extra client.
+- `wayland`: `exec` with `WAYLAND_DISPLAY` = the host socket. For Phosh, droidc also defaults
+  `WLR_BACKENDS` to `wayland` if it is unset, so phoc nests instead of trying DRM. A command given
+  after `--` runs as an extra client.
 - `screencast`: `exec` with `WAYLAND_DISPLAY` unset, then `droidc bridge --width W --height H` (or the
   command given after `--`). The bridge waits for the ScreenCast service, records a monitor with a
   linked RemoteDesktop session: the compositor's first monitor (`Meta-0` from `--virtual-monitor
