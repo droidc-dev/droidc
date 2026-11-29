@@ -105,6 +105,15 @@ const REPORT_AFTER_CHANGE: Duration = Duration::from_secs(3);
 /// PipeWire state of the stream (see [`stream_report`]): it tells a stream Mutter paused or
 /// renegotiated apart from one that just has nothing new to draw.
 const STALL_AFTER_CHANGE: Duration = Duration::from_secs(10);
+/// How long after Mutter's monitors last changed the bridge starts a fresh capture of a
+/// virtual monitor, so Mutter's own renegotiation of the stream is done by then.
+///
+/// A pipewiresrc that has been through format changes stops handing Mutter's buffers back
+/// once they have all been used (PipeWire issue 1701): Mutter then logs "Couldn't dequeue a
+/// buffer" on every frame and the picture freezes, which is what a second scale change in one
+/// session did (#204). A capture started after the change negotiates the new format from the
+/// start, so it never renegotiates.
+const RECAPTURE_AFTER_CHANGE: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone)]
 pub struct Opts {
@@ -861,6 +870,8 @@ fn present(opts: &Opts, remote: Arc<Remote>) -> Result<i32> {
     // When the monitors last changed and how many frames gst had given then, until a frame
     // comes or the stall is reported.
     let mut stall_watch: Option<(Instant, u64)> = None;
+    // When to start a fresh capture after the monitors changed (see [`RECAPTURE_AFTER_CHANGE`]).
+    let mut recapture_at: Option<Instant> = None;
     let code = loop {
         queue.dispatch_pending(&mut st).map_err(wl_err)?;
         while let Ok(ev) = clip_rx.try_recv() {
@@ -875,7 +886,28 @@ fn present(opts: &Opts, remote: Arc<Remote>) -> Result<i32> {
             next_check = Instant::now() + Duration::from_millis(250);
             since_change = Some((Instant::now(), taken, st.commits));
             stall_watch = Some((Instant::now(), read));
+            if st.remote.is_virtual() {
+                recapture_at = Some(Instant::now() + RECAPTURE_AFTER_CHANGE);
+            }
         }
+        let mut recapture_failed = false;
+        if recapture_at.is_some_and(|t| Instant::now() >= t) {
+            recapture_at = None;
+            cap.stop();
+            match Capture::start(&st.remote, st.width, st.height, wake_w.clone()) {
+                Ok(c) => {
+                    eprintln!("bridge: started a fresh capture after the monitor change");
+                    cap = c;
+                    // The new capture counts its frames from 0.
+                    stall_watch = stall_watch.map(|(at, _)| (at, 0));
+                }
+                Err(e) => {
+                    eprintln!("bridge: could not capture again after the monitor change: {e}");
+                    recapture_failed = true;
+                }
+            }
+        }
+        let read = cap.frames.lock().unwrap().read;
         if let Some((at, t0, c0)) = since_change {
             if at.elapsed() >= REPORT_AFTER_CHANGE {
                 since_change = None;
@@ -926,7 +958,9 @@ fn present(opts: &Opts, remote: Arc<Remote>) -> Result<i32> {
             let mut f = cap.frames.lock().unwrap();
             (f.latest.take(), f.ended)
         };
-        let lost = if ended {
+        let lost = if recapture_failed {
+            Some(1)
+        } else if ended {
             let s = cap.gst.wait().ok().and_then(|s| s.code()).unwrap_or(1);
             eprintln!("bridge: capture ended (gst-launch-1.0 exited with {s})");
             Some(if s == 0 { 1 } else { s })
@@ -1004,7 +1038,8 @@ fn present(opts: &Opts, remote: Arc<Remote>) -> Result<i32> {
             rustix::event::PollFd::new(&wl_fd, rustix::event::PollFlags::IN),
             rustix::event::PollFd::new(&wake_r, rustix::event::PollFlags::IN),
         ];
-        let wait = next_check.saturating_duration_since(Instant::now());
+        let wake_at = recapture_at.map_or(next_check, |t| t.min(next_check));
+        let wait = wake_at.saturating_duration_since(Instant::now());
         let timeout = rustix::event::Timespec {
             tv_sec: wait.as_secs() as _,
             tv_nsec: wait.subsec_nanos() as _,
