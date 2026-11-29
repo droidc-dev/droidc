@@ -41,14 +41,16 @@ impl VerifyError {
     /// Rank used to pick the "most informative" error among several failed signatures.
     pub(crate) fn rank(&self) -> u8 {
         match self {
-            VerifyError::Invalid(_) => 0,
+            VerifyError::Invalid(_)
+            | VerifyError::NoPolicyMatch(_)
+            | VerifyError::NoSignatures
+            | VerifyError::Policy(_) => 0,
             VerifyError::DigestMismatch(_) => 1,
             VerifyError::CertChain(_) => 2,
             VerifyError::BadSignature(_) => 3,
             VerifyError::Tlog(_) => 4,
             VerifyError::CertExpired(_) => 5,
             VerifyError::IdentityMismatch(_) => 6,
-            _ => 0,
         }
     }
 }

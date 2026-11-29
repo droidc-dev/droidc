@@ -738,7 +738,7 @@ mod tests {
             "one\ntwo\tthree\rfour\\five\\q\\"
         );
         assert!(!groups["Desktop Entry"].contains_key("Name[fr]"));
-        assert!(split_list(None).is_empty());
+        assert_eq!(split_list(None), Vec::<String>::new());
         assert_eq!(
             split_list(Some(&" a ; ; b\\;c ; last ".to_string())),
             ["a", "b;c", "last"]

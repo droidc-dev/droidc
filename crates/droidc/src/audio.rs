@@ -528,7 +528,7 @@ mod tests {
     fn wav_header_limit_and_invalid_signatures_pass_through() {
         for prefix in [b"NOPE\0\0\0\0WAVE", b"RIFF\0\0\0\0NOPE"] {
             let mut strip = WavStrip::new();
-            assert!(strip.push(&prefix[..11]).is_empty());
+            assert_eq!(strip.push(&prefix[..11]), Vec::<u8>::new());
             assert_eq!(strip.push(&prefix[11..]), prefix);
             assert_eq!(strip.push(b"next"), b"next");
         }
@@ -536,7 +536,7 @@ mod tests {
         oversized.extend_from_slice(&65_536u32.to_le_bytes());
         oversized.resize(MAX_HEADER + 1, 0);
         let mut strip = WavStrip::new();
-        assert!(strip.push(&oversized[..MAX_HEADER]).is_empty());
+        assert_eq!(strip.push(&oversized[..MAX_HEADER]), Vec::<u8>::new());
         assert_eq!(strip.push(&oversized[MAX_HEADER..]), oversized);
         assert_eq!(strip.push(b"next"), b"next");
     }
