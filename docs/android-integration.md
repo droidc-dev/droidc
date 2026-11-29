@@ -112,6 +112,12 @@ the host already owns the process, so there is no peer to check and nothing to l
   For a save, the host may leave the empty file to droidc; `file-saved` (`id`, `path`) follows each
   finished write to it, for the host to copy back to the document the user created. Picks older than a
   week are removed when the link starts.
+- Host to guest also: `storage` (`volumes`, each with `label`, guest `path`, `primary` and `removable`;
+  `user_dirs`, an XDG user dir name such as `DOWNLOAD` or `VIDEOS` to a guest path) after the host has
+  bound Android's shared storage into the guest. host-link writes those dirs to
+  `$XDG_CONFIG_HOME/user-dirs.dirs` and a GTK bookmark per volume, keeping the guest's own values in
+  `$XDG_STATE_HOME/droidc/storage.json` and putting them back when the host stops sending them (an
+  empty `storage` line means no access). Paths must be clean absolute directories (see `storage.rs`).
 - Guest commands: the link listens on `/run/droidc-host-link.sock` (`DROIDC_HOST_LINK_SOCKET`) and passes
   one request line per connection to the host with an `id`; the host answers with `progress` lines and one
   `reply` carrying that `id`, which go back to that command. Only `adb-pair` and `adb-port` are passed on.

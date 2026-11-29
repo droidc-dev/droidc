@@ -926,3 +926,60 @@ fn a_link_ending_leaves_the_socket_to_the_links_still_running() {
         "the last link removes its socket when it ends"
     );
 }
+
+#[test]
+fn storage_from_the_host_becomes_xdg_user_dirs_and_bookmarks() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let vol = dir.path().join("media/Internal storage");
+    std::fs::create_dir_all(vol.join("Download")).unwrap();
+    std::fs::create_dir_all(home.join(".config")).unwrap();
+    std::fs::write(
+        home.join(".config/user-dirs.dirs"),
+        "XDG_DOWNLOAD_DIR=\"$HOME/Downloads\"\n",
+    )
+    .unwrap();
+    let run = |line: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_droidc"))
+            .arg("host-link")
+            .env("DROIDC_GSETTINGS", "true")
+            .env("HOME", &home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("DBUS_SYSTEM_BUS_ADDRESS")
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("unix:path={}/no-bus", dir.path().display()),
+            )
+            .env("DROIDC_HOST_LINK_SOCKET", dir.path().join("link.sock"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{line}").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let v = vol.display();
+    run(&format!(
+        r#"{{"kind":"storage","volumes":[{{"label":"Internal storage","path":"{v}","primary":true}}],"user_dirs":{{"DOWNLOAD":"{v}/Download"}}}}"#
+    ));
+    let dirs = std::fs::read_to_string(home.join(".config/user-dirs.dirs")).unwrap();
+    assert_eq!(dirs, format!("XDG_DOWNLOAD_DIR=\"{v}/Download\"\n"));
+    let marks = std::fs::read_to_string(home.join(".config/gtk-3.0/bookmarks")).unwrap();
+    assert!(
+        marks.ends_with("Internal%20storage Internal storage\n"),
+        "{marks}"
+    );
+
+    // Access revoked in a later session: the guest's own Downloads comes back.
+    run(r#"{"kind":"storage"}"#);
+    let dirs = std::fs::read_to_string(home.join(".config/user-dirs.dirs")).unwrap();
+    assert_eq!(dirs, "XDG_DOWNLOAD_DIR=\"$HOME/Downloads\"\n");
+    assert!(!home.join(".local/state/droidc/storage.json").exists());
+}
