@@ -10,6 +10,8 @@ of droidc. Read `droiddeck-runtime-internals.md` first for background.
   `jniLibs/<abi>/libdroidc.so`, exec'd from `nativeLibraryDir`) and *inside* the guest under proot
   (bound to `/usr/bin/droidc`), so `droidc status --json` works in the in-app terminal and the
   session supervisor can be the same binary.
+  - How Selkie gets these binaries as a signed OCI artifact instead of building them, and how it
+    updates them, is in [design/engine-artifact.md](design/engine-artifact.md).
   - No NDK is needed for droidc. Android has no `/etc/resolv.conf` and no system CA store usable by
     musl, so networking uses **rustls + webpki-roots** and a resolver that takes nameservers from
     `--dns`/`DROIDC_DNS` (comma-separated IPs; Selkie passes Android's current DNS servers),
