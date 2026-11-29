@@ -483,8 +483,7 @@ The session ends when the session compositor, the bridge or the given command ex
 started for it is then stopped (TERM, then KILL after 3 s), and with `systemd --user` the session's
 target is stopped and `WAYLAND_DISPLAY` dropped from the manager's environment. The container's bus
 and user manager stay for its other supervisors. Both buses are `dbus-daemon`
-when the image has it (it activates `.service` files itself, which dbus-broker can't do without
-systemd), else `dbus-broker-launch` socket-activated as below.
+when the image has it, else `dbus-broker` with droidc as its controller, as below.
 
 Verified on Bluefin LTS (gnome-shell 50.0, x86_64, no GPU, unprivileged bwrap sandbox): mutter creates a
 "surfaceless renderer without GPU" (llvmpipe), extensions load, frames arrive through
@@ -532,11 +531,18 @@ supervisor came first, so a terminal's bus no longer dies with the desktop (#8):
 
 The bus is `dbus-daemon --nofork` (session configuration)
 when the image has it (Bluefin LTS does). Images with
-only `dbus-broker` (CentOS Stream 10 bootc) get socket activation done by droidc: bind+listen
-`$XDG_RUNTIME_DIR/bus`, spawn `dbus-broker-launch --scope user` with that socket as fd 3 and
-`LISTEN_FDS=1`, `LISTEN_FDNAMES=dbus.socket`, `LISTEN_PID=<broker pid>` (set by a tiny `sh -c ... exec`
-wrapper so the pid matches). dbus-broker forwards D-Bus activation to systemd, so on such images
-activatable services don't start.
+only `dbus-broker` (CentOS Stream 10 bootc, AlmaLinux 10, Fedora 44 and later) get `dbus-broker`
+itself, with droidc doing what `dbus-broker-launch` would (`broker.rs`): the launcher hands every
+activation to systemd and fails on start without it (#173, #194). droidc spawns
+`dbus-broker --controller FD --machine-id ID` and, on that peer-to-peer controller connection,
+adds a non-blocking listener on `$XDG_RUNTIME_DIR/bus` with an allow-all policy (the session
+configuration's), registers a name for each `.service` file in the session service directories
+(`XDG_RUNTIME_DIR`, `XDG_DATA_HOME`, `XDG_DATA_DIRS`, first file wins), starts a name's `Exec=` when
+the broker asks for it (with the activation environment and `DBUS_STARTER_*`), and fails the
+activation if the service exits with an error or hasn't taken its name in 25 s. The system bus is
+the same with droidc's system service directory (see `system_bus_config`). Everything is spawned
+with `posix_spawn`, never fork: musl's x86_64 `fork()` is the `fork` system call, which Android
+refuses an app (`ENOSYS` on the emulator).
 
 ### Network interfaces (`ifshim`)
 
@@ -587,10 +593,11 @@ with the system bus and `droidc login1` its units expect:
   (`launcher_connect` fails with `ENOENT` or `ENOMEDIUM`, droidc#173). Drop-ins in
   `$XDG_RUNTIME_DIR/systemd/user/{dbus,dbus-broker}.service.d/` replace the broker's command, since an
   alias in `/etc/systemd/user` outranks that directory. Once the socket is up the keeper checks that
-  a bus answers on it; if none does, `on` fails and `auto` stops `systemd --user` and runs
-  `dbus-daemon` itself, rather than leave a socket that accepts clients and never replies. An image
-  with no `dbus-daemon` (CentOS Stream 10 ships only `dbus-broker`) has nothing to fall back to, so
-  `auto` keeps `systemd --user` and its socket and warns (droidc#194).
+  a bus answers on it; if none does, `on` fails and `auto` stops `systemd --user` and starts a bus
+  itself (`dbus-daemon`, or `dbus-broker` with droidc as its controller on images like CentOS Stream
+  10 that ship only the broker), rather than leave a socket that accepts clients and never replies.
+  An image with neither has nothing to fall back to, so `auto` keeps `systemd --user` and its socket
+  and warns (droidc#194).
 - `auto` uses it when the image has systemd and the shim exists; `off` (default) keeps
   `dbus-daemon` and the session's own services. Not verified on Android yet: see
   [`systemd-on-proot.md`](systemd-on-proot.md).

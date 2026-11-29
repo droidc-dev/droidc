@@ -13,6 +13,7 @@ pub mod audio;
 pub mod awake;
 pub mod boot;
 pub mod bridge;
+pub mod broker;
 pub mod bwrap;
 pub mod cgroups;
 pub mod deploy;

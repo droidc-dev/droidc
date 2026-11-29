@@ -38,7 +38,7 @@ hickory-resolver = { version = "0.25", default-features = false, features = ["to
 # `droidc bridge`: Mutter ScreenCast/RemoteDesktop over D-Bus, presented as a Wayland client.
 # Waits in the file chooser portal's async methods (already in the tree through zbus).
 async-channel = "2"
-zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io", "p2p"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client"] }
 
