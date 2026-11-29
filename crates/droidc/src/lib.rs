@@ -12,6 +12,7 @@ pub fn git_rev() -> Option<&'static str> {
 
 pub mod adb;
 pub mod apps;
+pub mod artifact;
 pub mod audio;
 pub mod awake;
 pub mod boot;

@@ -151,6 +151,10 @@ pub struct Descriptor {
 pub struct Manifest {
     pub config: Descriptor,
     pub layers: Vec<Descriptor>,
+    #[serde(rename = "artifactType", default)]
+    pub artifact_type: Option<String>,
+    #[serde(default)]
+    pub annotations: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
