@@ -476,7 +476,10 @@ gnome-shell 50 aborts without a connection), the `services`, then by renderer:
   pointer, touch and key events (evdev codes) back through RemoteDesktop. It also joins the session's
   clipboard (RemoteDesktop `EnableClipboard`, `SelectionRead`, `SetSelection`, `SelectionWrite`) to
   the host's `wl_data_device` selection, for text, so copy and paste reach the host and, through
-  Selkie, Android.
+  Selkie, Android. And it keeps the host's `zwp_text_input_v3` enabled while focused, typing each
+  `commit_string` with `NotifyKeyboardKeysym` (a keysym per character, so GNOME's own layout
+  applies) and each `delete_surrounding_text` as BackSpace and Delete: the Android keyboard's
+  voice typing and pasted text arrive whole.
 
 The buses start without the host's `WAYLAND_DISPLAY` and with `XDG_SESSION_TYPE`/`XDG_CURRENT_DESKTOP`
 already set; once the session compositor's own `wayland-N` socket appears, droidc passes it to

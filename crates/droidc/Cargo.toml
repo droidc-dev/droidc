@@ -40,7 +40,8 @@ hickory-resolver = { version = "0.25", default-features = false, features = ["to
 async-channel = "2"
 zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io", "p2p"] }
 wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client"] }
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+xkeysym = "0.2.1"
 
 # Android's app seccomp filter lacks legacy syscalls (mkdir, chmod, unlink, ...) on x86_64, and rustix's
 # default linux_raw backend issues raw syscalls: go through bionic's libc wrappers instead.

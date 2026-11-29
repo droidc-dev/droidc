@@ -13,7 +13,8 @@
 //!    (`$WAYLAND_DISPLAY`), and sends the toplevel's pointer, touch and keyboard input back
 //!    through RemoteDesktop.
 //!
-//! It also joins the session's clipboard to the host's (see [`clipboard`]).
+//! It also joins the session's clipboard to the host's (see [`clipboard`]), and types what the
+//! host's input method commits into the session (see [`text_input`]).
 //!
 //! `--dump-frame <png>` writes one frame and exits, with no Wayland connection (used by CI).
 //!
@@ -37,6 +38,7 @@
 //! the monitor again in the same window, so changing the scale does not end the session.
 
 mod clipboard;
+mod text_input;
 
 use crate::error::{Error, Result};
 use std::collections::HashMap;
@@ -1105,6 +1107,7 @@ struct State {
     /// For the clipboard threads to reach the present loop.
     clip_tx: Sender<clipboard::Event>,
     wake: Arc<OwnedFd>,
+    text: text_input::HostTextInput,
 }
 
 impl State {
@@ -1140,6 +1143,7 @@ impl State {
             clip: clipboard::HostClipboard::default(),
             clip_tx,
             wake,
+            text: text_input::HostTextInput::default(),
         }
     }
 
@@ -1308,7 +1312,17 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 "wl_compositor" => st.compositor = Some(reg.bind(name, version.min(4), qh, ())),
                 "wl_shm" => st.shm = Some(reg.bind(name, 1, qh, ())),
                 "xdg_wm_base" => st.wm_base = Some(reg.bind(name, version.min(2), qh, ())),
-                "wl_seat" => st.seats.push(reg.bind(name, version.min(5), qh, ())),
+                "wl_seat" => {
+                    let seat = reg.bind(name, version.min(5), qh, ());
+                    st.text.add_seat(&seat, qh);
+                    st.seats.push(seat);
+                }
+                "zwp_text_input_manager_v3" => {
+                    st.text.manager = Some(reg.bind(name, 1, qh, ()));
+                    for seat in st.seats.clone() {
+                        st.text.add_seat(&seat, qh);
+                    }
+                }
                 "wl_data_device_manager" => {
                     st.clip.manager = Some(reg.bind(name, version.min(3), qh, ()));
                 }
