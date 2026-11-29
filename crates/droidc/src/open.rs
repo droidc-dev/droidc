@@ -3,7 +3,10 @@
 //! `droidc host-link` serves `dev.droidc.HostLink1.OpenUri` on the session bus and hands each URI to
 //! the host as an `open-uri` line, which the host opens with an `ACTION_VIEW` intent (the Android
 //! browser for web links, the mail, phone or maps app for the others). `droidc open <uri>` is the
-//! client, and the desktop entry [`install_handler`] writes makes it the default handler for those
+//! client: it asks through the link's socket in `/run` (see [`crate::host_link`]), which every terminal
+//! of the container reaches whether or not it has the session bus, and the bus only when the socket
+//! can't be reached and a link still owns the name. Either way it gives up after [`OPEN_WAIT`], so a
+//! sign-in flow can print its URL instead of hanging. The client, and the desktop entry [`install_handler`] writes makes it the default handler for those
 //! schemes, so `xdg-open`, `gio open`, GNOME apps and the OpenURI portal all end up there. A scheme the
 //! user already has a default for is left alone, and GNOME's Default Apps settings can change it back.
 //!
@@ -96,6 +99,11 @@ pub fn serve(sink: Sink) -> Result<zbus::blocking::Connection> {
         .map_err(ctx)
 }
 
+/// How long `droidc open` waits for the link to take a URI.
+pub const OPEN_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long `droidc open` asks the session bus whether a link owns [`BUS_NAME`].
+const OWNER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// `droidc open <uri>`: asks the host link to open `uri` on Android.
 pub fn open(uri: &str) -> Result<()> {
     if allowed(uri).is_none() {
@@ -104,7 +112,56 @@ pub fn open(uri: &str) -> Result<()> {
             SCHEMES.join(", ")
         )));
     }
-    let conn = zbus::blocking::Connection::session()
+    let socket = crate::host_link::socket_path();
+    let stream = match std::os::unix::net::UnixStream::connect(&socket) {
+        Ok(s) => s,
+        Err(e) if bus_has_link() => {
+            eprintln!("droidc open: {socket}: {e}; trying the session bus");
+            return open_on_bus(uri);
+        }
+        Err(e) => return Err(crate::adb::unreachable(&socket, &e)),
+    };
+    let request = serde_json::json!({"kind": crate::host_link::OPEN_URI, "uri": uri});
+    let v = crate::adb::exchange(stream, &socket, &request, OPEN_WAIT, |_| {})?;
+    if v.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+        return Ok(());
+    }
+    let why = v
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("the link said no")
+        .to_string();
+    // A link from before `open-uri` on the socket: it still serves the bus.
+    if why.contains("doesn't pass on") {
+        return open_on_bus(uri);
+    }
+    Err(Error::internal(why))
+}
+
+/// Whether a link owns [`BUS_NAME`] on the session bus, asked briefly. False without a bus.
+fn bus_has_link() -> bool {
+    let Ok(conn) = zbus::blocking::connection::Builder::session()
+        .map(|b| b.method_timeout(OWNER_WAIT))
+        .and_then(|b| b.build())
+    else {
+        return false;
+    };
+    conn.call_method(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        Some("org.freedesktop.DBus"),
+        "NameHasOwner",
+        &(BUS_NAME,),
+    )
+    .and_then(|m| m.body().deserialize::<bool>())
+    .unwrap_or(false)
+}
+
+/// `uri` through the link's bus method, giving up after [`OPEN_WAIT`].
+fn open_on_bus(uri: &str) -> Result<()> {
+    let conn = zbus::blocking::connection::Builder::session()
+        .map(|b| b.method_timeout(OPEN_WAIT))
+        .and_then(|b| b.build())
         .map_err(|e| Error::internal(format!("session bus: {e}")))?;
     conn.call_method(
         Some(BUS_NAME),
