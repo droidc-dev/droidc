@@ -481,6 +481,12 @@ guest once #84 is in.
    list.
 7. Watch and car follow-ups.
 
+Issues: droidc #211 (console-session server), #212 (new `notify` fields and coalescing), #213
+(`droidc notify`), #214 (LauncherEntry), #215 (marked units), #216 (`OSC 133` shell integration), and
+#65 (fd.o actions in desktop sessions); Selkie #217 (operations as Live Updates), #218 (lock screen),
+#219 (per-app channels), #220 (rate limits), #221 (silent while visible), #222 (terminal sequences),
+#223 (job progress and promotion policy), #224 (watch, car and TV).
+
 ## Open questions
 
 These need Kepler's call:
