@@ -18,7 +18,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Directories everyone may write and only owners may delete from, as on any Linux host.
 const TMP_DIRS: [&str; 3] = ["/tmp", "/var/tmp", "/dev/shm"];
@@ -1252,6 +1252,8 @@ pub fn supervise_with(cmd: &[String], opts: &Opts) -> Result<i32> {
     }
     // Long-running helpers (session services), stopped when the session ends.
     let mut background: Vec<Child> = Vec::new();
+    // The session's own services, watched: an exit is logged, an early one restarted (#66).
+    let mut services: Vec<Service> = Vec::new();
     let record = SessionRecord::new(&dir);
     if spec.is_some() {
         // Before the compositor picks its display: a dead session's leftovers would push it to the next.
@@ -1267,6 +1269,7 @@ pub fn supervise_with(cmd: &[String], opts: &Opts) -> Result<i32> {
             user_manager,
             &record,
             &mut background,
+            &mut services,
         )?,
         _ => {
             // A terminal opened while the desktop runs: GUI programs started from it open there (#169).
@@ -1286,9 +1289,10 @@ pub fn supervise_with(cmd: &[String], opts: &Opts) -> Result<i32> {
             vec![spawn(cmd, &env)?]
         }
     };
-    let code = wait_for_any(&critical)?;
+    let code = wait_for_any(&critical, &mut services)?;
     let mut all: Vec<u32> = critical.iter().map(Child::id).collect();
     all.extend(background.iter().map(Child::id));
+    all.extend(services.iter().map(|s| s.child.id()));
     stop_all(&all, Duration::from_secs(3));
     if spec.is_some() {
         record.end();
@@ -1322,6 +1326,7 @@ fn spawn(argv: &[String], env: &[(&str, Option<&str>)]) -> Result<Child> {
 
 /// Starts the graphical session described by `spec`; returns the critical children, the one whose
 /// exit status the supervisor reports first.
+#[allow(clippy::too_many_arguments)]
 fn start_session(
     spec: &SessionSpec,
     params: &session::Params,
@@ -1330,6 +1335,7 @@ fn start_session(
     user_manager: bool,
     record: &SessionRecord,
     background: &mut Vec<Child>,
+    services: &mut Vec<Service>,
 ) -> Result<Vec<Child>> {
     // The host compositor (Selkie) listens on $XDG_RUNTIME_DIR/<display>.
     let host_display = std::env::var("WAYLAND_DISPLAY")
@@ -1352,9 +1358,30 @@ fn start_session(
         background.extend(start_system_services());
     }
     let host = [("WAYLAND_DISPLAY", Some(host_display.as_str()))];
-    for svc in &spec.services {
-        match spawn(&session::fill(svc, &params), &host) {
-            Ok(c) => background.push(c),
+    // In order, each PipeWire waited for before what follows it connects (#66).
+    for svc in session_services(&spec.services, pipewire_pulse()) {
+        let argv = session::fill(&svc, &params);
+        match spawn(&argv, &host) {
+            Ok(child) => {
+                services.push(Service {
+                    name: service_name(&svc),
+                    argv,
+                    host_display: host_display.clone(),
+                    child,
+                    started: Instant::now(),
+                    restarts: 0,
+                });
+                if service_programs(&svc).iter().any(|p| p == "pipewire") {
+                    let sock = dir.join(pipewire_socket_name());
+                    if !wait_for_socket(&sock, PIPEWIRE_WAIT) {
+                        eprintln!(
+                            "warn: PipeWire did not answer on {} within {}s",
+                            sock.display(),
+                            PIPEWIRE_WAIT.as_secs()
+                        );
+                    }
+                }
+            }
             Err(e) => eprintln!("warn: session service {}: {e}", svc[0]),
         }
     }
@@ -1606,12 +1633,21 @@ fn wayland_sockets(dir: &std::path::Path) -> Vec<String> {
 
 /// Reaps every child (including orphans re-parented to us) until one of `critical` exits;
 /// returns its exit code (128 + signal when killed).
-fn wait_for_any(critical: &[Child]) -> Result<i32> {
+fn wait_for_any(critical: &[Child], services: &mut [Service]) -> Result<i32> {
     let pids: Vec<i32> = critical.iter().map(|c| c.id() as i32).collect();
     loop {
         match rustix::process::wait(rustix::process::WaitOptions::empty()) {
             Ok(Some((p, st))) => {
                 let p = p.as_raw_nonzero().get();
+                if let Some(svc) = services.iter_mut().find(|s| s.child.id() as i32 == p) {
+                    let status = st
+                        .exit_status()
+                        .map(|c| format!("status {c}"))
+                        .or_else(|| st.terminating_signal().map(|s| format!("signal {s}")))
+                        .unwrap_or_else(|| "unknown status".into());
+                    svc.exited(&status);
+                    continue;
+                }
                 if let Some(i) = pids.iter().position(|&c| c == p) {
                     if i > 0 {
                         eprintln!("droidc supervise: {} exited", critical_name(i));
@@ -1627,6 +1663,97 @@ fn wait_for_any(critical: &[Child]) -> Result<i32> {
             Err(e) => return Err(Error::internal(format!("wait: {e}"))),
         }
     }
+}
+
+/// A session service droidc started (`spec.services`), kept to report its exit and restart it.
+struct Service {
+    name: String,
+    argv: Vec<String>,
+    host_display: String,
+    child: Child,
+    started: Instant,
+    restarts: u32,
+}
+
+/// A service that exits this soon after it started is restarted: most often it lost a start-up race
+/// (WirePlumber before PipeWire's socket, #66). One that ran longer stays stopped, and is logged.
+const EARLY_EXIT: Duration = Duration::from_secs(5);
+const MAX_RESTARTS: u32 = 3;
+/// How long the services after PipeWire wait for its socket.
+const PIPEWIRE_WAIT: Duration = Duration::from_secs(10);
+
+impl Service {
+    /// Called once its process was reaped: logs it and, after an early exit, starts it again after a
+    /// short backoff (250 ms, then doubling).
+    fn exited(&mut self, status: &str) {
+        let ran = self.started.elapsed();
+        eprintln!(
+            "droidc supervise: session service {} exited ({status}) after {:.1}s",
+            self.name,
+            ran.as_secs_f64()
+        );
+        if ran >= EARLY_EXIT || self.restarts >= MAX_RESTARTS {
+            if ran < EARLY_EXIT {
+                eprintln!(
+                    "warn: session service {}: gave up after {} restarts",
+                    self.name, self.restarts
+                );
+            }
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(250 << self.restarts));
+        self.restarts += 1;
+        match spawn(
+            &self.argv,
+            &[("WAYLAND_DISPLAY", Some(self.host_display.as_str()))],
+        ) {
+            Ok(c) => {
+                eprintln!(
+                    "droidc supervise: restarted session service {} ({} of {MAX_RESTARTS})",
+                    self.name, self.restarts
+                );
+                self.child = c;
+                self.started = Instant::now();
+            }
+            Err(e) => eprintln!("warn: session service {}: {e}", self.name),
+        }
+    }
+}
+
+/// A service's name for the log: the programs it runs.
+fn service_name(svc: &[String]) -> String {
+    service_programs(svc).join("+")
+}
+
+/// The session's services as started: the spec's, plus `pipewire-pulse` after them when they run
+/// PipeWire but not its PulseAudio server, which droidc masked with PipeWire's units
+/// ([`units_replaced_by_services`]): without it, apps that speak the PulseAudio protocol (Firefox,
+/// most Flatpak apps) have no server at all. Only when the image has it (`pulse`).
+fn session_services(services: &[Vec<String>], pulse: Option<String>) -> Vec<Vec<String>> {
+    let mut out = services.to_vec();
+    let programs: Vec<String> = services.iter().flat_map(|s| service_programs(s)).collect();
+    if programs.iter().any(|p| p == "pipewire") && !programs.iter().any(|p| p == "pipewire-pulse") {
+        if let Some(p) = pulse {
+            out.push(vec![p]);
+        }
+    }
+    out
+}
+
+/// The image's `pipewire-pulse`, if it has one; DROIDC_PIPEWIRE_PULSE replaces it in tests.
+fn pipewire_pulse() -> Option<String> {
+    match std::env::var("DROIDC_PIPEWIRE_PULSE") {
+        Ok(p) if !p.is_empty() => Some(p),
+        _ => find_in_path("pipewire-pulse").map(|_| "pipewire-pulse".to_string()),
+    }
+}
+
+/// PipeWire's core socket in `$XDG_RUNTIME_DIR`: `PIPEWIRE_CORE`, else `pipewire-0`.
+fn pipewire_socket_name() -> String {
+    std::env::var("PIPEWIRE_CORE")
+        .ok()
+        .filter(|v| !v.is_empty() && !v.contains('/'))
+        .unwrap_or_else(|| "pipewire-0".into())
 }
 
 fn critical_name(i: usize) -> &'static str {
@@ -2191,6 +2318,60 @@ mod tests {
     }
 
     #[test]
+    fn adds_pipewire_pulse_after_pipewire() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let pulse = || Some("pipewire-pulse".to_string());
+        let pw = vec![v(&["pipewire"]), v(&["wireplumber"])];
+        let got = session_services(&pw, pulse());
+        assert_eq!(got.last().unwrap(), &v(&["pipewire-pulse"]));
+        assert_eq!(got.len(), 3);
+        // a shell wrapper counts by what it execs
+        let wrapped = vec![v(&["sh", "-c", "c=x; exec pipewire -c \"$c\""])];
+        assert_eq!(session_services(&wrapped, pulse()).len(), 2);
+        // already there, not in the image, or no PipeWire: as given
+        let with = vec![v(&["pipewire"]), v(&["/usr/bin/pipewire-pulse"])];
+        assert_eq!(session_services(&with, pulse()), with);
+        assert_eq!(session_services(&pw, None), pw);
+        let none = vec![v(&["foot", "--server"])];
+        assert_eq!(session_services(&none, pulse()), none);
+    }
+
+    #[test]
+    fn restarts_only_early_exits() {
+        let _lock = child_lock();
+        let start = |argv: &[&str]| {
+            let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+            Service {
+                name: service_name(&argv),
+                child: spawn(&argv, &[]).unwrap(),
+                argv,
+                host_display: "wayland-0".into(),
+                started: Instant::now(),
+                restarts: 0,
+            }
+        };
+        let mut s = start(&["true"]);
+        for n in 1..=MAX_RESTARTS {
+            let _ = s.child.wait();
+            let pid = s.child.id();
+            s.exited("status 0");
+            assert_eq!(s.restarts, n);
+            assert_ne!(s.child.id(), pid, "restarted");
+        }
+        let _ = s.child.wait();
+        let pid = s.child.id();
+        s.exited("status 0");
+        assert_eq!((s.restarts, s.child.id()), (MAX_RESTARTS, pid), "gave up");
+        // one that ran past the first seconds stays stopped
+        let mut s = start(&["true"]);
+        let _ = s.child.wait();
+        s.started = Instant::now() - EARLY_EXIT;
+        let pid = s.child.id();
+        s.exited("status 1");
+        assert_eq!((s.restarts, s.child.id()), (0, pid));
+    }
+
+    #[test]
     fn waits_for_a_socket_to_accept() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("bus");
@@ -2258,6 +2439,40 @@ mod tests {
             "svc",
             &format!("echo up > {}; exec sleep 30", o("svc.out")),
         );
+        // #66: a service that dies at once is restarted; what follows PipeWire waits for its socket;
+        // pipewire-pulse is added after PipeWire.
+        let crash = script(
+            d.path(),
+            "crash",
+            &format!(
+                "n=$(cat {f} 2>/dev/null || echo 0); echo $((n+1)) > {f}; [ \"$n\" -ge 1 ] && exec sleep 30; exit 1",
+                f = o("crash.count")
+            ),
+        );
+        fs::create_dir_all(d.path().join("pw")).unwrap();
+        let pipewire = script(&d.path().join("pw"), "pipewire", "exec sleep 30");
+        let after = script(
+            d.path(),
+            "after",
+            &format!(
+                "[ -S \"$XDG_RUNTIME_DIR/pipewire-0\" ] && echo socket > {o} || echo none > {o}; exec sleep 30",
+                o = o("after.out")
+            ),
+        );
+        let pulse = script(
+            d.path(),
+            "pulse",
+            &format!("echo pulse > {}; exec sleep 30", o("pulse.out")),
+        );
+        std::env::set_var("DROIDC_PIPEWIRE_PULSE", &pulse);
+        let pw_sock = run.join("pipewire-0");
+        let binder = std::thread::spawn({
+            let pw_sock = pw_sock.clone();
+            move || {
+                std::thread::sleep(Duration::from_millis(400));
+                UnixListener::bind(&pw_sock).unwrap()
+            }
+        });
         let comp = script(
             d.path(),
             "comp",
@@ -2276,16 +2491,28 @@ mod tests {
                 "--display={wayland_display}".into(),
                 "{width}x{height}".into(),
             ],
-            services: vec![vec![svc.clone()]],
+            services: vec![vec![svc.clone()], vec![crash], vec![pipewire], vec![after]],
             form_factors: vec![],
         };
         let opts = session_opts(d.path(), spec.clone());
         let t0 = std::time::Instant::now();
-        let code = supervise_with(
-            &["sh".into(), "-c".into(), "sleep 0.5; exit 5".into()],
-            &opts,
-        )
-        .unwrap();
+        let code =
+            supervise_with(&["sh".into(), "-c".into(), "sleep 1; exit 5".into()], &opts).unwrap();
+        let _pw = binder.join().unwrap();
+        assert_eq!(
+            fs::read_to_string(o("crash.count")).unwrap().trim(),
+            "2",
+            "an early exit is restarted once it stays up"
+        );
+        assert_eq!(fs::read_to_string(o("after.out")).unwrap().trim(), "socket");
+        assert_eq!(fs::read_to_string(o("pulse.out")).unwrap().trim(), "pulse");
+        drop(_pw);
+        let _ = fs::remove_file(&pw_sock);
+        std::env::remove_var("DROIDC_PIPEWIRE_PULSE");
+        let spec = SessionSpec {
+            services: vec![vec![svc.clone()]],
+            ..spec
+        };
         assert_eq!(code, 5);
         assert!(
             t0.elapsed() < Duration::from_secs(10),

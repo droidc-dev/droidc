@@ -394,7 +394,7 @@ host compositor (Selkie's in-app Wayland compositor, listening on `$XDG_RUNTIME_
 | --- | --- |
 | `containers.droidc.session.renderer` | `wayland`: the session compositor runs nested, as a Wayland client of the host compositor (KWin `--wayland-display`, cosmic-comp, gamescope, weston, sway, labwc...). `screencast`: it runs headless with a virtual monitor and exposes Mutter's `org.gnome.Mutter.ScreenCast`/`RemoteDesktop` D-Bus API (gnome-shell 49+, which has no nested mode); `droidc bridge` presents it. |
 | `containers.droidc.session.exec` | JSON argv of the session compositor. Placeholders: `{width}`, `{height}`, `{scale}`, `{wayland_display}`. |
-| `containers.droidc.session.services` | Optional JSON list of argv started first, e.g. `[["pipewire"],["wireplumber"]]`. |
+| `containers.droidc.session.services` | Optional JSON list of argv started first, in order, e.g. `[["pipewire"],["wireplumber"]]`. The services after `pipewire` start once its socket (`$XDG_RUNTIME_DIR/pipewire-0`, or `$PIPEWIRE_CORE`) answers, up to 10 s; `pipewire-pulse` is added after them when PipeWire is listed without it and the image has it. A service that exits within 5 s of starting is restarted (up to 3 times, 250 ms backoff doubling); every exit is logged with its status (#66). |
 
 For example, in a Containerfile:
 
