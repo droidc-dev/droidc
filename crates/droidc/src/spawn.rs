@@ -1149,6 +1149,11 @@ mod tests {
     /// enter the container, so the whole round trip (fds, environment, status) can be tested here.
     #[test]
     fn a_request_runs_on_the_shims_own_descriptors() {
+        // supervise's tests reap any child (waitpid(-1)); hold their lock so the commands run here
+        // are ours to wait for.
+        let _lock = crate::supervise::CHILD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let name = format!("droidc-spawn-test-{}", std::process::id());
         // Stands in for proot: consumes the `-w DIR` child_argv inserts, then runs the rest.
         let launcher: Vec<String> = [
@@ -1223,6 +1228,11 @@ mod tests {
     /// remembered, forgotten, and refused once nobody listens. Asked commands get the fixed `PATH`.
     #[test]
     fn root_commands_wait_for_the_hosts_answer() {
+        // supervise's tests reap any child (waitpid(-1)); hold their lock so the commands run here
+        // are ours to wait for.
+        let _lock = crate::supervise::CHILD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let name = format!("droidc-spawn-ask-test-{}", std::process::id());
         let launcher: Vec<String> = [
             "/bin/sh",
@@ -1427,6 +1437,11 @@ mod tests {
     /// files and descriptors, and its staging directory is gone afterwards.
     #[test]
     fn a_sandbox_request_runs_under_proot() {
+        // supervise's tests reap any child (waitpid(-1)); hold their lock so the commands run here
+        // are ours to wait for.
+        let _lock = crate::supervise::CHILD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use crate::bwrap::{Op, Sandbox};
         let Some(proot) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
             .map(|d| d.join("proot"))

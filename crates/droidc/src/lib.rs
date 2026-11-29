@@ -54,6 +54,7 @@ pub mod session_manager;
 pub mod soft_render;
 pub mod spawn;
 pub mod status;
+pub mod storage;
 pub mod supervise;
 pub mod system_settings;
 pub mod unpack;
