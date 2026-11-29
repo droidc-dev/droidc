@@ -467,7 +467,10 @@ gnome-shell 50 aborts without a connection), the `services`, then by renderer:
   `gst-launch-1.0 pipewiresrc autoconnect=false` (the image's own PipeWire client: the static droidc
   can't load libpipewire), linked to Mutter's node with `pw-link` because WirePlumber's policy won't
   link a stream to a stream (`target-object` fails with "target not found"), presents them as one fullscreen `xdg_toplevel` over `wl_shm`, and sends the toplevel's
-  pointer, touch and key events (evdev codes) back through RemoteDesktop.
+  pointer, touch and key events (evdev codes) back through RemoteDesktop. It also joins the session's
+  clipboard (RemoteDesktop `EnableClipboard`, `SelectionRead`, `SetSelection`, `SelectionWrite`) to
+  the host's `wl_data_device` selection, for text, so copy and paste reach the host and, through
+  Selkie, Android.
 
 The buses start without the host's `WAYLAND_DISPLAY` and with `XDG_SESSION_TYPE`/`XDG_CURRENT_DESKTOP`
 already set; once the session compositor's own `wayland-N` socket appears, droidc passes it to
