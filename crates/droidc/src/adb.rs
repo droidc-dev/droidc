@@ -71,20 +71,36 @@ pub fn clean_code(typed: &str) -> String {
     typed.chars().filter(char::is_ascii_digit).collect()
 }
 
+/// Why a guest command can't reach the host's link at `socket` (`droidc adb`, `droidc open`): what the
+/// user can do about it.
+pub fn unreachable(socket: &str, e: &std::io::Error) -> Error {
+    Error::internal(format!(
+        "can't reach Selkie ({socket}: {e}). Start a terminal or the desktop from Selkie, with a Selkie \
+         that has droidc host-link"
+    ))
+}
+
 /// One request to the host through the link: `progress` messages go to `on_progress`, and the `reply`
 /// is returned. Errors say what the user can do.
 pub fn ask_host(
     socket: &str,
     request: &Value,
     wait: Duration,
+    on_progress: impl FnMut(&str),
+) -> Result<Value> {
+    let s = UnixStream::connect(socket).map_err(|e| unreachable(socket, &e))?;
+    exchange(s, socket, request, wait, on_progress)
+}
+
+/// [`ask_host`] on a connection already made to `socket`.
+pub fn exchange(
+    s: UnixStream,
+    socket: &str,
+    request: &Value,
+    wait: Duration,
     mut on_progress: impl FnMut(&str),
 ) -> Result<Value> {
-    let mut s = UnixStream::connect(socket).map_err(|e| {
-        Error::internal(format!(
-            "can't reach Selkie ({socket}: {e}). Start a terminal or the desktop from Selkie, with a Selkie \
-             that has droidc host-link"
-        ))
-    })?;
+    let mut s = s;
     s.set_read_timeout(Some(wait))
         .map_err(|e| Error::internal(e.to_string()))?;
     writeln!(s, "{request}").map_err(|e| Error::internal(format!("{socket}: {e}")))?;
