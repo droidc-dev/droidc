@@ -574,7 +574,13 @@ with the system bus and `droidc login1` its units expect:
   and runs `cgroups.rs`: a poller that does what the kernel would, keeping `cgroup.procs` and
   `cgroup.events` (`populated`) current and honouring `cgroup.kill`. Membership comes from the pids
   systemd appends, forks, and `INVOCATION_ID` for orphans. Without it a finished unit never ends.
-- The session bus is then `dbus.socket`/`dbus-broker` started by systemd itself, so activation works.
+- The session bus is then the image's `dbus.socket`, started by systemd itself, so activation works.
+  Its service is `dbus-daemon` whenever the image has it: `dbus-broker-launch` can't run under proot
+  (`launcher_connect` fails with `ENOENT` or `ENOMEDIUM`, droidc#173). Drop-ins in
+  `$XDG_RUNTIME_DIR/systemd/user/{dbus,dbus-broker}.service.d/` replace the broker's command, since an
+  alias in `/etc/systemd/user` outranks that directory. Once the socket is up the keeper checks that
+  a bus answers on it; if none does, `on` fails and `auto` stops `systemd --user` and runs
+  `dbus-daemon` itself, rather than leave a socket that accepts clients and never replies.
 - `auto` uses it when the image has systemd and the shim exists; `off` (default) keeps
   `dbus-daemon` and the session's own services. Not verified on Android yet: see
   [`systemd-on-proot.md`](systemd-on-proot.md).

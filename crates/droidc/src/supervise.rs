@@ -620,27 +620,102 @@ fn write_graphical_target(runtime: &std::path::Path) -> bool {
 }
 
 /// Unit files the user manager reads from `$XDG_RUNTIME_DIR/systemd/user`, which outrank the image's own
-/// (`/usr/lib/systemd/user`). Images that ship `dbus-broker` as the bus (Bluefin, CentOS bootc) also ship
-/// `dbus-daemon`; `dbus-broker-launch` exits `ENOENT` (launcher.c +1345) here on every start, so with
-/// `dbus-daemon` available both names of the bus unit are made aliases of `dbus-daemon.service`.
-/// Returns whether the override was written.
-fn prefer_dbus_daemon(runtime: &std::path::Path, unit_dir: &std::path::Path) -> bool {
-    let daemon_unit = unit_dir.join("dbus-daemon.service");
-    if !daemon_unit.is_file() || find_in_path("dbus-daemon").is_none() {
-        return false;
-    }
+/// (`/usr/lib/systemd/user`). Images that ship `dbus-broker` as the bus (Bluefin, CentOS bootc, Pinniped
+/// OS) also ship `dbus-daemon`; `dbus-broker-launch` can't run here (`launcher_connect` fails with
+/// `ENOENT` or `ENOMEDIUM` on every start), so the bus is `dbus-daemon` whenever the image has it.
+///
+/// Two layers, because `/etc/systemd/user` outranks this directory: an image whose preset made
+/// `/etc/systemd/user/dbus.service` an alias of `dbus-broker.service` (Fedora's dbus-broker does) keeps
+/// that alias whatever is linked here. So beside the aliases (when the image ships
+/// `dbus-daemon.service`), a drop-in under both names replaces the command of whichever unit they
+/// load; drop-ins apply by every name of a unit, from every directory. The drop-in alone is enough
+/// for an image with no `dbus-daemon.service` of its own.
+/// `Err` says why the image's bus unit is left as it is.
+fn prefer_dbus_daemon(
+    runtime: &std::path::Path,
+    unit_dir: &std::path::Path,
+) -> std::result::Result<(), String> {
+    let bin = dbus_daemon_bin().ok_or("the image has no dbus-daemon")?;
     let dest = runtime.join("systemd/user");
-    if fs::create_dir_all(&dest).is_err() {
+    fs::create_dir_all(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    let daemon_unit = unit_dir.join("dbus-daemon.service");
+    if daemon_unit.is_file() {
+        // Both names: the image's dbus.socket may say `Service=dbus-broker.service`, so masking that
+        // one makes the socket refuse to start. A symlink to a unit file of another name is an alias.
+        for name in ["dbus.service", "dbus-broker.service"] {
+            let at = dest.join(name);
+            let _ = fs::remove_file(&at);
+            std::os::unix::fs::symlink(&daemon_unit, &at)
+                .map_err(|e| format!("{}: {e}", at.display()))?;
+        }
+    }
+    for name in ["dbus.service", "dbus-broker.service"] {
+        let d = dest.join(format!("{name}.d"));
+        fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+        let at = d.join(DBUS_DAEMON_DROPIN);
+        fs::write(&at, dbus_daemon_dropin(&bin)).map_err(|e| format!("{}: {e}", at.display()))?;
+    }
+    Ok(())
+}
+
+const DBUS_DAEMON_DROPIN: &str = "droidc-dbus-daemon.conf";
+
+/// The image's `dbus-daemon`: on `PATH`, or where every distribution puts it.
+fn dbus_daemon_bin() -> Option<PathBuf> {
+    find_in_path("dbus-daemon").or_else(|| {
+        ["/usr/bin/dbus-daemon", "/bin/dbus-daemon"]
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file())
+    })
+}
+
+/// The command of upstream's `dbus-daemon.service` (user scope), on the socket `dbus.socket` hands it.
+/// `Type=simple`: `dbus-broker.service` is `Type=notify`, and `dbus-daemon` never notifies.
+fn dbus_daemon_dropin(bin: &std::path::Path) -> String {
+    format!(
+        "# Written by droidc: dbus-broker-launch can't run under proot, so dbus-daemon is the bus.\n\
+         [Service]\nType=simple\nExecStart=\nExecStart={} --session --address=systemd: --nofork \
+         --nopidfile --systemd-activation --syslog-only\n",
+        bin.display()
+    )
+}
+
+/// How long the session bus may take to answer its first client: the socket's unit starts the bus
+/// on that connection, and under proot a start is slow. A healthy bus answers well within it.
+const BUS_ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Whether a D-Bus daemon answers on `socket`: any reply to the authentication greeting. A socket that
+/// `systemd --user` holds for a bus unit that failed accepts the connection and never replies, so
+/// clients hang rather than fail.
+fn bus_answers(socket: &std::path::Path, timeout: Duration) -> bool {
+    use std::io::{Read, Write};
+    let Ok(mut s) = UnixStream::connect(socket) else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    let uid = rustix::process::getuid().as_raw().to_string();
+    let hex: String = uid.bytes().map(|b| format!("{b:02x}")).collect();
+    let _ = s.set_write_timeout(Some(timeout));
+    if s.write_all(format!("\0AUTH EXTERNAL {hex}\r\n").as_bytes())
+        .is_err()
+    {
         return false;
     }
-    let link = |name: &str, target: &std::path::Path| {
-        let at = dest.join(name);
-        let _ = fs::remove_file(&at);
-        std::os::unix::fs::symlink(target, &at).is_ok()
-    };
-    // Both names: the image's dbus.socket says `Service=dbus-broker.service`, so masking that one makes
-    // the socket refuse to start. A symlink to a unit file of another name is an alias of it.
-    link("dbus.service", &daemon_unit) && link("dbus-broker.service", &daemon_unit)
+    let mut buf = [0u8; 64];
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() || s.set_read_timeout(Some(left)).is_err() {
+            return false;
+        }
+        match s.read(&mut buf) {
+            // "OK <guid>" or "REJECTED <mechanisms>": either way a bus is there.
+            Ok(n) if n > 0 => return true,
+            Ok(_) => return false,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
 }
 
 /// The image's own units for the session services droidc runs itself. The graphical session's
@@ -1064,8 +1139,8 @@ pub(crate) fn start_user_services(
                     .run(Duration::from_millis(200))
                 });
             }
-            if !prefer_dbus_daemon(dir, std::path::Path::new(USER_UNITS)) {
-                eprintln!("warn: no dbus-daemon unit; the image's own bus unit is used");
+            if let Err(why) = prefer_dbus_daemon(dir, std::path::Path::new(USER_UNITS)) {
+                eprintln!("warn: the image's own bus unit is used ({why})");
             }
             if let Some(spec) = spec {
                 mask_units(dir, &units_replaced_by_services(&spec.services));
@@ -1085,8 +1160,29 @@ pub(crate) fn start_user_services(
                 if !wait_for_socket(&bus, Duration::from_secs(30)) {
                     eprintln!("warn: systemd --user did not open {} in 30s", bus.display());
                 }
-                svc.bus = format!("unix:path={}", bus.display());
-                std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &svc.bus);
+                if bus_answers(&bus, BUS_ANSWER_TIMEOUT) {
+                    svc.bus = format!("unix:path={}", bus.display());
+                    std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &svc.bus);
+                } else {
+                    let why = format!(
+                        "no bus answers on {} under systemd --user: the image's bus unit failed \
+                         (see `systemctl --user status dbus.service`)",
+                        bus.display()
+                    );
+                    if mode == SystemdMode::On {
+                        svc.stop();
+                        return Err(Error::internal(why));
+                    }
+                    eprintln!("warn: {why}; stopping systemd --user and using dbus-daemon");
+                    if let Some(o) = svc.owner.take() {
+                        // stop_all reaps it.
+                        #[allow(clippy::zombie_processes)]
+                        let manager = svc.children.remove(o);
+                        stop_all(&[manager.id()], Duration::from_secs(3));
+                    }
+                    svc.systemd = false;
+                    retire_stale_socket(&bus, Duration::from_secs(1));
+                }
             }
             Err(e) if mode == SystemdMode::On => {
                 svc.stop();
@@ -1919,17 +2015,36 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let (run, units) = (d.path().join("run"), d.path().join("units"));
         fs::create_dir_all(&units).unwrap();
-        // no dbus-daemon unit: nothing is written
-        assert!(!prefer_dbus_daemon(&run, &units));
-        assert!(!run.join("systemd/user").exists());
-        fs::write(units.join("dbus-daemon.service"), "").unwrap();
-        if find_in_path("dbus-daemon").is_none() {
-            assert!(!prefer_dbus_daemon(&run, &units), "needs the binary too");
+        let Some(bin) = dbus_daemon_bin() else {
+            let why = prefer_dbus_daemon(&run, &units).unwrap_err();
+            assert!(why.contains("no dbus-daemon"), "{why}");
+            assert!(!run.join("systemd/user").exists());
             return;
-        }
-        assert!(prefer_dbus_daemon(&run, &units));
-        assert!(prefer_dbus_daemon(&run, &units), "idempotent");
+        };
         let dest = run.join("systemd/user");
+        let dropin = |name: &str| dest.join(format!("{name}.d")).join(DBUS_DAEMON_DROPIN);
+        // No dbus-daemon unit in the image (#173): no aliases, but the drop-ins still route the
+        // broker's unit, under whichever name it loads, to dbus-daemon.
+        prefer_dbus_daemon(&run, &units).unwrap();
+        assert!(fs::symlink_metadata(dest.join("dbus.service")).is_err());
+        for name in ["dbus.service", "dbus-broker.service"] {
+            let conf = fs::read_to_string(dropin(name)).unwrap();
+            assert!(conf.contains("Type=simple\n"), "{conf}");
+            assert!(
+                conf.contains("ExecStart=\n"),
+                "resets the broker's command: {conf}"
+            );
+            assert!(
+                conf.contains(&format!(
+                    "ExecStart={} --session --address=systemd:",
+                    bin.display()
+                )),
+                "{conf}"
+            );
+        }
+        fs::write(units.join("dbus-daemon.service"), "").unwrap();
+        prefer_dbus_daemon(&run, &units).unwrap();
+        prefer_dbus_daemon(&run, &units).expect("idempotent");
         assert_eq!(
             fs::read_link(dest.join("dbus.service")).unwrap(),
             units.join("dbus-daemon.service")
@@ -1939,6 +2054,59 @@ mod tests {
             units.join("dbus-daemon.service"),
             "dbus.socket names the broker unit, so it must resolve to the daemon"
         );
+        assert!(dropin("dbus-broker.service").is_file());
+    }
+
+    #[test]
+    fn a_socket_nobody_answers_on_is_not_a_bus() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("bus");
+        assert!(!bus_answers(&path, Duration::from_millis(200)), "no socket");
+        // What systemd holds for a failed bus unit: connections queue, nothing replies.
+        let listener = UnixListener::bind(&path).unwrap();
+        let t = std::time::Instant::now();
+        assert!(!bus_answers(&path, Duration::from_millis(300)));
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "bounded by the timeout"
+        );
+        // A bus replies to the greeting (on a socket of its own: the one above still queues).
+        drop(listener);
+        let path = d.path().join("bus2");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut c, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 64];
+            let n = c.read(&mut buf).unwrap();
+            assert!(buf[..n].starts_with(b"\0AUTH EXTERNAL "), "{:?}", &buf[..n]);
+            c.write_all(b"OK 0123456789abcdef0123456789abcdef\r\n")
+                .unwrap();
+        });
+        assert!(bus_answers(&path, Duration::from_secs(5)));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_real_dbus_daemon_answers() {
+        let Some(bin) = dbus_daemon_bin() else {
+            eprintln!("skipped: no dbus-daemon");
+            return;
+        };
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("bus");
+        let mut daemon = Command::new(bin)
+            .args(["--session", "--nofork", "--nopidfile"])
+            .arg(format!("--address=unix:path={}", path.display()))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let up = wait_for_socket(&path, Duration::from_secs(10));
+        let answered = up && bus_answers(&path, Duration::from_secs(10));
+        let _ = daemon.kill();
+        let _ = daemon.wait();
+        assert!(up && answered);
     }
 
     #[test]
