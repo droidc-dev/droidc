@@ -2417,6 +2417,7 @@ mod tests {
             supervise_with(&["sh".into(), "-c".into(), "exit 9".into()], &opts).unwrap(),
             9
         );
+
         // The session's display is recorded for terminals once its own sockets answer, then removed.
         {
             let (run2, xtmp) = (run.clone(), d.path().join("tmp"));
