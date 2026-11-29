@@ -959,11 +959,19 @@ pub fn gc_locked(root: &Root, em: &Emitter) -> Result<Value> {
     keep.extend(root.current_id());
     keep.extend(root.previous_id());
     let mut removed = Vec::new();
+    let mut in_use = Vec::new();
     let mut freed = 0u64;
     if let Ok(rd) = fs::read_dir(root.deployments()) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            if !keep.contains(&name) {
+            if !keep.contains(&name) && root.deployment_in_use(&name) {
+                // A session or the container's user services still run on it: deleting it would
+                // leave them on a rootfs that is gone. A later gc collects it once they have ended.
+                em.warn(&format!(
+                    "deployment {name} is still in use by a running session; kept until it ends"
+                ));
+                in_use.push(name);
+            } else if !keep.contains(&name) {
                 freed += fsutil::disk_usage(&e.path());
                 fsutil::rmtree(&e.path())?;
                 removed.push(name);
@@ -1017,7 +1025,7 @@ pub fn gc_locked(root: &Root, em: &Emitter) -> Result<Value> {
         ),
     );
     Ok(
-        json!({"deployments_removed": removed, "blobs_removed": blobs_removed, "bytes_freed": freed}),
+        json!({"deployments_removed": removed, "deployments_in_use": in_use, "blobs_removed": blobs_removed, "bytes_freed": freed}),
     )
 }
 
@@ -1189,6 +1197,29 @@ mod tests {
         assert_eq!(g["deployments_removed"], json!(["aaaa"]));
         assert!(!root.deployment("aaaa").exists());
         assert!(root.deployment("bbbb").exists() && root.deployment("cccc").exists());
+    }
+
+    #[test]
+    fn gc_keeps_a_deployment_something_still_runs_on() {
+        let (_d, root, ld) = setup();
+        let (em, _) = capture();
+        do_install(&root, &ld, "aaaa", image("A", "motd-A"), LinkKind::Copy);
+        // The container's user services start on A and run through two switches.
+        let held = root.hold_deployment("aaaa").expect("in-use lock");
+        do_install(&root, &ld, "bbbb", image("B", "motd-B"), LinkKind::Copy);
+        do_install(&root, &ld, "cccc", image("C", "motd-C"), LinkKind::Copy);
+        assert!(root.deployment_in_use("aaaa"));
+        assert!(!root.deployment_in_use("cccc"), "nothing holds C");
+        let g = gc(&root, &em).unwrap();
+        assert_eq!(g["deployments_removed"], json!([]));
+        assert_eq!(g["deployments_in_use"], json!(["aaaa"]));
+        assert!(root.deployment("aaaa").join("rootfs").is_dir());
+        // Once they have ended, the next gc collects it.
+        drop(held);
+        assert!(!root.deployment_in_use("aaaa"));
+        let g = gc(&root, &em).unwrap();
+        assert_eq!(g["deployments_removed"], json!(["aaaa"]));
+        assert!(!root.deployment("aaaa").exists());
     }
 
     #[test]

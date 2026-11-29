@@ -19,6 +19,9 @@ fn droidc(run: &Path) -> Command {
         .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .env_remove("DROIDC_USER_SERVICES")
         .env_remove("DROIDC_USER_SERVICES_WAIT")
+        .env_remove("DROIDC_ROOT")
+        .env_remove("DROIDC_CONTAINER")
+        .env_remove("DROIDC_GUEST_ROOTFS")
         .stdin(Stdio::null());
     c
 }
@@ -154,4 +157,71 @@ fn an_inherited_bus_that_answers_is_kept() {
         !run.join("droidc/state.json").exists(),
         "no user services for it"
     );
+}
+
+#[test]
+fn a_keeper_left_behind_by_a_switch_stops_once_its_sessions_end() {
+    if !have("dbus-daemon") || !have("dbus-send") {
+        eprintln!("skipped: needs dbus-daemon and dbus-send");
+        return;
+    }
+    use droidc::layout::Root;
+    let d = tempfile::tempdir().unwrap();
+    let run = d.path().join("run");
+    // A container with two deployments, A current; `/` of each guest is one of the rootfs.
+    let root = Root::new(d.path().join("root"));
+    for id in ["aaaa", "bbbb"] {
+        std::fs::create_dir_all(root.deployment(id).join("rootfs")).unwrap();
+    }
+    root.set_link("current", "aaaa").unwrap();
+    let on = |c: &mut Command, id: &str| {
+        c.env("DROIDC_ROOT", &root.path)
+            .env("DROIDC_GUEST_ROOTFS", root.deployment(id).join("rootfs"));
+    };
+
+    // The host's keeper, which stays until the host stops it, starts on A.
+    let mut k = droidc(&run);
+    on(&mut k, "aaaa");
+    let mut keeper = k
+        .args(["user-services", "--stay"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_until("the keeper", Duration::from_secs(15), || {
+        state(&run).is_some()
+    });
+    assert_eq!(state(&run).unwrap()["deployment"], "aaaa");
+    assert!(root.deployment_in_use("aaaa"), "A is held against gc");
+
+    // A switch to B: a session started now runs on B and is told whose services it gets.
+    root.set_link("current", "bbbb").unwrap();
+    let mut s = droidc(&run);
+    on(&mut s, "bbbb");
+    let session = s
+        .env("DROIDC_USER_SERVICES_WAIT", "5")
+        .args(["supervise", "--", "sleep", "3"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(root.deployment_in_use("bbbb"), "the session holds B");
+    assert!(
+        keeper.try_wait().unwrap().is_none(),
+        "the keeper stays while a session uses it"
+    );
+    let out = session.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("runs on deployment bbbb") && err.contains("still run on aaaa"),
+        "{err}"
+    );
+
+    // With no session left, it stops (though it was told to stay) and lets go of A.
+    wait_until("the keeper to stop", Duration::from_secs(10), || {
+        keeper.try_wait().unwrap().is_some()
+    });
+    assert!(keeper.wait().unwrap().success());
+    assert!(state(&run).is_none() && !bus_answers(&run));
+    assert!(!root.deployment_in_use("aaaa"));
 }
