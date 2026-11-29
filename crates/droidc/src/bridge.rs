@@ -13,6 +13,8 @@
 //!    (`$WAYLAND_DISPLAY`), and sends the toplevel's pointer, touch and keyboard input back
 //!    through RemoteDesktop.
 //!
+//! It also joins the session's clipboard to the host's (see [`clipboard`]).
+//!
 //! `--dump-frame <png>` writes one frame and exits, with no Wayland connection (used by CI).
 //!
 //! `--scale <s>` sets the monitor's scale (the closest one Mutter supports), unless the user's
@@ -34,6 +36,8 @@
 //! scale changes with fractional scaling on (GNOME Settings > Displays). The bridge then records
 //! the monitor again in the same window, so changing the scale does not end the session.
 
+mod clipboard;
+
 use crate::error::{Error, Result};
 use std::collections::HashMap;
 use std::io::Read;
@@ -41,6 +45,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wayland_client::protocol::{
@@ -123,6 +128,8 @@ struct Remote {
     /// The monitor recorded; None for a virtual one until Mutter has made it (see
     /// [`only_connector`]).
     connector: Option<String>,
+    /// The session's clipboard signals, until the present loop takes them.
+    clip_signals: Mutex<Option<zbus::blocking::MessageIterator>>,
 }
 
 /// What [`Remote::open`] records.
@@ -265,6 +272,11 @@ impl Remote {
             .build();
         let mut signals = zbus::blocking::MessageIterator::for_match_rule(rule, &conn, Some(4))
             .map_err(dbus_err)?;
+        // Subscribed before Start, so no clipboard signal is missed.
+        let clip_signals = clipboard::signal_rule(rd.as_str())
+            .and_then(|r| zbus::blocking::MessageIterator::for_match_rule(r, &conn, Some(16)))
+            .map_err(|e| eprintln!("bridge: clipboard signals: {e}"))
+            .ok();
         call(REMOTE_DESKTOP, rd.as_str(), RD_SESSION, "Start", &())?;
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -285,8 +297,10 @@ impl Remote {
                 Target::Monitor(c) => Some(c),
                 Target::Virtual => None,
             },
+            clip_signals: Mutex::new(clip_signals),
         };
         remote.prime_keyboard();
+        remote.enable_clipboard();
         Ok(remote)
     }
 
@@ -733,9 +747,13 @@ fn present(opts: &Opts, remote: Arc<Remote>) -> Result<i32> {
     let mut queue = conn.new_event_queue();
     let qh = queue.handle();
     conn.display().get_registry(&qh, ());
-    let mut st = State::new(remote, w, h);
+    let (clip_tx, clip_rx): (Sender<clipboard::Event>, Receiver<clipboard::Event>) =
+        std::sync::mpsc::channel();
+    watch_clipboard(&remote, &clip_tx, &wake_w);
+    let mut st = State::new(remote, w, h, clip_tx.clone(), wake_w.clone());
     queue.roundtrip(&mut st).map_err(wl_err)?;
     st.create_window(&qh)?;
+    st.create_data_devices(&qh);
     queue.roundtrip(&mut st).map_err(wl_err)?;
 
     let mut next_check = Instant::now() + CHECK_EVERY;
@@ -749,6 +767,9 @@ fn present(opts: &Opts, remote: Arc<Remote>) -> Result<i32> {
     let mut since_change: Option<(Instant, u64, u64)> = None;
     let code = loop {
         queue.dispatch_pending(&mut st).map_err(wl_err)?;
+        while let Ok(ev) = clip_rx.try_recv() {
+            st.clipboard_event(&qh, ev);
+        }
         if st.closed {
             break 0;
         }
@@ -836,7 +857,9 @@ fn present(opts: &Opts, remote: Arc<Remote>) -> Result<i32> {
                     return Err(e);
                 }
             };
+            watch_clipboard(&remote, &clip_tx, &wake_w);
             st.remote = remote;
+            st.clipboard_session_started();
             st.touches.clear();
             next_check = Instant::now() + CHECK_EVERY;
             continue;
@@ -891,6 +914,13 @@ fn present(opts: &Opts, remote: Arc<Remote>) -> Result<i32> {
     // `run` stops the session it started; stop the one we hold if it is a later one.
     st.remote.stop();
     Ok(code)
+}
+
+/// Passes `remote`'s clipboard signals to the present loop.
+fn watch_clipboard(remote: &Remote, tx: &Sender<clipboard::Event>, wake: &Arc<OwnedFd>) {
+    if let Some(signals) = remote.clip_signals.lock().unwrap().take() {
+        clipboard::watch(signals, tx.clone(), wake.clone());
+    }
 }
 
 fn wl_err(e: impl std::fmt::Display) -> Error {
@@ -957,10 +987,20 @@ struct State {
     pointer: (f64, f64),
     touches: HashMap<i32, (f64, f64)>,
     closed: bool,
+    clip: clipboard::HostClipboard,
+    /// For the clipboard threads to reach the present loop.
+    clip_tx: Sender<clipboard::Event>,
+    wake: Arc<OwnedFd>,
 }
 
 impl State {
-    fn new(remote: Arc<Remote>, width: u32, height: u32) -> Self {
+    fn new(
+        remote: Arc<Remote>,
+        width: u32,
+        height: u32,
+        clip_tx: Sender<clipboard::Event>,
+        wake: Arc<OwnedFd>,
+    ) -> Self {
         State {
             remote,
             width,
@@ -983,6 +1023,9 @@ impl State {
             pointer: (0.0, 0.0),
             touches: HashMap::new(),
             closed: false,
+            clip: clipboard::HostClipboard::default(),
+            clip_tx,
+            wake,
         }
     }
 
@@ -1152,6 +1195,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 "wl_shm" => st.shm = Some(reg.bind(name, 1, qh, ())),
                 "xdg_wm_base" => st.wm_base = Some(reg.bind(name, version.min(2), qh, ())),
                 "wl_seat" => st.seats.push(reg.bind(name, version.min(5), qh, ())),
+                "wl_data_device_manager" => {
+                    st.clip.manager = Some(reg.bind(name, version.min(3), qh, ()));
+                }
                 _ => {}
             }
         }
@@ -1322,6 +1368,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let wl_keyboard::Event::Enter { serial, .. } = ev {
+            st.clip.serial = serial;
+        }
         // wl_keyboard key codes are evdev codes, which is what NotifyKeyboardKeycode takes.
         if let wl_keyboard::Event::Key { key, state, .. } = ev {
             let pressed = matches!(state, WEnum::Value(wl_keyboard::KeyState::Pressed));
