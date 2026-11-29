@@ -200,6 +200,9 @@ jobs:
             /usr/bin/droidc bridge --width 1280 --height 800 --dump-frame /tmp/frame.png > session.log 2>&1
           echo "exit=$?"
           set -e
+          echo "--- first problems in session.log"
+          grep -nE "warn:|[Ee]rror|CRITICAL|Abort|fatal|exited|signal" session.log | grep -v RTKit | head -40 || true
+          echo "--- end of session.log"
           grep -vE "RTKit|^$" session.log | tail -60 || true
           if [ -f $W/tmp/frame.png ] && cp $W/tmp/frame.png frame.png && python3 -c "from PIL import Image; im=Image.open('frame.png').convert('RGB'); n=len(set(im.resize((160,100)).getdata())); print('distinct colors', n); assert n > 50"; then
             echo "- GNOME headless: frame captured (artifact)" >> "$GITHUB_STEP_SUMMARY"
