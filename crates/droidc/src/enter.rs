@@ -131,7 +131,7 @@ pub fn enter(root: &Root, opts: &EnterOpts, cmd: &[String]) -> Result<i32> {
     for w in &warnings {
         eprintln!("warn: {w}");
     }
-    let exe = std::env::current_exe().context("current_exe")?;
+    let mut init = crate::self_exec::command().context("current_exe")?;
     use rustix::thread::{unshare_unsafe, UnshareFlags};
     // SAFETY (all unshare calls): no FILES flag, so no fd table is unshared. Single-threaded here
     // (unshare(NEWNS) would fail with EINVAL otherwise).
@@ -167,7 +167,7 @@ pub fn enter(root: &Root, opts: &EnterOpts, cmd: &[String]) -> Result<i32> {
     .map_err(|e| sys("make / rprivate", e))?;
     plan.parent = Some(std::process::id() as i32);
     // With a pid namespace, the first child after unshare(NEWPID) is its PID 1.
-    let mut child = Command::new(exe)
+    let mut child = init
         .arg("__enter-init")
         .arg(serde_json::to_string(&plan)?)
         .arg("--")

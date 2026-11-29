@@ -44,6 +44,7 @@ pub mod polkit;
 pub mod power_profiles;
 pub mod record;
 pub mod registry;
+mod self_exec;
 pub mod sensors;
 pub mod session;
 pub mod session_env;
