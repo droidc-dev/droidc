@@ -370,3 +370,102 @@ pub(crate) fn verify_keyless(
     }
     Ok((subject, issuer))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    fn fixture() -> SignatureBlob {
+        let json: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/bluefin-lts-stable-arm64.json"
+        ))
+        .unwrap();
+        SignatureBlob {
+            payload: include_bytes!("../tests/fixtures/bluefin-lts-stable-arm64.payload").to_vec(),
+            annotations: serde_json::from_value(json["annotations"].clone()).unwrap(),
+        }
+    }
+
+    #[test]
+    fn payload_digest_checks_type_shape_and_value() {
+        let sig = |payload: &str| SignatureBlob {
+            payload: payload.as_bytes().to_vec(),
+            annotations: BTreeMap::new(),
+        };
+        let valid = sig(
+            r#"{"critical":{"type":"cosign container image signature","image":{"docker-manifest-digest":"sha256:abc"}}}"#,
+        );
+        assert_eq!(check_payload_digest(&valid, "sha256:abc"), Ok(()));
+        assert_eq!(
+            check_payload_digest(&valid, "sha256:other"),
+            Err(VerifyError::DigestMismatch(
+                "payload signs sha256:abc, expected sha256:other".into()
+            ))
+        );
+        for (payload, message) in [
+            ("{}", "payload has no `critical`"),
+            (r#"{"critical":{}}"#, "unexpected payload type ``"),
+            (
+                r#"{"critical":{"type":"other"}}"#,
+                "unexpected payload type `other`",
+            ),
+            (
+                r#"{"critical":{"type":"cosign container image signature"}}"#,
+                "payload has no docker-manifest-digest",
+            ),
+            (
+                r#"{"critical":{"type":"cosign container image signature","image":{"docker-manifest-digest":123}}}"#,
+                "payload has no docker-manifest-digest",
+            ),
+        ] {
+            assert_eq!(
+                check_payload_digest(&sig(payload), "sha256:abc"),
+                Err(VerifyError::Invalid(message.into())),
+                "{payload}"
+            );
+        }
+        assert!(matches!(
+            check_payload_digest(&sig("{"), "sha256:abc"),
+            Err(VerifyError::Invalid(message)) if message.starts_with("payload is not JSON:")
+        ));
+    }
+
+    #[test]
+    fn seconds_and_certificate_validity_boundaries() {
+        assert_eq!(secs(UNIX_EPOCH), 0);
+        assert_eq!(secs(UNIX_EPOCH + Duration::from_secs(42)), 42);
+        assert_eq!(secs(UNIX_EPOCH - Duration::from_secs(42)), -42);
+
+        let sig = fixture();
+        let der = pem_to_der(&sig.annotations[ANN_CERTIFICATE], "CERTIFICATE").unwrap();
+        let cert = Certificate::from_der(&der).unwrap();
+        let validity = cert.tbs_certificate().validity();
+        let start = cert_secs(&validity.not_before);
+        let end = cert_secs(&validity.not_after);
+        assert!(start < end);
+        assert!(!cert_window_contains(&cert, start - 1));
+        assert!(cert_window_contains(&cert, start));
+        assert!(cert_window_contains(&cert, end));
+        assert!(!cert_window_contains(&cert, end + 1));
+    }
+
+    #[test]
+    fn keyless_future_skew_boundary_is_inclusive() {
+        let sig = fixture();
+        let bundle: Value = serde_json::from_str(&sig.annotations[ANN_BUNDLE]).unwrap();
+        let integrated = bundle["Payload"]["integratedTime"].as_u64().unwrap();
+        let root = TrustedRoot::embedded();
+        let policy = crate::Policy::default_policy().images[0]
+            .keyless
+            .clone()
+            .unwrap();
+        let at_limit = UNIX_EPOCH + Duration::from_secs(integrated - SKEW_SECS as u64);
+        assert!(verify_keyless(&root, &policy, &sig, at_limit).is_ok());
+        assert_eq!(
+            verify_keyless(&root, &policy, &sig, at_limit - Duration::from_secs(1)),
+            Err(VerifyError::Tlog("integrated time is in the future".into()))
+        );
+    }
+}

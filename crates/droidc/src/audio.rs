@@ -489,4 +489,114 @@ mod tests {
         assert!(rec.windows(2).any(|w| w == ["--format", "s16"]));
         assert!(default_sink_argv(&o)[3].contains("\"selkie-out\""));
     }
+
+    #[test]
+    fn channel_positions_and_custom_options_are_used_in_argv() {
+        for (channels, position) in [
+            (1, "[ MONO ]"),
+            (2, "[ FL FR ]"),
+            (4, "[ FL FR RL RR ]"),
+            (6, "[ FL FR FC LFE RL RR ]"),
+            (3, "[ FL FR ]"),
+        ] {
+            let o = Opts {
+                sink: "custom-sink".into(),
+                rate: 44_100,
+                channels,
+                latency: "40ms".into(),
+                ..Opts::default()
+            };
+            let props = &create_sink_argv(&o)[3];
+            assert!(props.contains("node.name=custom-sink"));
+            assert!(props.contains("audio.rate=44100"));
+            assert!(props.contains(&format!("audio.channels={channels}")));
+            assert!(props.contains(&format!("audio.position={position}")));
+            let rec = record_argv(&o, true);
+            for pair in [
+                ["--target", "custom-sink"],
+                ["--rate", "44100"],
+                ["--channels", &channels.to_string()],
+                ["--latency", "40ms"],
+            ] {
+                assert!(rec.windows(2).any(|w| w == pair));
+            }
+            assert_eq!(default_sink_argv(&o)[3], r#"{ "name": "custom-sink" }"#);
+        }
+    }
+
+    #[test]
+    fn wav_header_limit_and_invalid_signatures_pass_through() {
+        for prefix in [b"NOPE\0\0\0\0WAVE", b"RIFF\0\0\0\0NOPE"] {
+            let mut strip = WavStrip::new();
+            assert!(strip.push(&prefix[..11]).is_empty());
+            assert_eq!(strip.push(&prefix[11..]), prefix);
+            assert_eq!(strip.push(b"next"), b"next");
+        }
+        let mut oversized = b"RIFF\0\0\0\0WAVEJUNK".to_vec();
+        oversized.extend_from_slice(&65_536u32.to_le_bytes());
+        oversized.resize(MAX_HEADER + 1, 0);
+        let mut strip = WavStrip::new();
+        assert!(strip.push(&oversized[..MAX_HEADER]).is_empty());
+        assert_eq!(strip.push(&oversized[MAX_HEADER..]), oversized);
+        assert_eq!(strip.push(b"next"), b"next");
+    }
+
+    #[test]
+    fn node_id_skips_incomplete_and_wrong_type_objects() {
+        let dump = r#"[
+            {"id": 7, "type":"PipeWire:Interface:Port","info":{"props":{"node.name":"sink"}}},
+            {"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"sink"}}},
+            {"id":"8","type":"PipeWire:Interface:Node","info":{"props":{"node.name":"sink"}}},
+            {"id":9,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"sink"}}}
+        ]"#;
+        assert_eq!(node_id(dump, "sink"), Some(9));
+        assert_eq!(node_id("{}", "sink"), None);
+    }
+
+    #[test]
+    fn pump_returns_recorder_status_and_handles_closed_output() {
+        let spawn = |script: &str| {
+            Command::new("sh")
+                .args(["-c", script])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let mut cleanup = Cleanup {
+            sink: None,
+            recorder: None,
+        };
+        let mut out = Vec::new();
+        assert_eq!(
+            pump(
+                spawn("printf 'abcdefghijkl'; exit 7"),
+                &mut out,
+                &mut cleanup
+            )
+            .unwrap(),
+            7
+        );
+        assert_eq!(out, b"abcdefghijkl");
+        assert!(cleanup.recorder.is_none());
+
+        struct Closed;
+        impl Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert_eq!(
+            pump(
+                spawn("printf 'abcdefghijkl'; exit 7"),
+                &mut Closed,
+                &mut cleanup
+            )
+            .unwrap(),
+            0
+        );
+        assert!(cleanup.recorder.is_some());
+    }
 }

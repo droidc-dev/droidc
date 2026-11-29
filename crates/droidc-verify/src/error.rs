@@ -52,3 +52,26 @@ impl VerifyError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::VerifyError;
+
+    #[test]
+    fn ranks_match_verification_progress_for_all_error_variants() {
+        for (error, rank) in [
+            (VerifyError::Invalid("invalid".into()), 0),
+            (VerifyError::DigestMismatch("digest".into()), 1),
+            (VerifyError::CertChain("chain".into()), 2),
+            (VerifyError::BadSignature("signature".into()), 3),
+            (VerifyError::Tlog("tlog".into()), 4),
+            (VerifyError::CertExpired("expired".into()), 5),
+            (VerifyError::IdentityMismatch("identity".into()), 6),
+            (VerifyError::NoPolicyMatch("repo".into()), 0),
+            (VerifyError::NoSignatures, 0),
+            (VerifyError::Policy("policy".into()), 0),
+        ] {
+            assert_eq!(error.rank(), rank, "{error:?}");
+        }
+    }
+}

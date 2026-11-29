@@ -105,3 +105,53 @@ pub(crate) fn parse_rfc3339(s: &str) -> Result<i64, String> {
     let days = era * 146097 + doe - 719468;
     Ok(days * 86400 + hh * 3600 + mm * 60 + ss)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::parse_rfc3339;
+
+    #[test]
+    fn rfc3339_converts_civil_dates_and_times_to_unix_seconds() {
+        for (timestamp, expected) in [
+            ("1900-03-01T00:00:00Z", -2_203_891_200),
+            ("1969-12-31T23:59:59Z", -1),
+            ("1970-01-01T00:00:00Z", 0),
+            ("2000-02-29T12:34:56Z", 951_827_696),
+            ("2000-03-01T00:00:00Z", 951_868_800),
+            ("2024-01-31T23:59:59Z", 1_706_745_599),
+            ("2024-03-01T00:00:00Z", 1_709_251_200),
+            ("2100-03-01T00:00:00Z", 4_107_542_400),
+            ("2400-02-29T00:00:00Z", 13_574_563_200),
+            ("2026-10-12T03:45:06Z", 1_791_776_706),
+            ("2026-10-12T03:45:06.987654321Z", 1_791_776_706),
+        ] {
+            assert_eq!(parse_rfc3339(timestamp), Ok(expected), "{timestamp}");
+        }
+    }
+
+    #[test]
+    fn rfc3339_rejects_bad_structure_and_non_numeric_fields() {
+        for timestamp in [
+            "",
+            "1970-01-01T00:00:00",
+            "1970/01-01T00:00:00Z",
+            "1970-01/01T00:00:00Z",
+            "1970-01-01 00:00:00Z",
+            "1970-01-01T00-00:00Z",
+            "1970-01-01T00:00-00Z",
+            "1970-01-01T00:00:00+00:00",
+            "xxxx-01-01T00:00:00Z",
+            "1970-xx-01T00:00:00Z",
+            "1970-01-xxT00:00:00Z",
+            "1970-01-01Txx:00:00Z",
+            "1970-01-01T00:xx:00Z",
+            "1970-01-01T00:00:xxZ",
+        ] {
+            assert_eq!(
+                parse_rfc3339(timestamp),
+                Err(format!("bad timestamp `{timestamp}`")),
+                "{timestamp}"
+            );
+        }
+    }
+}

@@ -1326,6 +1326,29 @@ mod tests {
     }
 
     #[test]
+    fn capture_command_preserves_source_and_pipeline_arguments() {
+        let name = format!("droidc-bridge-{}", std::process::id());
+        assert_eq!(capture_name(), name);
+        let tail = vec!["videoconvert".to_string(), "fd=1".to_string()];
+        assert_eq!(
+            gst_argv(&["do-timestamp=true", "path=42"], &tail),
+            vec![
+                "gst-launch-1.0".to_string(),
+                "-q".to_string(),
+                "pipewiresrc".to_string(),
+                "autoconnect=false".to_string(),
+                "always-copy=true".to_string(),
+                format!("stream-properties=props,node.name={name}"),
+                "do-timestamp=true".to_string(),
+                "path=42".to_string(),
+                "!".to_string(),
+                "videoconvert".to_string(),
+                "fd=1".to_string(),
+            ]
+        );
+    }
+
+    #[test]
     fn resize_only_on_a_new_size() {
         assert_eq!(configured_size((0, 0), (2560, 1600)), None);
         assert_eq!(configured_size((2560, 1600), (2560, 1600)), None);

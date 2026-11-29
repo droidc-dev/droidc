@@ -313,4 +313,23 @@ mod tests {
         assert_eq!(clean_code(" 123 456\n"), "123456");
         assert_eq!(clean_code(""), "");
     }
+
+    #[test]
+    fn host_reply_errors_and_adb_launch_errors() {
+        assert_eq!(
+            reply_error(&json!({"error": "wireless debugging is off"})),
+            "wireless debugging is off"
+        );
+        assert_eq!(reply_error(&json!({})), "Selkie said no");
+        assert_eq!(reply_error(&json!({"error": 42})), "Selkie said no");
+
+        let missing = no_adb(std::io::Error::from(std::io::ErrorKind::NotFound)).to_string();
+        assert!(
+            missing.contains("there's no adb in this container"),
+            "{missing}"
+        );
+        let denied = no_adb(std::io::Error::from(std::io::ErrorKind::PermissionDenied)).to_string();
+        assert!(denied.contains("adb:"), "{denied}");
+        assert!(!denied.contains("there's no adb"), "{denied}");
+    }
 }

@@ -178,4 +178,75 @@ mod tests {
             "5\n6\n"
         );
     }
+
+    #[test]
+    fn populate_reports_individual_failures_and_truncates_existing_files() {
+        let d = tmp();
+        fs::create_dir(d.0.join("cgroup.procs")).unwrap();
+        fs::write(d.0.join("cgroup.events"), "old content").unwrap();
+        fs::write(d.0.join("cgroup.freeze"), "old content").unwrap();
+
+        let failed = populate(&d.0);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0, "cgroup.procs");
+        assert_eq!(
+            fs::read_to_string(d.0.join("cgroup.events")).unwrap(),
+            "populated 1\nfrozen 0\n"
+        );
+        assert_eq!(fs::read(d.0.join("cgroup.freeze")).unwrap(), b"");
+        assert!(d.0.join("cgroup.kill").is_file());
+
+        fs::write(d.0.join("unrelated"), "keep").unwrap();
+        unpopulate(&d.0);
+        assert!(d.0.join("cgroup.procs").is_dir());
+        assert_eq!(fs::read_to_string(d.0.join("unrelated")).unwrap(), "keep");
+        assert!(!d.0.join("cgroup.events").exists());
+    }
+
+    #[test]
+    fn find_cgroup_respects_depth_and_ignores_hidden_directories() {
+        let d = tmp();
+        let mut dir = d.0.clone();
+        for depth in 1..=MAX_DEPTH + 1 {
+            dir.push(format!("level{depth}"));
+            fs::create_dir(&dir).unwrap();
+            if depth >= MAX_DEPTH {
+                fs::write(dir.join("cgroup.procs"), format!("{depth}\n")).unwrap();
+            }
+        }
+        let hidden = d.0.join(".hidden");
+        fs::create_dir(&hidden).unwrap();
+        fs::write(hidden.join("cgroup.procs"), "123\n").unwrap();
+        fs::write(d.0.join("cgroup.procs"), "123\n").unwrap();
+
+        let expected = (1..=MAX_DEPTH)
+            .map(|depth| format!("/level{depth}"))
+            .collect::<String>();
+        assert_eq!(find_cgroup(&d.0, MAX_DEPTH as i32), Some(expected));
+        assert_eq!(find_cgroup(&d.0, (MAX_DEPTH + 1) as i32), None);
+        assert_eq!(find_cgroup(&d.0, 123).as_deref(), Some("/"));
+    }
+
+    #[test]
+    fn find_cgroup_parses_whole_pids_and_handles_missing_files() {
+        let d = tmp();
+        let sub = d.0.join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::write(d.0.join("cgroup.procs"), "invalid 142\n42x\n42\t-7\n").unwrap();
+        assert_eq!(find_cgroup(&d.0, 42).as_deref(), Some("/"));
+        assert_eq!(find_cgroup(&d.0, -7).as_deref(), Some("/"));
+        assert_eq!(find_cgroup(&d.0, 2), None);
+        assert_eq!(find_cgroup(&d.0.join("missing"), 42), None);
+
+        fs::write(sub.join("cgroup.procs"), "42\n").unwrap();
+        fs::remove_file(d.0.join("cgroup.procs")).unwrap();
+        assert_eq!(find_cgroup(&d.0, 42).as_deref(), Some("/sub"));
+    }
+
+    #[test]
+    fn attach_does_not_create_a_missing_procs_file() {
+        let d = tmp();
+        attach(&d.0, 42);
+        assert!(!d.0.join("cgroup.procs").exists());
+    }
 }
