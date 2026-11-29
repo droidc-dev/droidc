@@ -2288,6 +2288,15 @@ mod tests {
         std::env::set_var("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent");
         std::env::set_var("WAYLAND_DISPLAY", "wayland-0");
         std::env::set_var("DROIDC_X11_TMP", d.path().join("tmp"));
+        // The real stand-ins would run this test binary, and stopping it as a session ends can cut
+        // its coverage profile short (llvm-profdata then refuses to merge any).
+        for (var, name) in [
+            ("DROIDC_LOGIN1", "login1"),
+            ("DROIDC_POLKIT", "polkit"),
+            ("DROIDC_SYSTEM_SETTINGS", "system-settings"),
+        ] {
+            std::env::set_var(var, script(d.path(), name, "exec sleep 30"));
+        }
         // a dead session's socket is cleared before the compositor starts
         let stale = run.join("wayland-1");
         drop(UnixListener::bind(&stale).unwrap());
@@ -2408,9 +2417,6 @@ mod tests {
             supervise_with(&["sh".into(), "-c".into(), "exit 9".into()], &opts).unwrap(),
             9
         );
-        // The stand-in stubs stay for the next block: the real ones would run this test binary, and
-        // killing it at the session's end can cut its coverage profile short.
-
         // The session's display is recorded for terminals once its own sockets answer, then removed.
         {
             let (run2, xtmp) = (run.clone(), d.path().join("tmp"));
