@@ -14,7 +14,7 @@ use std::time::SystemTime;
 pub use error::VerifyError;
 pub use policy::{
     ImagePolicy, KeylessPolicy, Policy, GITHUB_ACTIONS_ISSUER, PINNIPED_OS_COSIGN_PUB,
-    UBLUE_COSIGN_PUB,
+    POCKETBLUE_COSIGN_PUB, UBLUE_COSIGN_PUB,
 };
 pub use trusted_root::{TrustedRoot, EMBEDDED_TRUSTED_ROOT};
 

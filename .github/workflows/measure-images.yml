@@ -1,0 +1,231 @@
+name: measure-images
+
+# How far other bootc distros get under droidc: Pocketblue (Fedora Atomic for phones and tablets,
+# quay.io/pocketblue, arm64 only) and TunaOS (ghcr.io/tuna-os, x86_64 and arm64). For each image:
+# signature check against droidc's default policy, switch (link2symlink, as on Android), a shell in
+# the deployment under proot (Selkie's path) and bwrap, the sessions and apps droidc finds, and for
+# GNOME images the session headless (supervise --session + bridge --dump-frame).
+# Report only: every stage records how far it got and the job summary lists them.
+# Runs when this file changes, or by hand for one image.
+on:
+  push:
+    paths:
+      - ".github/workflows/measure-images.yml"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: image ref
+        required: true
+      arch:
+        description: arm64 or x86_64
+        default: arm64
+      session:
+        description: gnome (run gnome-shell headless) or none
+        default: none
+
+permissions:
+  contents: read
+
+jobs:
+  matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      include: ${{ steps.m.outputs.include }}
+    steps:
+      - id: m
+        env:
+          REF: ${{ inputs.ref }}
+          ARCH: ${{ inputs.arch }}
+          SESSION: ${{ inputs.session }}
+        run: |
+          if [ -n "$REF" ]; then
+            jq -cn --arg r "$REF" --arg a "$ARCH" --arg s "$SESSION" '[{ref:$r,arch:$a,session:$s}]'
+          else
+            cat <<'EOF'
+          [
+            {"ref":"quay.io/pocketblue/xiaomi-nabu-gnome-desktop:45","arch":"arm64","session":"gnome"},
+            {"ref":"quay.io/pocketblue/xiaomi-nabu-gnome-mobile:45","arch":"arm64","session":"gnome"},
+            {"ref":"quay.io/pocketblue/xiaomi-nabu-phosh:45","arch":"arm64","session":"none"},
+            {"ref":"quay.io/pocketblue/xiaomi-nabu-plasma-mobile:45","arch":"arm64","session":"none"},
+            {"ref":"quay.io/pocketblue/xunlong-orangepi3-lts-tty:45","arch":"arm64","session":"none"},
+            {"ref":"ghcr.io/tuna-os/bonito:gnome","arch":"arm64","session":"gnome"},
+            {"ref":"ghcr.io/tuna-os/albacore:kde","arch":"arm64","session":"none"},
+            {"ref":"ghcr.io/tuna-os/bonito:gnome","arch":"x86_64","session":"gnome"},
+            {"ref":"ghcr.io/tuna-os/albacore:gnome","arch":"x86_64","session":"gnome"}
+          ]
+          EOF
+          fi | jq -c . > m.json
+          echo "include=$(cat m.json)" >> "$GITHUB_OUTPUT"
+
+  measure:
+    needs: matrix
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.matrix.outputs.include) }}
+    name: ${{ matrix.ref }} (${{ matrix.arch }})
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-26.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 90
+    env:
+      IMAGE: ${{ matrix.ref }}
+      TARGET: ${{ matrix.arch == 'arm64' && 'aarch64' || 'x86_64' }}-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: ${{ env.TARGET }}
+      - run: pip install --break-system-packages ziglang==0.13.0 cargo-zigbuild
+      - run: cargo zigbuild --release --target "$TARGET" -p droidc
+      - name: Free disk space and install tools
+        run: |
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift || true
+          sudo apt-get update -qq && sudo apt-get install -y jq bubblewrap proot python3-pil >/dev/null
+          # Ubuntu restricts unprivileged user namespaces through AppArmor.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          echo "B=$PWD/target/$TARGET/release/droidc" >> "$GITHUB_ENV"
+          R=/droidc-measure; sudo mkdir -p $R && sudo chown "$USER" $R
+          echo "R=$R" >> "$GITHUB_ENV"
+          echo "### $IMAGE (${{ matrix.arch }})" >> "$GITHUB_STEP_SUMMARY"
+          df -h /
+      - name: Signature against the default policy
+        continue-on-error: true
+        run: |
+          "$B" --root "$R" --json switch --verify-only "$IMAGE" | tee verify.ndjson | tail -1
+          if tail -1 verify.ndjson | jq -e .ok >/dev/null; then
+            echo "- signature: verified ($(tail -1 verify.ndjson | jq -c '.data.signature // .data' | cut -c1-200))" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "- signature: NOT verified: $(tail -1 verify.ndjson | jq -r '.error.message' | cut -c1-300)" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+      - name: Switch (link2symlink)
+        run: |
+          start=$(date +%s)
+          flags=""
+          tail -1 verify.ndjson | jq -e .ok >/dev/null || flags="--insecure-allow-unsigned"
+          "$B" --root "$R" --json switch "$IMAGE" --links link2symlink $flags | tee switch.ndjson | grep -v '"progress"' || true
+          end=$(date +%s)
+          if tail -1 switch.ndjson | jq -e .ok >/dev/null; then
+            echo "- switch: ok in $((end-start))s $flags" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "- switch: FAILED: $(tail -1 switch.ndjson | jq -r '.error.message' | cut -c1-300)" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          "$B" --root "$R" --json status | tail -1 | jq '.data.current' | tee current.json
+          D=$(readlink -f "$R/current")
+          echo "D=$D" >> "$GITHUB_ENV"
+          echo "- rootfs: $(du -sh "$D/rootfs" | cut -f1), session_label: $(jq -c .session_label current.json)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Layout
+        continue-on-error: true
+        run: |
+          F="$D/rootfs"
+          {
+            echo "top: $(ls -A "$F" | tr '\n' ' ')"
+            for p in etc/passwd usr/etc/passwd usr/lib/passwd etc/os-release usr/share/wayland-sessions sysroot/ostree/repo; do
+              printf '%s: ' "$p"; ls -lad "$F/$p" 2>&1 | cut -c1-300
+              [ -L "$F/$p" ] && echo "  -> $(readlink -f "$F/$p" 2>&1) exists=$([ -e "$F/$p" ] && echo y || echo n)"
+            done
+            echo "etc entries: $(ls -A "$F/etc" 2>/dev/null | wc -l), usr/etc entries: $(ls -A "$F/usr/etc" 2>/dev/null | wc -l)"
+            echo "wayland-sessions:"; ls -la "$F/usr/share/wayland-sessions" 2>&1 | head -10
+            echo "dangling symlinks in etc: $(find "$F/etc" -xtype l 2>/dev/null | wc -l), in usr/share: $(find "$F/usr/share" -xtype l 2>/dev/null | wc -l)"
+            find "$F/etc" -xtype l 2>/dev/null | head -5 | while read l; do echo "  $l -> $(readlink "$l")"; done
+          } > layout.txt 2>&1
+          cat layout.txt
+          { echo "- layout:"; echo '```'; cat layout.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Shell under proot (as Selkie runs it)
+        continue-on-error: true
+        run: |
+          W=$RUNNER_TEMP/pr; mkdir -p $W/tmp
+          set +e
+          PROOT_NO_SECCOMP=1 timeout 300 proot -r "$D/rootfs" -w / -b /dev -b /proc -b /sys -b "$R:$R" -b $W/tmp:/tmp \
+            /usr/bin/env -i HOME=/root PATH=/usr/bin:/usr/sbin /bin/sh -c '
+              . /etc/os-release; echo "os: $PRETTY_NAME"; echo "kernel-in-image: $(ls /usr/lib/modules 2>/dev/null | head -1)"
+              echo "bash: $(bash --version | head -1)"; echo "flatpak: $(flatpak --version 2>&1)"
+              echo "bins: $(ls /usr/bin | wc -l)"
+              for p in gnome-shell phosh phoc plasma-workspace kwin plasma-mobile systemd; do
+                (rpm -q $p 2>/dev/null || dpkg-query -W $p 2>/dev/null) | head -1
+              done
+              echo "glibc: $(ldd --version 2>&1 | head -1)"
+              for b in dbus-daemon dbus-broker-launch; do echo "$b: $(command -v $b || echo missing)"; done' > proot.txt 2>&1
+          rc=$?
+          cat proot.txt
+          { echo "- proot shell: exit $rc"; echo '```'; cat proot.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          [ $rc = 0 ]
+      - name: Shell under bwrap
+        continue-on-error: true
+        run: |
+          W=$RUNNER_TEMP/bw; mkdir -p $W/tmp $W/run/user/$(id -u) $W/var; chmod 700 $W/run/user/$(id -u)
+          { cat "$D/rootfs/etc/passwd"; echo "selkie:x:$(id -u):$(id -g):Selkie:/root:/bin/bash"; } > $W/passwd
+          { cat "$D/rootfs/etc/group"; echo "selkie:x:$(id -g):"; } > $W/group
+          # An ostree-native image's /etc files are faked hard links (symlinks to host paths, visible here
+          # through --bind $R $R): bind over where they point.
+          at() { if [ -L "$D/rootfs/$1" ]; then readlink -f "$D/rootfs/$1"; else echo "/$1"; fi; }
+          set +e
+          timeout 300 bwrap --bind "$D/rootfs" / --bind "$R" "$R" --bind $W/tmp /tmp --bind $W/run /run \
+            --bind "$R" /run/droidc/root --bind $W/var /var --ro-bind $W/passwd "$(at etc/passwd)" --ro-bind $W/group "$(at etc/group)" \
+            --ro-bind "$B" /usr/bin/droidc --dev /dev --proc /proc --ro-bind /sys /sys --unshare-pid --die-with-parent \
+            --clearenv --setenv HOME /root --setenv PATH /usr/bin:/usr/sbin --setenv DROIDC_ROOT /run/droidc/root \
+            /usr/bin/droidc supervise -- /bin/sh -c 'id; echo XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR; ls /run/user' > bwrap.txt 2>&1
+          rc=$?
+          cat bwrap.txt
+          { echo "- bwrap shell (droidc supervise): exit $rc"; echo '```'; tail -15 bwrap.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          [ $rc = 0 ]
+      - name: Sessions and apps droidc finds
+        continue-on-error: true
+        run: |
+          "$B" --root "$R" --json session list | tail -1 > sessions.json; cat sessions.json
+          "$B" --root "$R" --json apps | tail -1 > apps.json
+          echo "- sessions: $(jq -c .data sessions.json | cut -c1-700)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- apps: $(jq -c '.data | if type == "array" then length elif type == "object" then (.apps // . | length) else . end' apps.json) desktop entries" >> "$GITHUB_STEP_SUMMARY"
+      - name: GNOME session headless (supervise --session, bridge --dump-frame, bwrap)
+        if: matrix.session == 'gnome'
+        continue-on-error: true
+        run: |
+          "$B" --root "$R" --json session set --renderer screencast --name GNOME \
+            --exec '["gnome-shell","--headless","--virtual-monitor","{width}x{height}"]' \
+            --services '[["pipewire"],["wireplumber"]]' | tail -1 | jq -e .ok
+          W=$RUNNER_TEMP/gui; mkdir -p $W/tmp $W/run/user/$(id -u) $W/var; chmod 700 $W/run/user/$(id -u)
+          { cat "$D/rootfs/etc/passwd"; echo "selkie:x:$(id -u):$(id -g):Selkie:/root:/bin/bash"; } > $W/passwd
+          { cat "$D/rootfs/etc/group"; echo "selkie:x:$(id -g):"; } > $W/group
+          # An ostree-native image's /etc files are faked hard links (symlinks to host paths, visible here
+          # through --bind $R $R): bind over where they point.
+          at() { if [ -L "$D/rootfs/$1" ]; then readlink -f "$D/rootfs/$1"; else echo "/$1"; fi; }
+          set +e
+          timeout 300 bwrap --bind "$D/rootfs" / --bind "$R" "$R" \
+            --bind $W/tmp /tmp --bind $W/run /run --bind "$R" /run/droidc/root --bind $W/var /var \
+            --ro-bind $W/passwd "$(at etc/passwd)" --ro-bind $W/group "$(at etc/group)" --ro-bind "$B" /usr/bin/droidc \
+            --dev /dev --proc /proc --ro-bind /sys /sys --unshare-pid --die-with-parent --clearenv \
+            --setenv HOME /root --setenv PATH /usr/bin:/usr/sbin --setenv DROIDC_ROOT /run/droidc/root \
+            --setenv LIBGL_ALWAYS_SOFTWARE 1 --setenv PIPEWIRE_REMOTE pipewire-0-manager \
+            /usr/bin/droidc supervise --session --width 1280 --height 800 -- \
+            /usr/bin/droidc bridge --width 1280 --height 800 --dump-frame /tmp/frame.png > session.log 2>&1
+          echo "exit=$?"
+          set -e
+          echo "--- first problems in session.log"
+          grep -nE "warn:|[Ee]rror|CRITICAL|Abort|fatal|exited|signal" session.log | grep -v RTKit | head -40 || true
+          echo "--- end of session.log"
+          grep -vE "RTKit|^$" session.log | tail -60 || true
+          if [ -f $W/tmp/frame.png ] && cp $W/tmp/frame.png frame.png && python3 -c "from PIL import Image; im=Image.open('frame.png').convert('RGB'); n=len(set(im.resize((160,100)).getdata())); print('distinct colors', n); assert n > 50"; then
+            echo "- GNOME headless: frame captured (artifact)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            { echo "- GNOME headless: NO frame"; echo '```'; grep -v '^$' session.log | tail -25; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+      - name: Name the artifact
+        if: always()
+        run: echo "ART=$(echo "$IMAGE-${{ matrix.arch }}" | tr '/:' '__')" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: ${{ env.ART }}
+          if-no-files-found: ignore
+          path: |
+            verify.ndjson
+            switch.ndjson
+            layout.txt
+            current.json
+            proot.txt
+            bwrap.txt
+            sessions.json
+            apps.json
+            session.log
+            frame.png

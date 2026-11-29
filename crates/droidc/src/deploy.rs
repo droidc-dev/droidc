@@ -1806,7 +1806,8 @@ mod tests {
 
         // The policy.json an older droidc wrote: Bluefin LTS and ublue-os only.
         let mut old = Policy::default_policy();
-        old.images.retain(|e| e.match_ != "ghcr.io/pinniped-os/*");
+        old.images
+            .retain(|e| e.match_ != "ghcr.io/pinniped-os/*" && e.match_ != "quay.io/pocketblue/*");
         fs::write(root.policy(), old.to_json()).unwrap();
         let p = load_policy(&root).unwrap();
         assert_eq!(p, Policy::default_policy());

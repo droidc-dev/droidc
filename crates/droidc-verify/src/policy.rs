@@ -13,6 +13,12 @@ pub const UBLUE_COSIGN_PUB: &str = include_str!("data/bluefin-lts-cosign.pub");
 /// droidc-tuned images (`<image>:<release>-droidc`) that Selkie offers.
 pub const PINNIPED_OS_COSIGN_PUB: &str = include_str!("data/pinniped-os-cosign.pub");
 
+/// PEM of Fedora Pocketblue Remix's `cosign.pub` (ECDSA P-256), from
+/// <https://github.com/pocketblue/pocketblue/blob/3df9d5c59f255dbee65db26486663a6b6a2ebc17/cosign.pub>.
+/// Pocketblue publishes Fedora Atomic images for phones and tablets at `quay.io/pocketblue/*`,
+/// signed with this key (legacy `.sig` signatures).
+pub const POCKETBLUE_COSIGN_PUB: &str = include_str!("data/pocketblue-cosign.pub");
+
 /// Fulcio OIDC issuer used by GitHub Actions.
 pub const GITHUB_ACTIONS_ISSUER: &str = "https://token.actions.githubusercontent.com";
 
@@ -127,9 +133,20 @@ impl Policy {
         Ok(p)
     }
 
-    /// Built-in policy: Bluefin LTS keyless, `ghcr.io/ublue-os/*` and `ghcr.io/pinniped-os/*` with
-    /// their published cosign keys, default reject.
+    /// Built-in policy: Bluefin LTS keyless, `ghcr.io/ublue-os/*`, `ghcr.io/pinniped-os/*` and
+    /// `quay.io/pocketblue/*` with their published cosign keys, default reject.
     pub fn default_policy() -> Self {
+        let mut p = Self::default_policy_v2();
+        p.images.push(ImagePolicy {
+            match_: "quay.io/pocketblue/*".into(),
+            keyless: None,
+            keys: vec![POCKETBLUE_COSIGN_PUB.to_string()],
+        });
+        p
+    }
+
+    /// The second built-in default: the first plus `ghcr.io/pinniped-os/*`.
+    fn default_policy_v2() -> Self {
         let mut p = Self::default_policy_v1();
         p.images.push(ImagePolicy {
             match_: "ghcr.io/pinniped-os/*".into(),
@@ -141,8 +158,8 @@ impl Policy {
 
     /// Earlier built-in defaults, oldest first. A `policy.json` equal to one of these was written
     /// by droidc and never edited, so [`Policy::upgrade_default`] may replace it.
-    fn earlier_defaults() -> [Self; 1] {
-        [Self::default_policy_v1()]
+    fn earlier_defaults() -> [Self; 2] {
+        [Self::default_policy_v1(), Self::default_policy_v2()]
     }
 
     /// If this is an unedited earlier built-in default, the current default; otherwise `None`.
@@ -218,6 +235,31 @@ mod tests {
     }
 
     #[test]
+    fn default_policy_trusts_pocketblue_with_its_key() {
+        let p = Policy::default_policy();
+        for repo in [
+            "quay.io/pocketblue/xiaomi-nabu-gnome-desktop",
+            "quay.io/pocketblue/qualcomm-sdm845-phosh",
+        ] {
+            let e = p.find(repo).expect(repo);
+            assert_eq!(e.match_, "quay.io/pocketblue/*");
+            assert!(e.keyless.is_none());
+            assert_eq!(e.keys, vec![POCKETBLUE_COSIGN_PUB.to_string()]);
+        }
+        assert!(p
+            .find("quay.io/pocketblue-evil/xiaomi-nabu-phosh")
+            .is_none());
+        assert!(p.find("ghcr.io/pocketblue/xiaomi-nabu-phosh").is_none());
+    }
+
+    #[test]
+    fn pocketblue_key_is_a_distinct_pem_public_key() {
+        assert!(POCKETBLUE_COSIGN_PUB.starts_with("-----BEGIN PUBLIC KEY-----"));
+        assert_ne!(POCKETBLUE_COSIGN_PUB, UBLUE_COSIGN_PUB);
+        assert_ne!(POCKETBLUE_COSIGN_PUB, PINNIPED_OS_COSIGN_PUB);
+    }
+
+    #[test]
     fn default_policy_round_trips_and_validates() {
         let p = Policy::default_policy();
         assert_eq!(Policy::from_json(&p.to_json()).unwrap(), p);
@@ -231,8 +273,10 @@ mod tests {
 
     #[test]
     fn unedited_earlier_default_upgrades() {
-        let old = Policy::from_json(&Policy::default_policy_v1().to_json()).unwrap();
-        assert_eq!(old.upgrade_default(), Some(Policy::default_policy()));
+        for old in [Policy::default_policy_v1(), Policy::default_policy_v2()] {
+            let old = Policy::from_json(&old.to_json()).unwrap();
+            assert_eq!(old.upgrade_default(), Some(Policy::default_policy()));
+        }
     }
 
     #[test]

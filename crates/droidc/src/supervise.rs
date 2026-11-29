@@ -125,10 +125,7 @@ fn start_bus(socket: &std::path::Path, scope: &str, var: &str) -> Option<Child> 
         // The system configuration switches to the `dbus` user, which an app uid can't: the system
         // bus gets a configuration of its own (see `system_bus_config`), the session bus the image's.
         let config = if scope == "system" {
-            socket
-                .parent()
-                .ok_or_else(|| Error::invalid("system bus socket has no directory"))
-                .and_then(|dir| system_bus_config(dir, std::path::Path::new(SYSTEM_SERVICES_DIR)))
+            system_bus_config(socket, std::path::Path::new(SYSTEM_SERVICES_DIR))
         } else {
             Ok(std::path::PathBuf::from("/usr/share/dbus-1/session.conf"))
         };
@@ -136,7 +133,19 @@ fn start_bus(socket: &std::path::Path, scope: &str, var: &str) -> Option<Child> 
     } else {
         let bin = find_in_path("dbus-broker-launch")?;
         crate::journal::start(false);
-        start_broker(socket, &bin, &["--scope", scope])
+        if scope == "system" {
+            // Images with dbus-broker alone (Fedora 44 and later): its system.conf has
+            // `<user>dbus</user>`, and dropping to it fails as an app uid (`util_audit_drop_permissions`,
+            // EPERM or EINVAL), so the broker gets droidc's configuration too.
+            system_bus_config(socket, std::path::Path::new(SYSTEM_SERVICES_DIR)).and_then(
+                |config| {
+                    let config = config.to_string_lossy().into_owned();
+                    start_broker(socket, &bin, &["--scope", scope, "--config-file", &config])
+                },
+            )
+        } else {
+            start_broker(socket, &bin, &["--scope", scope])
+        }
     };
     match started {
         Ok((addr, child)) => {

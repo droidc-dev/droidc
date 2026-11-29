@@ -171,9 +171,12 @@ impl GuestFs {
                     if hops > 40 {
                         return None;
                     }
-                    let target = fs::read_link(self.host_of(&next)).ok()?;
+                    let mut target = fs::read_link(self.host_of(&next)).ok()?;
                     if target.is_absolute() {
                         done = PathBuf::from("/");
+                        if let Some(g) = self.guest_of_host(&target) {
+                            target = g;
+                        }
                     }
                     for c in target.components().rev() {
                         match c {
@@ -187,6 +190,30 @@ impl GuestFs {
             }
         }
         Some(done)
+    }
+
+    /// The guest path of a host path inside the rootfs or a bind, if it is one. `--links link2symlink`
+    /// fakes a hard link as a symlink to the absolute host path of the first name in its set, and in an
+    /// ostree-native image (Pocketblue) that name is an object under `/sysroot/ostree/repo`, so most of
+    /// `/usr` and `/etc` resolve this way.
+    fn guest_of_host(&self, host: &Path) -> Option<PathBuf> {
+        let under = |dir: &Path| -> Option<PathBuf> {
+            let mut cands = vec![dir.to_path_buf()];
+            if let Ok(c) = fs::canonicalize(dir) {
+                if c != dir {
+                    cands.push(c);
+                }
+            }
+            cands
+                .iter()
+                .find_map(|d| host.strip_prefix(d).ok().map(Path::to_path_buf))
+        };
+        for (g, h) in &self.binds {
+            if let Some(rest) = under(h) {
+                return Some(g.join(rest));
+            }
+        }
+        under(&self.rootfs).map(|rest| Path::new("/").join(rest))
     }
 
     /// Host path of `guest` after following its symlinks.
@@ -715,6 +742,36 @@ mod tests {
             .host(Path::new("/home/kepler"))
             .unwrap()
             .ends_with("var/home/kepler"));
+    }
+
+    #[test]
+    fn resolve_maps_link2symlink_host_paths_back_into_the_guest() {
+        let t = tempfile::tempdir().unwrap();
+        // `current` is a symlink to the deployment, as in a droidc root; the faked hard link names
+        // the deployment's own path.
+        let dep = t.path().join("deployments/abc/rootfs");
+        let obj = dep.join("sysroot/ostree/repo/objects/80");
+        fs::create_dir_all(&obj).unwrap();
+        fs::create_dir_all(dep.join("usr/share/wayland-sessions")).unwrap();
+        let fin = obj.join(".l2s.c26a.file0001.0002");
+        fs::write(&fin, "[Desktop Entry]\nName=GNOME\n").unwrap();
+        let inter = obj.join(".l2s.c26a.file0001");
+        symlink(&fin, &inter).unwrap();
+        symlink(&inter, dep.join("usr/share/wayland-sessions/gnome.desktop")).unwrap();
+        symlink("deployments/abc", t.path().join("current")).unwrap();
+        let g = GuestFs::new(t.path().join("current/rootfs"), vec![]);
+        let p = Path::new("/usr/share/wayland-sessions/gnome.desktop");
+        assert_eq!(
+            g.resolve(p).unwrap(),
+            Path::new("/sysroot/ostree/repo/objects/80/.l2s.c26a.file0001.0002")
+        );
+        assert!(g.read_to_string(p).unwrap().contains("GNOME"));
+        // An absolute link that isn't a host path stays a guest path.
+        symlink("/usr/share/wayland-sessions", dep.join("ws")).unwrap();
+        assert_eq!(
+            g.resolve(Path::new("/ws/gnome.desktop")).unwrap(),
+            Path::new("/sysroot/ostree/repo/objects/80/.l2s.c26a.file0001.0002")
+        );
     }
 
     #[test]
