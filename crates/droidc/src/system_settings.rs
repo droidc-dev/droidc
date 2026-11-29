@@ -19,8 +19,9 @@
 //!   keyboard in `/etc/vconsole.conf` (its `KEYMAP` and `XKB*` keys, else
 //!   `/etc/X11/xorg.conf.d/00-keyboard.conf`); setters write `locale.conf` and `vconsole.conf`.
 //!
-//! GNOME Settings and `hostnamectl --json` read these. The compatibility Properties interface accepts
-//! `GetAll` with an empty interface name, as systemd clients including `loginctl` do.
+//! GNOME Settings and `hostnamectl --json` read these. Plain `hostnamectl`, `timedatectl` and
+//! `localectl` still stop at `Properties.GetAll` with an empty interface name, which zbus refuses, as
+//! with `loginctl` and the logind stand-in (droidc#49).
 //!
 //! Each name is claimed on its own: one a real daemon already owns is left to it. There is no polkit
 //! check, as everything on this bus is the container's one user.
@@ -30,10 +31,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use zbus::fdo;
-use zbus::message::Header;
-use zbus::object_server::{ObjectServer, SignalEmitter};
-use zbus::zvariant::{OwnedValue, Value};
-use zbus::Connection;
+use zbus::object_server::SignalEmitter;
 
 pub const HOSTNAME1: &str = "org.freedesktop.hostname1";
 pub const TIMEDATE1: &str = "org.freedesktop.timedate1";
@@ -1007,167 +1005,6 @@ impl Locale {
     }
 }
 
-struct SettingsProperties;
-
-impl SettingsProperties {
-    fn interface(path: &str, requested: &str) -> Option<&'static str> {
-        if !requested.is_empty() {
-            return Some(match requested {
-                HOSTNAME1 => HOSTNAME1,
-                TIMEDATE1 => TIMEDATE1,
-                LOCALE1 => LOCALE1,
-                _ => return None,
-            });
-        }
-        match path {
-            HOSTNAME1_PATH => Some(HOSTNAME1),
-            TIMEDATE1_PATH => Some(TIMEDATE1),
-            LOCALE1_PATH => Some(LOCALE1),
-            _ => None,
-        }
-    }
-}
-
-#[zbus::interface(name = "org.freedesktop.DBus.Properties")]
-impl SettingsProperties {
-    async fn get(
-        &self,
-        interface_name: &str,
-        property_name: &str,
-        #[zbus(object_server)] server: &ObjectServer,
-        #[zbus(connection)] connection: &Connection,
-        #[zbus(header)] header: Header<'_>,
-        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
-    ) -> fdo::Result<OwnedValue> {
-        let path = header.path().ok_or(zbus::Error::MissingField)?;
-        let interface = Self::interface(path.as_str(), interface_name)
-            .ok_or_else(|| fdo::Error::UnknownInterface(interface_name.into()))?;
-        match interface {
-            HOSTNAME1 => {
-                crate::dbus_properties::get::<Hostname>(
-                    interface,
-                    property_name,
-                    server,
-                    connection,
-                    &header,
-                    &emitter,
-                )
-                .await
-            }
-            TIMEDATE1 => {
-                crate::dbus_properties::get::<Timedate>(
-                    interface,
-                    property_name,
-                    server,
-                    connection,
-                    &header,
-                    &emitter,
-                )
-                .await
-            }
-            LOCALE1 => {
-                crate::dbus_properties::get::<Locale>(
-                    interface,
-                    property_name,
-                    server,
-                    connection,
-                    &header,
-                    &emitter,
-                )
-                .await
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    async fn get_all(
-        &self,
-        interface_name: &str,
-        #[zbus(object_server)] server: &ObjectServer,
-        #[zbus(connection)] connection: &Connection,
-        #[zbus(header)] header: Header<'_>,
-        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
-    ) -> fdo::Result<BTreeMap<String, OwnedValue>> {
-        let path = header.path().ok_or(zbus::Error::MissingField)?;
-        let interface = Self::interface(path.as_str(), interface_name)
-            .ok_or_else(|| fdo::Error::UnknownInterface(interface_name.into()))?;
-        let properties = match interface {
-            HOSTNAME1 => {
-                crate::dbus_properties::get_all::<Hostname>(
-                    interface, server, connection, &header, &emitter,
-                )
-                .await?
-            }
-            TIMEDATE1 => {
-                crate::dbus_properties::get_all::<Timedate>(
-                    interface, server, connection, &header, &emitter,
-                )
-                .await?
-            }
-            LOCALE1 => {
-                crate::dbus_properties::get_all::<Locale>(
-                    interface, server, connection, &header, &emitter,
-                )
-                .await?
-            }
-            _ => unreachable!(),
-        };
-        Ok(properties.into_iter().collect())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn set(
-        &self,
-        interface_name: &str,
-        property_name: &str,
-        _value: Value<'_>,
-        #[zbus(object_server)] server: &ObjectServer,
-        #[zbus(connection)] connection: &Connection,
-        #[zbus(header)] header: Header<'_>,
-        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
-    ) -> fdo::Result<()> {
-        let path = header.path().ok_or(zbus::Error::MissingField)?;
-        let interface = Self::interface(path.as_str(), interface_name)
-            .ok_or_else(|| fdo::Error::UnknownInterface(interface_name.into()))?;
-        match interface {
-            HOSTNAME1 => {
-                crate::dbus_properties::set::<Hostname>(
-                    interface,
-                    property_name,
-                    server,
-                    connection,
-                    &header,
-                    &emitter,
-                )
-                .await
-            }
-            TIMEDATE1 => {
-                crate::dbus_properties::set::<Timedate>(
-                    interface,
-                    property_name,
-                    server,
-                    connection,
-                    &header,
-                    &emitter,
-                )
-                .await
-            }
-            LOCALE1 => {
-                crate::dbus_properties::set::<Locale>(
-                    interface,
-                    property_name,
-                    server,
-                    connection,
-                    &header,
-                    &emitter,
-                )
-                .await
-            }
-            _ => unreachable!(),
-        }
-    }
-}
-
 /// Serves the three objects on the bus at `address` and claims each name a real daemon doesn't own.
 /// Returns the connection and the names it got. Fails with kind `locked` when it got none.
 pub fn serve(
@@ -1185,9 +1022,6 @@ pub fn serve(
         .map_err(ctx)?
         .build()
         .map_err(ctx)?;
-    for path in [HOSTNAME1_PATH, TIMEDATE1_PATH, LOCALE1_PATH] {
-        crate::dbus_properties::replace(&conn, path, SettingsProperties).map_err(ctx)?;
-    }
     use zbus::fdo::RequestNameFlags as F;
     let mut got = Vec::new();
     for name in [HOSTNAME1, TIMEDATE1, LOCALE1] {
@@ -1449,22 +1283,6 @@ mod tests {
                 String::from_utf8_lossy(&o.stdout).trim().to_string(),
             )
         };
-        for (name, path) in [
-            (HOSTNAME1, HOSTNAME1_PATH),
-            (TIMEDATE1, TIMEDATE1_PATH),
-            (LOCALE1, LOCALE1_PATH),
-        ] {
-            let (ok, output) = busctl(&[
-                "call",
-                name,
-                path,
-                "org.freedesktop.DBus.Properties",
-                "GetAll",
-                "s",
-                "",
-            ]);
-            assert!(ok, "Properties.GetAll(\"\") failed for {name}: {output}");
-        }
         let get = |name: &str, path: &str, prop: &str| {
             busctl(&["get-property", name, path, name, prop]).1
         };

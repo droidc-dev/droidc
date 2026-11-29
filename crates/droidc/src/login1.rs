@@ -18,27 +18,12 @@ use crate::error::{Context, Error, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 use zbus::fdo;
-use zbus::message::Header;
-use zbus::object_server::{ObjectServer, SignalEmitter};
-use zbus::zvariant::{ObjectPath, OwnedFd, OwnedObjectPath, OwnedValue, Value};
-use zbus::Connection;
+use zbus::zvariant::{ObjectPath, OwnedFd, OwnedObjectPath};
 
 pub const NAME: &str = "org.freedesktop.login1";
 const MANAGER_PATH: &str = "/org/freedesktop/login1";
 const SEAT: &str = "seat0";
 const SESSION_ID: &str = "1";
-type ExtendedSession = (
-    String,
-    u32,
-    String,
-    String,
-    u32,
-    String,
-    String,
-    bool,
-    u64,
-    OwnedObjectPath,
-);
 
 /// Who the single session belongs to.
 #[derive(Debug, Clone)]
@@ -100,196 +85,6 @@ fn path(p: &str) -> OwnedObjectPath {
 
 fn not_supported(what: &str) -> fdo::Error {
     fdo::Error::NotSupported(format!("{what} is not available in this environment"))
-}
-
-struct LoginProperties;
-
-impl LoginProperties {
-    fn interface(path: &str, requested: &str) -> Option<&'static str> {
-        if !requested.is_empty() {
-            return Some(match requested {
-                "org.freedesktop.login1.Manager" => "org.freedesktop.login1.Manager",
-                "org.freedesktop.login1.Session" => "org.freedesktop.login1.Session",
-                "org.freedesktop.login1.Seat" => "org.freedesktop.login1.Seat",
-                "org.freedesktop.login1.User" => "org.freedesktop.login1.User",
-                _ => return None,
-            });
-        }
-        match path {
-            MANAGER_PATH => Some("org.freedesktop.login1.Manager"),
-            "/org/freedesktop/login1/session/_31" => Some("org.freedesktop.login1.Session"),
-            "/org/freedesktop/login1/seat/seat0" => Some("org.freedesktop.login1.Seat"),
-            p if p.starts_with("/org/freedesktop/login1/user/_") => {
-                Some("org.freedesktop.login1.User")
-            }
-            _ => None,
-        }
-    }
-
-    async fn load_all<I: zbus::object_server::Interface + 'static>(
-        interface: &str,
-        server: &ObjectServer,
-        connection: &Connection,
-        header: &Header<'_>,
-        emitter: &SignalEmitter<'_>,
-    ) -> fdo::Result<std::collections::HashMap<String, OwnedValue>> {
-        crate::dbus_properties::get_all::<I>(interface, server, connection, header, emitter).await
-    }
-}
-
-#[zbus::interface(name = "org.freedesktop.DBus.Properties")]
-impl LoginProperties {
-    async fn get(
-        &self,
-        interface_name: &str,
-        property_name: &str,
-        #[zbus(object_server)] server: &ObjectServer,
-        #[zbus(connection)] connection: &Connection,
-        #[zbus(header)] header: Header<'_>,
-        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
-    ) -> fdo::Result<OwnedValue> {
-        let path = header.path().ok_or(zbus::Error::MissingField)?;
-        let interface = Self::interface(path.as_str(), interface_name)
-            .ok_or_else(|| fdo::Error::UnknownInterface(interface_name.into()))?;
-        match interface {
-            "org.freedesktop.login1.Manager" => {
-                crate::dbus_properties::get::<Manager>(
-                    interface,
-                    property_name,
-                    server,
-                    connection,
-                    &header,
-                    &emitter,
-                )
-                .await
-            }
-            "org.freedesktop.login1.Session" => {
-                crate::dbus_properties::get::<Session>(
-                    interface,
-                    property_name,
-                    server,
-                    connection,
-                    &header,
-                    &emitter,
-                )
-                .await
-            }
-            "org.freedesktop.login1.Seat" => {
-                crate::dbus_properties::get::<Seat>(
-                    interface,
-                    property_name,
-                    server,
-                    connection,
-                    &header,
-                    &emitter,
-                )
-                .await
-            }
-            "org.freedesktop.login1.User" => {
-                crate::dbus_properties::get::<User>(
-                    interface,
-                    property_name,
-                    server,
-                    connection,
-                    &header,
-                    &emitter,
-                )
-                .await
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    async fn get_all(
-        &self,
-        interface_name: &str,
-        #[zbus(object_server)] server: &ObjectServer,
-        #[zbus(connection)] connection: &Connection,
-        #[zbus(header)] header: Header<'_>,
-        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
-    ) -> fdo::Result<std::collections::HashMap<String, OwnedValue>> {
-        let path = header.path().ok_or(zbus::Error::MissingField)?;
-        let interface = Self::interface(path.as_str(), interface_name)
-            .ok_or_else(|| fdo::Error::UnknownInterface(interface_name.into()))?;
-        match interface {
-            "org.freedesktop.login1.Manager" => {
-                Self::load_all::<Manager>(interface, server, connection, &header, &emitter).await
-            }
-            "org.freedesktop.login1.Session" => {
-                Self::load_all::<Session>(interface, server, connection, &header, &emitter).await
-            }
-            "org.freedesktop.login1.Seat" => {
-                Self::load_all::<Seat>(interface, server, connection, &header, &emitter).await
-            }
-            "org.freedesktop.login1.User" => {
-                Self::load_all::<User>(interface, server, connection, &header, &emitter).await
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn set(
-        &self,
-        interface_name: &str,
-        property_name: &str,
-        _value: Value<'_>,
-        #[zbus(object_server)] server: &ObjectServer,
-        #[zbus(connection)] connection: &Connection,
-        #[zbus(header)] header: Header<'_>,
-        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
-    ) -> fdo::Result<()> {
-        let path = header.path().ok_or(zbus::Error::MissingField)?;
-        let interface = Self::interface(path.as_str(), interface_name)
-            .ok_or_else(|| fdo::Error::UnknownInterface(interface_name.into()))?;
-        match interface {
-            "org.freedesktop.login1.Manager" => {
-                crate::dbus_properties::set::<Manager>(
-                    interface,
-                    property_name,
-                    server,
-                    connection,
-                    &header,
-                    &emitter,
-                )
-                .await
-            }
-            "org.freedesktop.login1.Session" => {
-                crate::dbus_properties::set::<Session>(
-                    interface,
-                    property_name,
-                    server,
-                    connection,
-                    &header,
-                    &emitter,
-                )
-                .await
-            }
-            "org.freedesktop.login1.Seat" => {
-                crate::dbus_properties::set::<Seat>(
-                    interface,
-                    property_name,
-                    server,
-                    connection,
-                    &header,
-                    &emitter,
-                )
-                .await
-            }
-            "org.freedesktop.login1.User" => {
-                crate::dbus_properties::set::<User>(
-                    interface,
-                    property_name,
-                    server,
-                    connection,
-                    &header,
-                    &emitter,
-                )
-                .await
-            }
-            _ => unreachable!(),
-        }
-    }
 }
 
 /// The session's lock and idle state, shared by every object that reports it.
@@ -384,21 +179,6 @@ impl Manager {
             self.id.uid,
             self.id.user.clone(),
             SEAT.into(),
-            session_path(),
-        )]
-    }
-    /// `a(sussussbto)`: id, uid, user, seat, VT, type, class, active, timestamp, object path.
-    fn list_sessions_ex(&self) -> Vec<ExtendedSession> {
-        vec![(
-            SESSION_ID.into(),
-            self.id.uid,
-            self.id.user.clone(),
-            SEAT.into(),
-            0,
-            "wayland".into(),
-            "user".into(),
-            true,
-            self.id.started_usec,
             session_path(),
         )]
     }
@@ -767,7 +547,7 @@ pub fn write_state(run: &Path, id: &Identity) -> std::io::Result<()> {
 pub fn serve(address: &str, id: Identity) -> Result<zbus::blocking::Connection> {
     let ctx = |e: zbus::Error| Error::internal(format!("login1: {e}"));
     let h = SharedHints::default();
-    let conn = zbus::blocking::connection::Builder::address(address)
+    zbus::blocking::connection::Builder::address(address)
         .map_err(ctx)?
         .serve_at(
             MANAGER_PATH,
@@ -807,16 +587,7 @@ pub fn serve(address: &str, id: Identity) -> Result<zbus::blocking::Connection> 
                 format!("{NAME} is already owned"),
             ),
             e => ctx(e),
-        })?;
-    for path in [
-        MANAGER_PATH.to_string(),
-        session_path().to_string(),
-        seat_path().to_string(),
-        user_path(id.uid).to_string(),
-    ] {
-        crate::dbus_properties::replace(&conn, &path, LoginProperties).map_err(ctx)?;
-    }
-    Ok(conn)
+        })
 }
 
 /// Android's lock and screen state as the session's hints, through the login1 on `conn` (this stand-in or
@@ -976,26 +747,6 @@ mod tests {
             .deserialize()
             .unwrap();
         let _ = cs;
-        let sessions_ex: Vec<ExtendedSession> = call(&c, MANAGER_PATH, m, "ListSessionsEx", &())
-            .unwrap()
-            .body()
-            .deserialize()
-            .unwrap();
-        assert_eq!(
-            sessions_ex,
-            [(
-                "1".into(),
-                1000,
-                "kepler".into(),
-                "seat0".into(),
-                0,
-                "wayland".into(),
-                "user".into(),
-                true,
-                1,
-                session_path(),
-            )]
-        );
         call(
             &c,
             MANAGER_PATH,
@@ -1072,49 +823,6 @@ mod tests {
             &(226u32, 0u32)
         )
         .is_err());
-        for path in [
-            MANAGER_PATH,
-            "/org/freedesktop/login1/session/_31",
-            "/org/freedesktop/login1/seat/seat0",
-            "/org/freedesktop/login1/user/_1000",
-        ] {
-            let properties: std::collections::HashMap<String, OwnedValue> = call(
-                &c,
-                path,
-                "org.freedesktop.DBus.Properties",
-                "GetAll",
-                &("",),
-            )
-            .unwrap()
-            .body()
-            .deserialize()
-            .unwrap();
-            assert!(!properties.is_empty(), "Properties.GetAll(\"\") at {path}");
-        }
-        if which("loginctl").is_some() {
-            let run_loginctl = |args: &[&str]| {
-                Command::new("loginctl")
-                    .env("DBUS_SYSTEM_BUS_ADDRESS", &addr)
-                    .env("SYSTEMD_PAGER", "cat")
-                    .args(args)
-                    .output()
-                    .unwrap()
-            };
-            for args in [
-                vec!["--no-pager", "--no-legend", "list-sessions"],
-                vec!["--no-pager", "show-session", "1"],
-                vec!["--no-pager", "show-user", "1000"],
-                vec!["--no-pager", "show-seat", "seat0"],
-            ] {
-                let output = run_loginctl(&args);
-                assert!(
-                    output.status.success(),
-                    "loginctl {} failed: {}",
-                    args.join(" "),
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-        }
         let _ = bus.kill();
         let _ = bus.wait();
     }
