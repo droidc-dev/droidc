@@ -36,7 +36,28 @@ pub fn status(root: &Root) -> Result<Value> {
         "previous": rec(root, root.previous_id()),
         // Non-null only while an operation is in progress or was interrupted (recovered on next mutating command).
         "staged": pending,
+        "user_services": user_services(root),
     }))
+}
+
+/// Inside the guest: the deployment the container's user services run on, and whether it is still
+/// the current one (a switch leaves them on the old one until their sessions end). Null elsewhere.
+fn user_services(root: &Root) -> Value {
+    let Some(run) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) else {
+        return Value::Null;
+    };
+    let Some(st) = crate::usersvc::running(Path::new(&run)) else {
+        return Value::Null;
+    };
+    let current = st
+        .deployment
+        .as_deref()
+        .map(|d| root.current_id().as_deref() == Some(d));
+    json!({
+        "systemd": st.systemd,
+        "deployment": st.deployment,
+        "current": current,
+    })
 }
 
 pub const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";

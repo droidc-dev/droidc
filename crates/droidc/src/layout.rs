@@ -176,6 +176,54 @@ impl Root {
         self.link_id(&self.previous_link())
     }
 
+    /// Held (a shared `flock`) by a guest's services and sessions while they run on deployment `id`,
+    /// so gc keeps the rootfs under them.
+    pub fn in_use_path(&self, id: &str) -> PathBuf {
+        self.deployment(id).join("in-use")
+    }
+
+    /// Keeps deployment `id` from gc until the returned file is dropped. `None` when the lock can't be
+    /// taken (a read-only bind, a deployment that is already gone); running on doesn't depend on it.
+    pub fn hold_deployment(&self, id: &str) -> Option<File> {
+        let p = self.in_use_path(id);
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&p)
+            .ok()?;
+        loop {
+            match rustix::fs::flock(&f, rustix::fs::FlockOperation::LockShared) {
+                Ok(()) => return Some(f),
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// Whether something running holds deployment `id` (see [`Root::hold_deployment`]). A lock that
+    /// was just let go can still be held for a moment by a child forked before its exec (see
+    /// [`RootLock::acquire`]), so a busy one gets the same short grace.
+    pub fn deployment_in_use(&self, id: &str) -> bool {
+        let Ok(f) = File::open(self.in_use_path(id)) else {
+            return false;
+        };
+        for attempt in 0..LOCK_TRIES {
+            match rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => return false,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(rustix::io::Errno::WOULDBLOCK) => {
+                    if attempt + 1 < LOCK_TRIES {
+                        std::thread::sleep(LOCK_RETRY);
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
     pub fn read_record(&self, id: &str) -> Result<Deployment> {
         let p = self.deployment(id).join("deployment.json");
         let b = fs::read(&p).map_err(|e| {
@@ -319,6 +367,22 @@ impl RootLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_deployment_is_in_use_until_dropped() {
+        let d = tempfile::tempdir().unwrap();
+        let r = Root::new(d.path());
+        assert!(!r.deployment_in_use("aaaa"));
+        assert!(r.hold_deployment("aaaa").is_none(), "no such deployment");
+        fs::create_dir_all(r.deployment("aaaa")).unwrap();
+        let a = r.hold_deployment("aaaa").unwrap();
+        let b = r.hold_deployment("aaaa").unwrap();
+        assert!(r.deployment_in_use("aaaa"));
+        drop(a);
+        assert!(r.deployment_in_use("aaaa"), "still held by the other");
+        drop(b);
+        assert!(!r.deployment_in_use("aaaa"));
+    }
 
     #[test]
     fn lock_is_exclusive() {
