@@ -2,8 +2,11 @@
 
 droidc is a Rust engine that runs unmodified bootc container images on Android (and Linux) under
 proot, without root. Selkie (droidc-dev/selkie, Kotlin) is the Android app that ships it. The
-contract is `docs/design-mvp.md`; read it before changing on-disk layout, CLI output or the NDJSON
-events, because Selkie parses them.
+contract is `docs/design-mvp.md`; Selkie parses the CLI output and NDJSON events it defines.
+
+Before you start, read the parts of `docs/` and `docs/design/` that cover the code you're changing
+(for example `docs/design/systemd-standin.md` for Rookery, `docs/systemd-on-proot.md` for
+supervise), and follow what they specify.
 
 ## Workspace
 
@@ -37,10 +40,14 @@ compared against main, actionlint and zizmor), plus mutation testing on changed 
 - The PR title must be a Conventional Commit, such as `fix(supervise): keep the user bus socket`.
   Squash merges use the title as the commit, and semantic-release reads it. Allowed types: build,
   chore, ci, docs, feat, fix, perf, refactor, revert, style, test.
-- One issue per PR. Don't add unrelated fixes, even small ones; open or mention a separate issue
-  instead.
+- One issue per session and per PR. Don't add unrelated fixes, even small ones; open or mention a
+  separate issue instead.
 - Before you start, check the open PRs for one that already fixes the same root cause. If several
   issues share one cause, fix it once and list every issue it closes (`Fixes #1, fixes #2`).
+- For a tracking issue (one that lists several pieces of work, such as the nightly mutation report),
+  write `Part of #N`, not `Fixes #N`, so the issue stays open until all of it is done.
+- In a PR that adds tests for missed mutants, list which mutants each new test kills (file, line
+  and mutation, as cargo-mutants prints them) and which ones are still missed.
 - Keep the PR a draft until CI passes.
 - Main only changes through the merge queue, so leave merging to the maintainers.
 
