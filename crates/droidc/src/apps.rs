@@ -7,7 +7,7 @@
 //! Entries come from the XDG data dirs the guest would use: the image's (`/usr/local/share`,
 //! `/usr/share`), system Flatpak exports, then every user's `~/.local/share` and user Flatpak
 //! exports. A user's entry overrides the image's with the same desktop ID, as in the spec. Icons are
-//! looked up in the hicolor theme and `pixmaps`, and given as host paths the app can read.
+//! looked up in the hicolor and Adwaita themes and `pixmaps`, and given as host paths the app can read.
 
 use crate::error::{Error, Result};
 use crate::layout::Root;
@@ -497,7 +497,7 @@ const ICON_SIZES: [&str; 9] = [
     "256x256", "192x192", "128x128", "96x96", "512x512", "64x64", "48x48", "32x32", "scalable",
 ];
 
-/// Finds an icon file for `name` in the hicolor theme and `pixmaps`, as the host can read it.
+/// Finds an icon file for `name` in hicolor, Adwaita and `pixmaps`, as the host can read it.
 fn find_icon(g: &GuestFs, name: &str) -> Icon {
     let found = |p: PathBuf| -> Option<(PathBuf, String)> {
         let ext = p.extension()?.to_str()?.to_ascii_lowercase();
@@ -521,12 +521,23 @@ fn find_icon(g: &GuestFs, name: &str) -> Icon {
             ]
             .map(PathBuf::from),
         );
-        'search: for size in ICON_SIZES {
-            for base in &bases {
-                for ext in ["png", "svg"] {
-                    if let Some(h) = found(base.join(format!("hicolor/{size}/apps/{name}.{ext}"))) {
-                        hit = Some(h);
-                        break 'search;
+        'search: for theme in ["hicolor", "Adwaita"] {
+            for size in ICON_SIZES {
+                for base in &bases {
+                    let dir = base.join(theme).join(size);
+                    let apps = dir.join("apps");
+                    let contexts = std::iter::once(apps).chain(
+                        g.read_dir(&dir)
+                            .into_iter()
+                            .filter(|p| p.file_name().is_some_and(|n| n != "apps") && g.is_dir(p)),
+                    );
+                    for context in contexts {
+                        for ext in ["png", "svg"] {
+                            if let Some(h) = found(context.join(format!("{name}.{ext}"))) {
+                                hit = Some(h);
+                                break 'search;
+                            }
+                        }
                     }
                 }
             }
@@ -772,6 +783,70 @@ mod tests {
             g.resolve(Path::new("/ws/gnome.desktop")).unwrap(),
             Path::new("/sysroot/ostree/repo/objects/80/.l2s.c26a.file0001.0002")
         );
+    }
+
+    #[test]
+    fn finds_icons_in_hicolor_places() {
+        let (_t, g) = guest();
+        let path = g
+            .host(Path::new(
+                "/usr/share/icons/hicolor/scalable/places/ublue-discourse.svg",
+            ))
+            .unwrap();
+        write(&path, "<svg/>");
+        let icon = find_icon(&g, "ublue-discourse");
+        assert_eq!(icon.name, "ublue-discourse");
+        assert_eq!(icon.host_path, Some(path.display().to_string()));
+        assert_eq!(icon.format.as_deref(), Some("svg"));
+    }
+
+    #[test]
+    fn icon_contexts_keep_apps_and_size_precedence() {
+        let (_t, g) = guest();
+        let host = |p: &str| g.host(Path::new(p)).unwrap();
+        let apps = host("/usr/share/icons/hicolor/256x256/apps/example.svg");
+        let actions = host("/usr/share/icons/hicolor/256x256/actions/example.png");
+        let smaller = host("/usr/share/icons/hicolor/128x128/apps/example.png");
+        write(&actions, "png");
+        write(&smaller, "png");
+        write(&apps, "<svg/>");
+        assert_eq!(
+            find_icon(&g, "example").host_path,
+            Some(apps.display().to_string())
+        );
+        fs::remove_file(&apps).unwrap();
+        assert_eq!(
+            find_icon(&g, "example").host_path,
+            Some(actions.display().to_string())
+        );
+    }
+
+    #[test]
+    fn icon_themes_fall_back_to_adwaita_then_pixmaps() {
+        let (_t, g) = guest();
+        let host = |p: &str| g.host(Path::new(p)).unwrap();
+        let hicolor = host("/usr/share/icons/hicolor/scalable/places/example.svg");
+        let adwaita = host("/usr/share/icons/Adwaita/256x256/status/example.png");
+        let apps = host("/usr/share/icons/Adwaita/256x256/apps/example.svg");
+        let pixmap = host("/usr/share/pixmaps/example.xpm");
+        write(&pixmap, "xpm");
+        write(&adwaita, "png");
+        write(&apps, "<svg/>");
+        write(&hicolor, "<svg/>");
+        for (path, format) in [
+            (&hicolor, "svg"),
+            (&apps, "svg"),
+            (&adwaita, "png"),
+            (&pixmap, "xpm"),
+        ] {
+            let icon = find_icon(&g, "example");
+            assert_eq!(icon.host_path, Some(path.display().to_string()));
+            assert_eq!(icon.format.as_deref(), Some(format));
+            fs::remove_file(path).unwrap();
+        }
+        let missing = find_icon(&g, "example");
+        assert_eq!(missing.host_path, None);
+        assert_eq!(missing.format, None);
     }
 
     #[test]
