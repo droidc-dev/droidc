@@ -557,7 +557,6 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 name = "droidc"
 version = "0.1.0"
 dependencies = [
- "async-channel",
  "base64 0.22.1",
  "clap",
  "droidc-verify",
@@ -566,7 +565,6 @@ dependencies = [
  "hickory-resolver",
  "libc",
  "reqwest",
- "rookery",
  "rustix",
  "rustls",
  "serde",
@@ -1724,10 +1722,6 @@ dependencies = [
  "untrusted",
  "windows-sys 0.52.0",
 ]
-
-[[package]]
-name = "rookery"
-version = "0.1.0"
 
 [[package]]
 name = "rustix"
