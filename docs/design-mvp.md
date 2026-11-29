@@ -497,6 +497,15 @@ image for `screencast`: `gst-launch-1.0` with the PipeWire plugin, `pw-link`, an
 (`/proc/<pid>/root`) fails for every client and restricts it to nothing, so Selkie sets
 `PIPEWIRE_REMOTE=pipewire-0-manager` (the default configuration's unrestricted socket) for the session.
 
+Software rendering and heavy extensions (#67): with `LIBGL_ALWAYS_SOFTWARE` set (or `GALLIUM_DRIVER` a
+software rasteriser), a `gnome-shell` session adds `blur-my-shell@aunetx` to `org.gnome.shell
+disabled-extensions` before the shell starts, because on llvmpipe it repaints the whole frame for as
+long as a notification banner is shown (GNOME holds banners while nobody touches the session), which
+kept three to six cores busy on a Galaxy Tab S11. droidc does this once per extension and notes it in
+`$XDG_STATE_HOME/droidc/software-render-disabled`: an extension turned back on in Extensions stays on,
+and a session with a GPU takes back what droidc turned off. The value is read back before it counts
+(`gsettings` exits 0 when dconf could not save). The image is not changed.
+
 ## `supervise`
 
 `droidc supervise -- cmd...` runs inside the guest: creates `XDG_RUNTIME_DIR` (0700) if needed, joins

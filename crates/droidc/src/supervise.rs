@@ -1359,6 +1359,10 @@ fn start_session(
         }
     }
     let exec = session::fill(&spec.exec, &params);
+    if crate::soft_render::is_gnome_shell(&exec) {
+        // Before the shell reads its extension list: blur on llvmpipe pins several cores (#67).
+        crate::soft_render::apply(|k| std::env::var(k).ok());
+    }
     announce_session_display(dir, &host_display, user_manager, record);
     Ok(match spec.renderer {
         Renderer::Wayland => {
