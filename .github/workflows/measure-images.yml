@@ -114,6 +114,23 @@ jobs:
           D=$(readlink -f "$R/current")
           echo "D=$D" >> "$GITHUB_ENV"
           echo "- rootfs: $(du -sh "$D/rootfs" | cut -f1), session_label: $(jq -c .session_label current.json)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Layout
+        continue-on-error: true
+        run: |
+          F="$D/rootfs"
+          {
+            echo "top: $(ls -A "$F" | tr '\n' ' ')"
+            for p in etc/passwd usr/etc/passwd usr/lib/passwd etc/os-release usr/share/wayland-sessions sysroot/ostree/repo; do
+              printf '%s: ' "$p"; ls -lad "$F/$p" 2>&1 | cut -c1-300
+              [ -L "$F/$p" ] && echo "  -> $(readlink -f "$F/$p" 2>&1) exists=$([ -e "$F/$p" ] && echo y || echo n)"
+            done
+            echo "etc entries: $(ls -A "$F/etc" 2>/dev/null | wc -l), usr/etc entries: $(ls -A "$F/usr/etc" 2>/dev/null | wc -l)"
+            echo "wayland-sessions:"; ls -la "$F/usr/share/wayland-sessions" 2>&1 | head -10
+            echo "dangling symlinks in etc: $(find "$F/etc" -xtype l 2>/dev/null | wc -l), in usr/share: $(find "$F/usr/share" -xtype l 2>/dev/null | wc -l)"
+            find "$F/etc" -xtype l 2>/dev/null | head -5 | while read l; do echo "  $l -> $(readlink "$l")"; done
+          } > layout.txt 2>&1
+          cat layout.txt
+          { echo "- layout:"; echo '```'; cat layout.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: Shell under proot (as Selkie runs it)
         continue-on-error: true
         run: |
@@ -194,6 +211,7 @@ jobs:
           path: |
             verify.ndjson
             switch.ndjson
+            layout.txt
             current.json
             proot.txt
             bwrap.txt
