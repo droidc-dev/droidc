@@ -1,8 +1,8 @@
 # Live notifications: guest notifications and jobs on Android
 
-Design note, 2026-11-29. Status: **draft for Kepler's review**. Nothing here is built yet beyond what
-"What exists" lists. Covers droidc (guest side, `droidc host-link`) and Selkie (host side,
-`GuestNotifier`, the terminal, `SessionService`).
+Design note, 2026-11-29. Status: **draft for Kepler's review**; his four calls are recorded under
+Decisions. Nothing here is built yet beyond what "What exists" lists. Covers droidc (guest side, `droidc
+host-link`) and Selkie (host side, `GuestNotifier`, the terminal, `SessionService`).
 
 Evidence is labelled as in the other design notes: **verified** (read in droidc's or Selkie's code),
 **cited** (an official document says so, not checked on a device) or **inferred**.
@@ -141,6 +141,37 @@ and at the top of the shade. This has to hold for both kinds of session Selkie r
   checked on the Razr. If Phosh doesn't own `org.gtk.Notifications`, `GNotification`s arrive as fd.o
   `Notify` calls with actions, which makes #65 matter more on the phone.
 
+### Notification settings the guest already has (verified in the upstream sources, 2026-11-29)
+
+The guest's own settings are the standard place for notification policy, so Selkie follows them and
+adds no new guest-side knob.
+
+- **GNOME** (`gsettings-desktop-schemas`, `org.gnome.desktop.notifications.gschema.xml.in`):
+  - `org.gnome.desktop.notifications`: `show-banners` (default true), `show-in-lock-screen` (default
+    true), and `application-children`, the list of apps that have a per-app policy.
+  - Per app, the relocatable `org.gnome.desktop.notifications.application` at
+    `/org/gnome/desktop/notifications/application/<id>/`: `application-id`, `enable` (true),
+    `enable-sound-alerts` (true), `show-banners` (true), `force-expanded` (false),
+    `show-in-lock-screen` (true) and `details-in-lock-screen` (**false**).
+  - GNOME Shell (`js/ui/messageTray.js`) makes `<id>` from the app id by lowercasing it, turning every
+    character other than `a-z`, `0-9` and `-` into `-`, and squeezing repeated dashes. A notification
+    shows on the lock screen only when both the global and the app's `show-in-lock-screen` are true, and
+    its title and body only when the app's `details-in-lock-screen` is also true. So GNOME's own default
+    is already "shown, content hidden". GNOME Settings' Notifications panel is where users change these.
+- **Notification portal** (`org.freedesktop.portal.Notification` v2): the `display-hint` values are
+  exactly `transient`, `tray`, `persistent`, `hide-on-lock-screen`, `hide-content-on-lock-screen` and
+  `show-as-new`. The backend interface is `org.freedesktop.impl.portal.Notification`
+  (`AddNotification(app_id, id, notification)`, `RemoveNotification`, the `ActionInvoked` signal and
+  `SupportedOptions`).
+- **GLib**: `GNotification` picks its backend with the `GNOTIFICATION_BACKEND` environment variable
+  (`portal`, `gtk` or `freedesktop`, `gnotificationbackend.c`), but the portal backend only counts as
+  supported inside a Flatpak or Snap, or when `GIO_USE_PORTALS=1` is set (`gportalsupport.c`).
+- **Phosh**: not checked. Its source (`sm.puri.phosh` schemas, `src/notifications/`) could not be read
+  from here. droidc's Do Not Disturb code already assumes Phosh's toggle is GNOME's `show-banners`
+  (`host_link.rs`). Whether Phosh honours the global and per-app `show-in-lock-screen` and
+  `details-in-lock-screen` keys is to be checked on the Razr (`gsettings list-recursively sm.puri.phosh`,
+  and a locked phone with an app's details switched on and off).
+
 ### Terminals (cited from each terminal's documentation; the OSC 9 conflict is well known)
 
 | Sequence | Origin | Meaning |
@@ -178,9 +209,24 @@ nowhere. host-link becomes the server there:
   know the `value` hint is honoured), and `GetServerInformation` with `droidc`, `droidc-dev`, its version,
   `1.3`.
 - Because it is the server, it can emit `ActionInvoked`, `ActivationToken`, `NotificationReplied` and
-  `NotificationClosed` with the real reason. **This solves #65 for console sessions.** For desktop
-  sessions #65 stays open (a small shell extension in the shim image that re-emits on droidc's behalf is
-  the likeliest route; see Open questions).
+  `NotificationClosed` with the real reason. **This solves #65 for console sessions.** Desktop sessions
+  use the portal route below.
+- **Desktop sessions (decided: the portal route).** droidc already serves a portal backend for the file
+  chooser (`file_chooser.rs`: bus name `org.freedesktop.impl.portal.desktop.droidc`, a `droidc.portal`
+  file in `$XDG_DATA_HOME/xdg-desktop-portal/portals`, and an
+  `org.freedesktop.impl.portal.FileChooser=droidc;gnome;kde;gtk;` line under `[preferred]` in the user's
+  `portals.conf`, unless the user already chose one). The notification backend is the same thing for one
+  more interface: `org.freedesktop.impl.portal.Notification` is added to the `.portal` file's
+  `Interfaces` and gets its own `[preferred]` line, so GNOME's or Phosh's backend keeps everything else.
+  As the backend, droidc gets each `AddNotification` with the app id, sends it to Android, and re-posts
+  it to the shell over `org.freedesktop.Notifications` with the app's `desktop-entry` hint, so the guest
+  desktop still shows it. droidc is the client of that re-post, so it receives the shell's
+  `ActionInvoked`, and as the backend it emits `ActionInvoked` back to the app, so buttons work from
+  both sides. The monitor skips droidc's own re-posts (by sender), so nothing reaches Android twice.
+  Flatpak apps use the portal already. Unsandboxed `GApplication`s use it only with `GIO_USE_PORTALS=1`
+  (see What the platforms offer), which changes other GIO behaviour too, so that is an open engineering
+  question (11). A plain fd.o `Notify` (`notify-send`, libnotify) in a desktop session still can't get its
+  actions run; that part of #65 stays open.
 - `org.gtk.Notifications` as a server is the reverse of the parsing `notifications.rs` already does: the
   same `GNotification` to `notify` mapping, and actions run the same way.
 
@@ -211,8 +257,8 @@ know. host-link adds a `capabilities` list to its `ready` line (`["notify-progre
 | `started_at` | Unix ms | first sighting of a job, for the chronometer |
 | `timeout_ms` | int | `expire_timeout` > 0 |
 | `transient` | bool | `transient` hint, portal `transient` |
-| `silent` | bool | `suppress-sound`, portal sound `silent` |
-| `lock_screen` | `show` \| `hide-content` \| `hide` | portal `display-hint` |
+| `silent` | bool | `suppress-sound`, portal sound `silent`, or the app's GNOME `show-banners` or `enable-sound-alerts` off |
+| `lock_screen` | `show` \| `hide-content` \| `hide` | the guest's GNOME settings and portal `display-hint`, combined (section 8) |
 | `show_as_new` | bool | portal `show-as-new` (alert again on update) |
 | `body_markup` | bool | `body-markup` / `markup-body`; body is then a reduced subset, see Privacy |
 | `image` | `{ "path": … }` | `image-path`, or `image-data` / icon bytes written by host-link to `$XDG_RUNTIME_DIR/droidc/notifications/<key>.png` |
@@ -225,8 +271,25 @@ know. host-link adds a `capabilities` list to its `ready` line (`["notify-progre
 
 **Keys:** `fdo:<id>`, `gtk:<app id>/<id>` (as today), plus `tag:<app>/<stack tag>` when a client sets
 `x-dunst-stack-tag` or `x-canonical-private-synchronous` (so a script that never keeps the id still
-updates one notification), `launcher:<app id>` and `unit:<unit name>`. Selkie scopes all of them by
-container as it does today.
+updates one notification), `launcher:<app id>`, `unit:<unit name>`, and `portal:<app id>/<id>` for
+notifications droidc gets as the portal backend. Selkie scopes all of them by container as it does
+today.
+
+**The guest's notification settings** (What the platforms offer) are applied in droidc, because that is
+where they live:
+
+- host-link reads the global keys and the app's per-app keys through the same `gsettings`-compatible
+  program it already uses for Do Not Disturb, and follows changes with `gsettings monitor`. The app is
+  found by GNOME Shell's id rule. droidc never creates a per-app entry; an app with none gets the
+  schema defaults, and a guest with no GNOME schema at all (some console images) gets the same defaults.
+- An app whose `enable` is false is not sent to Android, as GNOME doesn't show it either.
+- The app's `show-banners` or `enable-sound-alerts` turned off sets `silent`. The global
+  `show-banners` is the exception: droidc turns it off itself for Android's Do Not Disturb, so it
+  only counts while droidc hasn't changed it. droidc should also put back the user's own value when Do
+  Not Disturb ends; today it always sets `true`.
+- `lock_screen` is the most private of what the global and per-app keys say and what the
+  notification's portal `display-hint` asks for (section 8).
+- `force-expanded` is ignored; Android expands on its own.
 
 ### 3. Field mapping
 
@@ -289,14 +352,15 @@ banner on top of it, with sound, is noise.
   `o=invisible` are honoured literally (not posted at all while the tab is on screen).
 - Dismissing in one place dismisses in the other: Android dismissal → `notification-closed` (exists);
   guest dismissal → `NotificationClosed` reason 2 for fd.o (seen by the monitor today, by the server in
-  console sessions). The `GNotification` gap (GNOME sends nothing) stays a known gap until the shell
-  extension in Open questions exists.
+  console sessions, by droidc as the portal backend for portal notifications). The `GNotification` gap
+  for apps that don't go through the portal (GNOME sends nothing on the bus when one is closed in its
+  list) stays a known gap.
 
 ### 6. What becomes a Live Update
 
 Google's rules decide most of this, and every guest app shares Selkie's one permission: a guest that
-spams Live Updates makes the user turn them off for Selkie as a whole. So promotion is **narrow and
-opt-in for guest apps**.
+spams Live Updates makes the user turn them off for Selkie as a whole. So promotion is **narrow, and
+opt-in per app for guest apps**.
 
 **Promoted (when `canPostPromotedNotifications()` and Android 16+):**
 
@@ -316,9 +380,14 @@ opt-in for guest apps**.
    when they exit. Read from `org.freedesktop.systemd1` (the image's `systemd --user`, or the rookery
    stand-in once it serves `systemd1`, #129).
 4. **Guest app progress** (`value` hint, LauncherEntry `progress-visible`) only for apps the user has
-   allowed in Selkie's settings ("Live Updates from Linux apps", off for each app by default). Everyone
-   else gets the same progress as an ordinary ongoing `ProgressStyle` notification in the "Running
-   tasks" channel, not promoted.
+   turned on, one app at a time (decided, following GNOME's per-app model). Selkie's settings get a
+   "Live Updates from Linux apps" page laid out like GNOME Settings' per-app notification list: one
+   switch per app that has sent progress, grouped by container, **all off by default**. No GNOME or XDG
+   setting covers promotion, so this switch is Selkie's own and lives on the Android side; nothing is
+   added to the guest's schemas. An app whose GNOME `enable` is off never gets this far, and Android's
+   own Live Updates switch for Selkie (`Settings.ACTION_MANAGE_APP_PROMOTED_NOTIFICATIONS`) turns all of
+   it off. Apps that stay off get the same progress as an ordinary ongoing `ProgressStyle` notification
+   in the "Running tasks" channel, not promoted.
 
 **Never promoted:** chat and email (`im.*`, `email.*`), alerts, calendar reminders, anything without
 progress or an end, the "N sessions running" foreground notification (ambient), calls (until there is a
@@ -352,10 +421,14 @@ Two paths, both standard:
    Notifications from a tab use the per-container "Terminal" channel, tap opens that tab, and they are
    never promoted except for `OSC 9;4` progress.
 
-   Termux's emulator 0.118.3 drops unknown OSC codes and has no client hook for them, so Selkie needs
-   either an upstream patch adding `TerminalSessionClient.onOsc(code, payload)` or a small fork vendored
-   in `third_party/` until that lands. Sequences reach the emulator through tmux only with
-   `allow-passthrough on`; that's tmux's to configure, not Selkie's.
+   Termux's emulator 0.118.3 drops unknown OSC codes and has no client hook for them. Decided: fork
+   `termux/termux-app` into the droidc-dev org as `droidc-dev/termux-app`, add
+   `TerminalSessionClient.onOsc(code, payload)` there, tag it, and have Selkie depend on the fork's
+   `terminal-emulator` and `terminal-view` through JitPack
+   (`com.github.droidc-dev.termux-app:terminal-emulator:<tag>`, the same scheme as today's
+   `com.github.termux.termux-app` coordinates). No Termux code is vendored into Selkie. Offering the
+   hook upstream stays possible later. The fork doesn't exist yet. Sequences reach the emulator through
+   tmux only with `allow-passthrough on`; that's tmux's to configure, not Selkie's.
 
    For shells without native `OSC 133` (bash, zsh), droidc can ship a profile script in the shim image,
    `/etc/profile.d/droidc-shell-integration.sh`, that emits `OSC 133` only when
@@ -366,11 +439,20 @@ Two paths, both standard:
 
 Guest text is unvetted, and the lock screen is visible to anyone holding the device.
 
-- **Default:** every guest notification is `VISIBILITY_PRIVATE` with a public version that shows only the
-  app's name, the container and "New notification" (or "Running" plus progress for jobs, which shows no
-  guest text). The user can raise it per channel in Android's settings ("Show all notification
-  content"), which Android already offers. Portal `hide-on-lock-screen` → `VISIBILITY_SECRET`. A
-  `transient` notification never shows on the lock screen.
+- **Default (decided): content hidden.** This is also GNOME's own default (`details-in-lock-screen`
+  is false), so Selkie follows the guest's settings rather than adding its own:
+
+  | Guest says | Android |
+  | --- | --- |
+  | global or app `show-in-lock-screen` false, or portal `hide-on-lock-screen` | `VISIBILITY_SECRET` |
+  | otherwise, app `details-in-lock-screen` false (the default), or portal `hide-content-on-lock-screen` | `VISIBILITY_PRIVATE` with a public version |
+  | otherwise (the user turned details on for that app in GNOME Settings) | `VISIBILITY_PUBLIC` |
+
+  The public version shows only the app's name, the container and "New notification" (or "Running"
+  plus progress for jobs, which shows no guest text). Android's own settings apply on top and can only
+  make it more private: the channel's lock-screen setting and the system-wide "sensitive
+  notifications" switch. An app with no per-app entry, or a guest with no GNOME schema, gets the
+  defaults above, so content stays hidden. A `transient` notification never shows on the lock screen.
 - **Spoofing:** the small icon is always Selkie's and the sub-text always names the container
   (Selkie #134), so a guest can't pass as Android or another app. No full-screen intents, no
   `CallStyle`, no `setColorized` and no custom views from the guest. These can come back per container
@@ -462,7 +544,14 @@ In Kepler's order of priority.
 - End to end with a Monk image: `notify-send` in a terminal shows on Android; tapping a button reaches
   `notify-send --wait`; `printf '\e]9;4;1;50\e\\'` in a background tab shows 50 % progress.
 - Desktop visible versus not: the same `notify-send` is silent in one case and alerts in the other.
-- Lock screen: with the keyguard up, the public version shows and the body doesn't.
+- Lock screen: with the keyguard up, the public version shows and the body doesn't. Each row of the
+  table in section 8, driven by `gsettings set` on the global and per-app keys, gives the expected
+  visibility, and Android's channel setting can only lower it.
+- Guest settings: an app with `enable` false never reaches Android; `show-banners` or
+  `enable-sound-alerts` off posts silently; droidc's own Do Not Disturb change to the global
+  `show-banners` is not mistaken for the user's.
+- Portal backend: a Flatpak app's notification shows on Android and on the guest desktop once, and a
+  button pressed in either place reaches the app as `ActionInvoked`.
 
 **On devices** (Kepler's): Tab S11 with Harbor (GNOME), Razr with Hooded (Phosh), a Wear OS watch paired
 to the phone. Check the chip, the lock screen, a reply from the watch, and a `bootc upgrade` from the
@@ -476,33 +565,32 @@ guest once #84 is in.
 3. droidc: the new `notify` fields and coalescing; Selkie: the rate limiter and the visible-desktop
    rule.
 4. droidc: host-link as the server in console sessions, and `droidc notify`.
-5. Selkie: terminal OSC sequences (after the emulator hook).
-6. Guest jobs: progress from apps, LauncherEntry and marked units, with the per-app Live Update allow
-   list.
-7. Watch and car follow-ups.
+5. Selkie: terminal OSC sequences, after the hook lands in `droidc-dev/termux-app`.
+6. droidc: the notification portal backend for desktop sessions (droidc #217).
+7. Guest jobs: progress from apps, LauncherEntry and marked units, with the per-app Live Update
+   switches.
+8. Watch and car follow-ups.
 
-Issues: droidc #211 (console-session server), #212 (new `notify` fields and coalescing), #213
-(`droidc notify`), #214 (LauncherEntry), #215 (marked units), #216 (`OSC 133` shell integration), and
-#65 (fd.o actions in desktop sessions); Selkie #217 (operations as Live Updates), #218 (lock screen),
-#219 (per-app channels), #220 (rate limits), #221 (silent while visible), #222 (terminal sequences),
-#223 (job progress and promotion policy), #224 (watch, car and TV).
+Issues: droidc #211 (console-session server), #217 (notification portal backend), #212 (new `notify`
+fields and coalescing), #213 (`droidc notify`), #214 (LauncherEntry), #215 (marked units), #216 (`OSC
+133` shell integration), and #65 (fd.o actions in desktop sessions); Selkie #217 (operations as Live
+Updates), #218 (lock screen), #219 (per-app channels), #220 (rate limits), #221 (silent while visible),
+#222 (terminal sequences), #223 (job progress and promotion policy), #224 (watch, car and TV).
+
+## Decisions
+
+Kepler's calls on the four questions this draft asked, 2026-11-29:
+
+1. **Lock screen default: content hidden.** Following the guest's GNOME settings, whose own default is
+   the same (section 8).
+2. **Live Updates from desktop apps: per app, off by default,** following GNOME's per-app model
+   (section 6). On by default for Selkie's own operations, terminal progress and marked units.
+3. **Desktop notifications in desktop sessions (#65): the portal route.** droidc is the notification
+   portal backend, next to its file chooser backend (section 1, droidc #217).
+4. **Terminal emulator hook: a fork in the droidc-dev org,** `droidc-dev/termux-app`, which Selkie
+   depends on (section 7). Not created yet.
 
 ## Open questions
-
-These need Kepler's call:
-
-1. **Lock screen default.** Proposed: hide guest content on the lock screen until the user raises it per
-   app in Android's settings. The alternative is showing everything, as most Android apps do.
-2. **Live Updates from desktop apps.** Proposed: off per app, allowed one by one in Selkie's settings,
-   because a noisy guest app can make Android turn Live Updates off for all of Selkie. On by default for
-   Selkie's own operations, terminal progress and marked units.
-3. **Desktop notifications in desktop sessions (#65 and the closed-in-GNOME gap).** A tiny GNOME Shell
-   extension (and a Phosh equivalent) in the shim image that emits `ActionInvoked` for droidc and reports
-   dismissals, or making droidc the portal's notification backend (`Notification=droidc;gnome;` in
-   `portals.conf`) for Flatpak apps. The extension touches every image's shell; the portal route covers
-   only Flatpaks and loses GNOME's own list for them.
-4. **Terminal emulator hook.** Send an upstream patch to termux-app and wait, or vendor a fork in
-   `third_party/` now.
 
 Engineering questions, to settle while building:
 
@@ -515,6 +603,10 @@ Engineering questions, to settle while building:
    (systemd's `sd_notify` reserves `X_` names for this, but systemd doesn't expose them on the bus, so
    droidc would need its own notify socket, which only the rookery stand-in can give it).
 9. The 30-second threshold for "command finished" and whether to offer a per-tab switch.
+10. Phosh: whether it honours GNOME's global and per-app lock-screen and banner keys, and what its own
+    `sm.puri.phosh` notification keys are (its source couldn't be read for this draft).
+11. Whether to set `GIO_USE_PORTALS=1` in the session so unsandboxed `GApplication`s reach droidc's
+    portal backend, given that it also moves other GIO calls to portals.
 
 ## Sources
 
@@ -525,6 +617,11 @@ Engineering questions, to settle while building:
 - freedesktop: [Desktop Notifications Specification 1.3](https://specifications.freedesktop.org/notification/latest/),
   [hints](https://specifications.freedesktop.org/notification/latest/hints.html),
   [protocol](https://specifications.freedesktop.org/notification/latest/protocol.html).
-- Portal: [`org.freedesktop.portal.Notification`](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Notification.html).
+- Portal: [`org.freedesktop.portal.Notification`](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Notification.html),
+  and `data/org.freedesktop.portal.Notification.xml` and `org.freedesktop.impl.portal.Notification.xml`
+  in xdg-desktop-portal's repository.
+- GNOME: `schemas/org.gnome.desktop.notifications.gschema.xml.in` in gsettings-desktop-schemas and
+  `js/ui/messageTray.js` in gnome-shell (main branches, read 2026-11-29).
+- GLib: `gio/gnotificationbackend.c`, `gio/gportalnotificationbackend.c`, `gio/gportalsupport.c`.
 - AOSP `NotificationManagerService` for the per-package limits (cited, constants to re-check on the
   Android 16 branch).
