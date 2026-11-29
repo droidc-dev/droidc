@@ -555,6 +555,16 @@ mod tests {
 
     #[test]
     fn pump_returns_recorder_status_and_handles_closed_output() {
+        struct Closed;
+        impl Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
         let spawn = |script: &str| {
             Command::new("sh")
                 .args(["-c", script])
@@ -579,15 +589,6 @@ mod tests {
         assert_eq!(out, b"abcdefghijkl");
         assert!(cleanup.recorder.is_none());
 
-        struct Closed;
-        impl Write for Closed {
-            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-                Err(std::io::ErrorKind::BrokenPipe.into())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
         assert_eq!(
             pump(
                 spawn("printf 'abcdefghijkl'; exit 7"),

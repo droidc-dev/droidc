@@ -750,7 +750,7 @@ mod tests {
             exec_argv(r#"app "" %i %c %k %% pre%%-%c-%k-%f"#, None, "Name", "/x"),
             Some(vec![
                 "app".into(),
-                "".into(),
+                String::new(),
                 "Name".into(),
                 "/x".into(),
                 "%".into(),

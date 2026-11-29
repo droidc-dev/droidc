@@ -232,9 +232,9 @@ mod tests {
         let d = tmp();
         let sub = d.0.join("sub");
         fs::create_dir(&sub).unwrap();
-        fs::write(d.0.join("cgroup.procs"), "invalid 142\n42x\n42\t-7\n").unwrap();
+        fs::write(d.0.join("cgroup.procs"), "invalid 142\n42x\n42\t7\n7\n").unwrap();
         assert_eq!(find_cgroup(&d.0, 42).as_deref(), Some("/"));
-        assert_eq!(find_cgroup(&d.0, -7).as_deref(), Some("/"));
+        assert_eq!(find_cgroup(&d.0, 7).as_deref(), Some("/"));
         assert_eq!(find_cgroup(&d.0, 2), None);
         assert_eq!(find_cgroup(&d.0.join("missing"), 42), None);
 
