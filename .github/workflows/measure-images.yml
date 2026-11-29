@@ -144,7 +144,8 @@ jobs:
               for p in gnome-shell phosh phoc plasma-workspace kwin plasma-mobile systemd; do
                 (rpm -q $p 2>/dev/null || dpkg-query -W $p 2>/dev/null) | head -1
               done
-              echo "glibc: $(ldd --version 2>&1 | head -1)"' > proot.txt 2>&1
+              echo "glibc: $(ldd --version 2>&1 | head -1)"
+              for b in dbus-daemon dbus-broker-launch; do echo "$b: $(command -v $b || echo missing)"; done' > proot.txt 2>&1
           rc=$?
           cat proot.txt
           { echo "- proot shell: exit $rc"; echo '```'; cat proot.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
@@ -193,7 +194,7 @@ jobs:
             /usr/bin/droidc bridge --width 1280 --height 800 --dump-frame /tmp/frame.png > session.log 2>&1
           echo "exit=$?"
           set -e
-          grep -E "bridge|droidc|warn|error" session.log | head -30 || true
+          grep -vE "RTKit|^$" session.log | tail -60 || true
           if [ -f $W/tmp/frame.png ] && cp $W/tmp/frame.png frame.png && python3 -c "from PIL import Image; im=Image.open('frame.png').convert('RGB'); n=len(set(im.resize((160,100)).getdata())); print('distinct colors', n); assert n > 50"; then
             echo "- GNOME headless: frame captured (artifact)" >> "$GITHUB_STEP_SUMMARY"
           else
