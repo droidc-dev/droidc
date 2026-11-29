@@ -156,9 +156,12 @@ jobs:
           W=$RUNNER_TEMP/bw; mkdir -p $W/tmp $W/run/user/$(id -u) $W/var; chmod 700 $W/run/user/$(id -u)
           { cat "$D/rootfs/etc/passwd"; echo "selkie:x:$(id -u):$(id -g):Selkie:/root:/bin/bash"; } > $W/passwd
           { cat "$D/rootfs/etc/group"; echo "selkie:x:$(id -g):"; } > $W/group
+          # An ostree-native image's /etc files are faked hard links (symlinks to host paths, visible here
+          # through --bind $R $R): bind over where they point.
+          at() { if [ -L "$D/rootfs/$1" ]; then readlink -f "$D/rootfs/$1"; else echo "/$1"; fi; }
           set +e
           timeout 300 bwrap --bind "$D/rootfs" / --bind "$R" "$R" --bind $W/tmp /tmp --bind $W/run /run \
-            --bind "$R" /run/droidc/root --bind $W/var /var --ro-bind $W/passwd /etc/passwd --ro-bind $W/group /etc/group \
+            --bind "$R" /run/droidc/root --bind $W/var /var --ro-bind $W/passwd "$(at etc/passwd)" --ro-bind $W/group "$(at etc/group)" \
             --ro-bind "$B" /usr/bin/droidc --dev /dev --proc /proc --ro-bind /sys /sys --unshare-pid --die-with-parent \
             --clearenv --setenv HOME /root --setenv PATH /usr/bin:/usr/sbin --setenv DROIDC_ROOT /run/droidc/root \
             /usr/bin/droidc supervise -- /bin/sh -c 'id; echo XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR; ls /run/user' > bwrap.txt 2>&1
@@ -183,10 +186,13 @@ jobs:
           W=$RUNNER_TEMP/gui; mkdir -p $W/tmp $W/run/user/$(id -u) $W/var; chmod 700 $W/run/user/$(id -u)
           { cat "$D/rootfs/etc/passwd"; echo "selkie:x:$(id -u):$(id -g):Selkie:/root:/bin/bash"; } > $W/passwd
           { cat "$D/rootfs/etc/group"; echo "selkie:x:$(id -g):"; } > $W/group
+          # An ostree-native image's /etc files are faked hard links (symlinks to host paths, visible here
+          # through --bind $R $R): bind over where they point.
+          at() { if [ -L "$D/rootfs/$1" ]; then readlink -f "$D/rootfs/$1"; else echo "/$1"; fi; }
           set +e
           timeout 300 bwrap --bind "$D/rootfs" / --bind "$R" "$R" \
             --bind $W/tmp /tmp --bind $W/run /run --bind "$R" /run/droidc/root --bind $W/var /var \
-            --ro-bind $W/passwd /etc/passwd --ro-bind $W/group /etc/group --ro-bind "$B" /usr/bin/droidc \
+            --ro-bind $W/passwd "$(at etc/passwd)" --ro-bind $W/group "$(at etc/group)" --ro-bind "$B" /usr/bin/droidc \
             --dev /dev --proc /proc --ro-bind /sys /sys --unshare-pid --die-with-parent --clearenv \
             --setenv HOME /root --setenv PATH /usr/bin:/usr/sbin --setenv DROIDC_ROOT /run/droidc/root \
             --setenv LIBGL_ALWAYS_SOFTWARE 1 --setenv PIPEWIRE_REMOTE pipewire-0-manager \
