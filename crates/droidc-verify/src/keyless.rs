@@ -232,6 +232,15 @@ fn leaf_identity(cert: &Certificate) -> Result<(String, String), VerifyError> {
     ))
 }
 
+fn rekor_payload_hash_matches(spec: &Value, payload: &[u8]) -> bool {
+    let hash = spec.pointer("/data/hash");
+    let alg = hash
+        .and_then(|h| h.get("algorithm"))
+        .and_then(Value::as_str);
+    let val = hash.and_then(|h| h.get("value")).and_then(Value::as_str);
+    alg == Some("sha256") && val == Some(hex::encode(Sha256::digest(payload)).as_str())
+}
+
 /// Keyless verification of one signature. Returns (subject, issuer).
 pub(crate) fn verify_keyless(
     root: &TrustedRoot,
@@ -326,12 +335,7 @@ pub(crate) fn verify_keyless(
     let spec = body
         .get("spec")
         .ok_or_else(|| tlog("body has no spec".into()))?;
-    let hash = spec.pointer("/data/hash");
-    let alg = hash
-        .and_then(|h| h.get("algorithm"))
-        .and_then(Value::as_str);
-    let val = hash.and_then(|h| h.get("value")).and_then(Value::as_str);
-    if alg != Some("sha256") || val != Some(hex::encode(Sha256::digest(&sig.payload)).as_str()) {
+    if !rekor_payload_hash_matches(spec, &sig.payload) {
         return Err(tlog("Rekor entry hash does not match the payload".into()));
     }
     let body_sig = spec
@@ -369,4 +373,400 @@ pub(crate) fn verify_keyless(
         }
     }
     Ok((subject, issuer))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    const FIXTURE_SAN: &str =
+        "https://github.com/projectbluefin/actions/.github/workflows/reusable-build.yml@refs/tags/v1";
+    const FIXTURE_ISSUER: &str = "https://token.actions.githubusercontent.com";
+
+    fn fixture() -> SignatureBlob {
+        let json: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/bluefin-lts-stable-arm64.json"
+        ))
+        .unwrap();
+        SignatureBlob {
+            payload: include_bytes!("../tests/fixtures/bluefin-lts-stable-arm64.payload").to_vec(),
+            annotations: serde_json::from_value(json["annotations"].clone()).unwrap(),
+        }
+    }
+
+    fn der_length(len: usize) -> Vec<u8> {
+        if len < 128 {
+            return vec![u8::try_from(len).unwrap()];
+        }
+        let bytes = len.to_be_bytes();
+        let first = bytes.iter().position(|b| *b != 0).unwrap();
+        let len_bytes = &bytes[first..];
+        let mut encoded = vec![0x80 | u8::try_from(len_bytes.len()).unwrap()];
+        encoded.extend_from_slice(len_bytes);
+        encoded
+    }
+
+    fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        out.extend(der_length(content.len()));
+        out.extend_from_slice(content);
+        out
+    }
+
+    fn der_item(bytes: &[u8], start: usize) -> (u8, usize, usize) {
+        let tag = bytes[start];
+        let first = bytes[start + 1];
+        let (header_len, content_len) = if first & 0x80 == 0 {
+            (2, first as usize)
+        } else {
+            let count = (first & 0x7f) as usize;
+            let mut len = 0usize;
+            for byte in &bytes[start + 2..start + 2 + count] {
+                len = (len << 8) | *byte as usize;
+            }
+            (2 + count, len)
+        };
+        let content_start = start + header_len;
+        (tag, content_start, content_start + content_len)
+    }
+
+    fn der_oid(oid: &str) -> Vec<u8> {
+        fn base128(mut n: u64) -> Vec<u8> {
+            let mut bytes = vec![(n & 0x7f) as u8];
+            n >>= 7;
+            while n != 0 {
+                bytes.push(((n & 0x7f) as u8) | 0x80);
+                n >>= 7;
+            }
+            bytes.reverse();
+            bytes
+        }
+
+        let arcs: Vec<u64> = oid.split('.').map(|arc| arc.parse().unwrap()).collect();
+        let mut content = base128(arcs[0] * 40 + arcs[1]);
+        for arc in &arcs[2..] {
+            content.extend(base128(*arc));
+        }
+        der_tlv(0x06, &content)
+    }
+
+    fn extension(oid: &str, value: &[u8]) -> Vec<u8> {
+        let mut content = der_oid(oid);
+        content.extend(der_tlv(0x04, value));
+        der_tlv(0x30, &content)
+    }
+
+    fn transform_extensions(
+        cert_der: &[u8],
+        target_oid: Option<&str>,
+        replacement: Option<&[u8]>,
+        additions: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let (_, outer_content, outer_end) = der_item(cert_der, 0);
+        let (_, tbs_content, tbs_end) = der_item(cert_der, outer_content);
+        let mut extensions = Vec::new();
+        let mut found = false;
+        let mut offset = tbs_content;
+        while offset < tbs_end {
+            let (_, child_content, child_end) = der_item(cert_der, offset);
+            if cert_der[offset] == 0xa3 {
+                let (_, sequence_content, sequence_end) = der_item(cert_der, child_content);
+                let mut ext_offset = sequence_content;
+                while ext_offset < sequence_end {
+                    let (_, ext_content, ext_end) = der_item(cert_der, ext_offset);
+                    let (_, _, oid_end) = der_item(cert_der, ext_content);
+                    let oid = target_oid.map(der_oid);
+                    if oid.as_deref() == Some(&cert_der[ext_content..oid_end]) {
+                        found = true;
+                        if let Some(replacement) = replacement {
+                            extensions.extend_from_slice(replacement);
+                        }
+                    } else {
+                        extensions.extend_from_slice(&cert_der[ext_offset..ext_end]);
+                    }
+                    ext_offset = ext_end;
+                }
+                for addition in additions {
+                    extensions.extend_from_slice(addition);
+                }
+                let extension_sequence = der_tlv(0x30, &extensions);
+                let explicit = der_tlv(0xa3, &extension_sequence);
+                let mut tbs_body = cert_der[tbs_content..offset].to_vec();
+                tbs_body.extend(explicit);
+                tbs_body.extend_from_slice(&cert_der[child_end..tbs_end]);
+                let tbs = der_tlv(0x30, &tbs_body);
+                let mut certificate_body = tbs;
+                certificate_body.extend_from_slice(&cert_der[tbs_end..outer_end]);
+                assert!(target_oid.is_none() || found, "target extension not found");
+                return der_tlv(0x30, &certificate_body);
+            }
+            offset = child_end;
+        }
+        panic!("certificate has no extensions")
+    }
+
+    fn hide_extension(cert_der: &[u8], oid: &str) -> Vec<u8> {
+        let oid_der = der_oid(oid);
+        let mut changed = cert_der.to_vec();
+        let matches: Vec<_> = changed
+            .windows(oid_der.len())
+            .enumerate()
+            .filter_map(|(i, window)| (window == oid_der).then_some(i))
+            .collect();
+        assert_eq!(matches.len(), 1, "extension OID should occur once");
+        let last = matches[0] + oid_der.len() - 1;
+        changed[last] ^= 0x01;
+        changed
+    }
+
+    fn tamper_signature(cert_der: &[u8]) -> Vec<u8> {
+        let cert = Certificate::from_der(cert_der).unwrap();
+        let signature = cert.signature().as_bytes().unwrap();
+        let mut changed = cert_der.to_vec();
+        let matches: Vec<_> = changed
+            .windows(signature.len())
+            .enumerate()
+            .filter_map(|(i, window)| (window == signature).then_some(i))
+            .collect();
+        assert_eq!(
+            matches.len(),
+            1,
+            "signature should occur once in certificate"
+        );
+        changed[matches[0] + signature.len() - 1] ^= 0x01;
+        changed
+    }
+
+    fn fixture_certificate_der() -> Vec<u8> {
+        pem_to_der(&fixture().annotations[ANN_CERTIFICATE], "CERTIFICATE").unwrap()
+    }
+
+    fn integrated_time(sig: &SignatureBlob) -> i64 {
+        let bundle: Value = serde_json::from_str(&sig.annotations[ANN_BUNDLE]).unwrap();
+        bundle["Payload"]["integratedTime"].as_i64().unwrap()
+    }
+
+    #[test]
+    fn payload_digest_checks_type_shape_and_value() {
+        let sig = |payload: &str| SignatureBlob {
+            payload: payload.as_bytes().to_vec(),
+            annotations: BTreeMap::new(),
+        };
+        let valid = sig(
+            r#"{"critical":{"type":"cosign container image signature","image":{"docker-manifest-digest":"sha256:abc"}}}"#,
+        );
+        assert_eq!(check_payload_digest(&valid, "sha256:abc"), Ok(()));
+        assert_eq!(
+            check_payload_digest(&valid, "sha256:other"),
+            Err(VerifyError::DigestMismatch(
+                "payload signs sha256:abc, expected sha256:other".into()
+            ))
+        );
+        for (payload, message) in [
+            ("{}", "payload has no `critical`"),
+            (r#"{"critical":{}}"#, "unexpected payload type ``"),
+            (
+                r#"{"critical":{"type":"other"}}"#,
+                "unexpected payload type `other`",
+            ),
+            (
+                r#"{"critical":{"type":"cosign container image signature"}}"#,
+                "payload has no docker-manifest-digest",
+            ),
+            (
+                r#"{"critical":{"type":"cosign container image signature","image":{"docker-manifest-digest":123}}}"#,
+                "payload has no docker-manifest-digest",
+            ),
+        ] {
+            assert_eq!(
+                check_payload_digest(&sig(payload), "sha256:abc"),
+                Err(VerifyError::Invalid(message.into())),
+                "{payload}"
+            );
+        }
+        assert!(matches!(
+            check_payload_digest(&sig("{"), "sha256:abc"),
+            Err(VerifyError::Invalid(message)) if message.starts_with("payload is not JSON:")
+        ));
+    }
+
+    #[test]
+    fn seconds_and_certificate_validity_boundaries() {
+        assert_eq!(secs(UNIX_EPOCH), 0);
+        assert_eq!(secs(UNIX_EPOCH + Duration::from_secs(42)), 42);
+        assert_eq!(secs(UNIX_EPOCH - Duration::from_secs(42)), -42);
+
+        let sig = fixture();
+        let der = pem_to_der(&sig.annotations[ANN_CERTIFICATE], "CERTIFICATE").unwrap();
+        let cert = Certificate::from_der(&der).unwrap();
+        let validity = cert.tbs_certificate().validity();
+        let start = cert_secs(&validity.not_before);
+        let end = cert_secs(&validity.not_after);
+        assert!(start < end);
+        assert!(!cert_window_contains(&cert, start - 1));
+        assert!(cert_window_contains(&cert, start));
+        assert!(cert_window_contains(&cert, end));
+        assert!(!cert_window_contains(&cert, end + 1));
+    }
+
+    #[test]
+    fn certificate_chain_requires_signatures_and_a_verified_self_signed_root() {
+        let sig = fixture();
+        let leaf_der = fixture_certificate_der();
+        let leaf = Certificate::from_der(&leaf_der).unwrap();
+        let root = TrustedRoot::embedded();
+        let t = integrated_time(&sig);
+        assert!(verify_chain(&root, &leaf, t).is_ok());
+
+        let bad_leaf = Certificate::from_der(&tamper_signature(&leaf_der)).unwrap();
+        let mut matching_issuer_found = false;
+        for ca in &root.cas {
+            for der in &ca.certs {
+                let issuer = Certificate::from_der(der).unwrap();
+                let subject = issuer.tbs_certificate().subject().to_der().unwrap();
+                if subject == leaf.tbs_certificate().issuer().to_der().unwrap() {
+                    assert!(cert_signed_by(&leaf, &issuer).is_ok());
+                    matching_issuer_found = true;
+                    assert!(cert_signed_by(&bad_leaf, &issuer).is_err());
+                }
+            }
+        }
+        assert!(matching_issuer_found);
+        assert!(verify_chain(&root, &bad_leaf, t).is_err());
+
+        let mut rootless = TrustedRoot::embedded();
+        for ca in &mut rootless.cas {
+            ca.certs.retain(|der| {
+                let cert = Certificate::from_der(der).unwrap();
+                cert.tbs_certificate().subject().to_der().ok()
+                    != cert.tbs_certificate().issuer().to_der().ok()
+            });
+        }
+        assert!(verify_chain(&rootless, &leaf, t).is_err());
+    }
+
+    #[test]
+    fn leaf_identity_requires_san_and_issuer_and_preserves_extension_precedence() {
+        let original = fixture_certificate_der();
+        let cert = Certificate::from_der(&original).unwrap();
+        assert_eq!(
+            leaf_identity(&cert).unwrap(),
+            (FIXTURE_SAN.into(), FIXTURE_ISSUER.into())
+        );
+
+        let without_san = Certificate::from_der(&hide_extension(&original, OID_SAN)).unwrap();
+        assert_eq!(
+            leaf_identity(&without_san),
+            Err(VerifyError::IdentityMismatch(
+                "leaf certificate has no URI/email SAN".into()
+            ))
+        );
+        let without_v1 = transform_extensions(&original, Some(OID_FULCIO_ISSUER_V1), None, &[]);
+        let without_issuer =
+            transform_extensions(&without_v1, Some(OID_FULCIO_ISSUER_V2), None, &[]);
+        let without_issuer = Certificate::from_der(&without_issuer).unwrap();
+        assert_eq!(
+            leaf_identity(&without_issuer),
+            Err(VerifyError::IdentityMismatch(
+                "leaf certificate has no Fulcio OIDC issuer extension".into()
+            ))
+        );
+
+        let without_v1 = transform_extensions(&original, Some(OID_FULCIO_ISSUER_V1), None, &[]);
+        let without_v1_or_v2 =
+            transform_extensions(&without_v1, Some(OID_FULCIO_ISSUER_V2), None, &[]);
+        let v2_only = transform_extensions(
+            &without_v1_or_v2,
+            None,
+            None,
+            &[extension(
+                OID_FULCIO_ISSUER_V2,
+                &der_tlv(0x0c, FIXTURE_ISSUER.as_bytes()),
+            )],
+        );
+        assert_eq!(
+            leaf_identity(&Certificate::from_der(&v2_only).unwrap()).unwrap(),
+            (FIXTURE_SAN.into(), FIXTURE_ISSUER.into())
+        );
+
+        let v1_extension = extension(OID_FULCIO_ISSUER_V1, b"https://v1.example");
+        let v2_extension = extension(OID_FULCIO_ISSUER_V2, &der_tlv(0x0c, b"https://v2.example"));
+        let v1_only = transform_extensions(&original, Some(OID_FULCIO_ISSUER_V2), None, &[]);
+        assert_eq!(
+            leaf_identity(&Certificate::from_der(&v1_only).unwrap())
+                .unwrap()
+                .1,
+            FIXTURE_ISSUER
+        );
+        let v1_then_v2 = transform_extensions(&v1_only, None, None, &[v2_extension]);
+        assert_eq!(
+            leaf_identity(&Certificate::from_der(&v1_then_v2).unwrap())
+                .unwrap()
+                .1,
+            "https://v2.example"
+        );
+        let v2_then_v1 = transform_extensions(&v2_only, None, None, &[v1_extension]);
+        assert_eq!(
+            leaf_identity(&Certificate::from_der(&v2_then_v1).unwrap())
+                .unwrap()
+                .1,
+            FIXTURE_ISSUER
+        );
+
+        let uri_one = "https://first.example/identity";
+        let mut uri_email = der_tlv(0x86, uri_one.as_bytes());
+        uri_email.extend(der_tlv(0x86, b"https://second.example/identity"));
+        uri_email.extend(der_tlv(0x81, b"ignored@example.com"));
+        let san_with_uri_then_email = extension(OID_SAN, &der_tlv(0x30, &uri_email));
+        let reordered_san = transform_extensions(
+            &original,
+            Some(OID_SAN),
+            Some(&san_with_uri_then_email),
+            &[],
+        );
+        assert_eq!(
+            leaf_identity(&Certificate::from_der(&reordered_san).unwrap())
+                .unwrap()
+                .0,
+            uri_one
+        );
+
+        let email_only = extension(OID_SAN, &der_tlv(0x30, &der_tlv(0x81, b"only@example.com")));
+        let email_only = transform_extensions(&original, Some(OID_SAN), Some(&email_only), &[]);
+        assert_eq!(
+            leaf_identity(&Certificate::from_der(&email_only).unwrap())
+                .unwrap()
+                .0,
+            "only@example.com"
+        );
+    }
+
+    #[test]
+    fn rekor_payload_hash_requires_matching_algorithm_and_value() {
+        let payload = b"fixture payload";
+        let hash = hex::encode(Sha256::digest(payload));
+        let spec = |algorithm: &str, value: &str| serde_json::json!({"data": {"hash": {"algorithm": algorithm, "value": value}}});
+        assert!(rekor_payload_hash_matches(&spec("sha256", &hash), payload));
+        assert!(!rekor_payload_hash_matches(&spec("sha384", &hash), payload));
+        assert!(!rekor_payload_hash_matches(&spec("sha256", "00"), payload));
+    }
+
+    #[test]
+    fn keyless_future_skew_boundary_is_inclusive() {
+        let sig = fixture();
+        let integrated = u64::try_from(integrated_time(&sig)).unwrap();
+        let root = TrustedRoot::embedded();
+        let policy = crate::Policy::default_policy().images[0]
+            .keyless
+            .clone()
+            .unwrap();
+        let at_limit = UNIX_EPOCH + Duration::from_secs(integrated - SKEW_SECS as u64);
+        assert!(verify_keyless(&root, &policy, &sig, at_limit).is_ok());
+        assert_eq!(
+            verify_keyless(&root, &policy, &sig, at_limit - Duration::from_secs(1)),
+            Err(VerifyError::Tlog("integrated time is in the future".into()))
+        );
+    }
 }

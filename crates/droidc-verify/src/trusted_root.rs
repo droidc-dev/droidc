@@ -126,3 +126,72 @@ impl TrustedRoot {
         Self::from_json(EMBEDDED_TRUSTED_ROOT).expect("embedded trusted_root.json is valid")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{RawValidFor, Window};
+
+    #[test]
+    fn window_contains_inclusive_boundaries_and_respects_open_ends() {
+        for (window, cases) in [
+            (
+                Window {
+                    start: Some(10),
+                    end: Some(20),
+                },
+                [(9, false), (10, true), (15, true), (20, true), (21, false)],
+            ),
+            (
+                Window {
+                    start: Some(10),
+                    end: None,
+                },
+                [(9, false), (10, true), (15, true), (20, true), (21, true)],
+            ),
+            (
+                Window {
+                    start: None,
+                    end: Some(20),
+                },
+                [(9, true), (10, true), (15, true), (20, true), (21, false)],
+            ),
+            (
+                Window {
+                    start: None,
+                    end: None,
+                },
+                [(9, true), (10, true), (15, true), (20, true), (21, true)],
+            ),
+        ] {
+            for (time, expected) in cases {
+                assert_eq!(window.contains(time), expected, "{window:?}, t={time}");
+            }
+        }
+        let single = Window {
+            start: Some(10),
+            end: Some(10),
+        };
+        assert!(!single.contains(9));
+        assert!(single.contains(10));
+        assert!(!single.contains(11));
+    }
+
+    #[test]
+    fn parse_window_preserves_optional_bounds_and_rejects_bad_dates() {
+        let window = Window::parse(&RawValidFor {
+            start: Some("1970-01-01T00:00:10Z".into()),
+            end: Some("1970-01-01T00:00:20Z".into()),
+        })
+        .unwrap();
+        assert_eq!((window.start, window.end), (Some(10), Some(20)));
+        let open = Window::parse(&RawValidFor::default()).unwrap();
+        assert_eq!((open.start, open.end), (None, None));
+        for (start, end) in [(Some("bad"), None), (None, Some("bad"))] {
+            assert!(Window::parse(&RawValidFor {
+                start: start.map(str::to_string),
+                end: end.map(str::to_string),
+            })
+            .is_err());
+        }
+    }
+}

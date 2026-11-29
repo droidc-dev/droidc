@@ -128,6 +128,26 @@ mod tests {
     }
 
     #[test]
+    fn proc_cgroup_pid_numeric_and_shape_boundaries() {
+        for (path, expected) in [
+            (&b"/proc/0/cgroup"[..], Some(0)),
+            (b"/proc/00042/cgroup", Some(42)),
+            (b"/proc/2147483647/cgroup", Some(i32::MAX)),
+            (b"/proc/2147483648/cgroup", None),
+            (b"/proc/-1/cgroup", None),
+            (b"/proc/+1/cgroup", None),
+            (b"/proc/1/task/2147483647/cgroup", Some(1)),
+            (b"/proc/1/task/2147483648/cgroup", None),
+            (b"/proc/1/task//cgroup", None),
+            (b"/proc/self/task/1/cgroup", None),
+            (b"/proc/1/task/2/cgroup/", None),
+            (b"/proc/1/task/2/extra/cgroup", None),
+        ] {
+            assert_eq!(proc_cgroup_pid(path), expected, "{path:?}");
+        }
+    }
+
+    #[test]
     fn cgroup_procs_is_appended_when_written() {
         let r = Path::new("/sys/fs/cgroup");
         let f = Path::new("/sys/fs/cgroup/a/cgroup.procs");
@@ -143,6 +163,13 @@ mod tests {
             r,
             Path::new("/tmp/cgroup.procs"),
             libc::O_WRONLY
+        ));
+        assert!(!wants_append(r, f, libc::O_RDONLY | libc::O_CLOEXEC));
+        assert!(wants_append(r, f, libc::O_WRONLY | libc::O_APPEND));
+        assert!(!wants_append(
+            r,
+            Path::new("/sys/fs/cgroupfoo/cgroup.procs"),
+            libc::O_RDWR
         ));
     }
 
@@ -163,5 +190,11 @@ mod tests {
             Some(Path::new("/x/y"))
         );
         assert_eq!(cgroup_file_dir(Path::new("/x/y/other")), None);
+        assert_eq!(
+            cgroup_file_dir(Path::new("/x/y/cgroup.")),
+            Some(Path::new("/x/y"))
+        );
+        assert_eq!(cgroup_file_dir(Path::new("/x/y/xcgroup.procs")), None);
+        assert_eq!(cgroup_file_dir(Path::new("/")), None);
     }
 }

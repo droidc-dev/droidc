@@ -738,6 +738,88 @@ mod tests {
     }
 
     #[test]
+    fn groups_lists_and_exec_handle_boundaries() {
+        let groups = parse_groups(
+            "Name=outside\n[Desktop Entry]\nName=first\nName=second\n\
+             Comment=one\\ntwo\\tthree\\rfour\\\\five\\q\\\nName[fr]=local\n",
+        );
+        assert_eq!(groups["Desktop Entry"]["Name"], "first");
+        assert_eq!(
+            groups["Desktop Entry"]["Comment"],
+            "one\ntwo\tthree\rfour\\five\\q\\"
+        );
+        assert!(!groups["Desktop Entry"].contains_key("Name[fr]"));
+        assert_eq!(split_list(None), Vec::<String>::new());
+        assert_eq!(
+            split_list(Some(&" a ; ; b\\;c ; last ".to_string())),
+            ["a", "b;c", "last"]
+        );
+        assert!(!truthy(Some(&"TRUE".to_string())));
+        assert!(truthy(Some(&" true ".to_string())));
+
+        assert_eq!(
+            exec_argv(r#"app "" %i %c %k %% pre%%-%c-%k-%f"#, None, "Name", "/x"),
+            Some(vec![
+                "app".into(),
+                String::new(),
+                "Name".into(),
+                "/x".into(),
+                "%".into(),
+                "pre%-Name-/x-".into()
+            ])
+        );
+        assert_eq!(exec_argv("app \"unterminated\\", None, "", ""), None);
+    }
+
+    #[test]
+    fn resolve_limits_symlinks_and_prefers_longest_bind() {
+        let (t, _) = guest();
+        let root = t.path().join("rootfs");
+        let broad = t.path().join("broad");
+        let nested = t.path().join("nested");
+        fs::create_dir_all(&broad).unwrap();
+        fs::create_dir_all(&nested).unwrap();
+        let g = GuestFs::new(
+            &root,
+            vec![
+                (PathBuf::from("/mnt"), broad.clone()),
+                (PathBuf::from("/mnt/nested"), nested.clone()),
+            ],
+        );
+        assert_eq!(g.host(Path::new("/mnt/file")), Some(broad.join("file")));
+        assert_eq!(
+            g.host(Path::new("/mnt/nested/file")),
+            Some(nested.join("file"))
+        );
+        for i in 0..41 {
+            symlink(format!("link{}", i + 1), root.join(format!("link{i}"))).unwrap();
+        }
+        assert_eq!(
+            g.resolve(Path::new("/link1")),
+            Some(PathBuf::from("/link41"))
+        );
+        assert_eq!(g.resolve(Path::new("/link0")), None);
+        symlink("loop", root.join("loop")).unwrap();
+        assert_eq!(g.resolve(Path::new("/loop")), None);
+    }
+
+    #[test]
+    fn desktop_discovery_stops_after_four_nested_directories() {
+        let (_t, g) = guest();
+        for (path, name) in [
+            ("/usr/share/applications/a/b/c/d/ok.desktop", "ok"),
+            ("/usr/share/applications/a/b/c/d/e/deep.desktop", "deep"),
+            ("/usr/share/applications/a/b/c/d/ignored.txt", "ignored"),
+        ] {
+            write(&g.host(Path::new(path)).unwrap(), name);
+        }
+        let mut files = Vec::new();
+        desktop_files(&g, Path::new("/usr/share/applications"), "", &mut files, 0);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, "a-b-c-d-ok.desktop");
+    }
+
+    #[test]
     fn resolve_follows_symlinks_into_binds() {
         let (_t, g) = guest();
         assert_eq!(
@@ -970,5 +1052,33 @@ mod tests {
             .as_ref()
             .unwrap()
             .contains("256x256"));
+    }
+
+    #[test]
+    fn icon_fallback_and_app_sorting_are_deterministic() {
+        let (_t, g) = guest();
+        let host = |p: &str| g.host(Path::new(p)).unwrap();
+        for (id, name) in [("z", "alpha"), ("a", "Alpha"), ("b", "Beta")] {
+            write(
+                &host(&format!("/usr/share/applications/{id}.desktop")),
+                &format!("[Desktop Entry]\nType=Application\nName={name}\nExec=app\n"),
+            );
+        }
+        write(&host("/usr/share/pixmaps/example.xpm"), "xpm");
+        let icon = find_icon(&g, "example");
+        assert_eq!(icon.format.as_deref(), Some("xpm"));
+        assert_eq!(
+            icon.host_path,
+            Some(host("/usr/share/pixmaps/example.xpm").display().to_string())
+        );
+        assert_eq!(find_icon(&g, "missing").host_path, None);
+        assert_eq!(
+            list_in(&g, "test")
+                .apps
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a.desktop", "z.desktop", "b.desktop"]
+        );
     }
 }
