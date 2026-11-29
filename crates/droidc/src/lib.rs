@@ -2,6 +2,9 @@
 /// `0.1.0 (9cf69ff)`: the package version and, when known, the git revision it was built from.
 pub const VERSION: &str = env!("DROIDC_VERSION");
 
+/// Bump on any breaking change to the CLI output or NDJSON events in `docs/design-mvp.md` that Selkie parses.
+pub const HOST_LINK_PROTOCOL: u32 = 1;
+
 /// Short git revision droidc was built from, `-dirty` if the tree had changes; `None` if unknown.
 pub fn git_rev() -> Option<&'static str> {
     Some(env!("DROIDC_GIT_REV")).filter(|r| !r.is_empty())

@@ -40,7 +40,11 @@ fn appearance_from_the_host_reaches_gsettings() {
     let mut first = String::new();
     out.read_line(&mut first).unwrap();
     let ready: serde_json::Value = serde_json::from_str(&first).unwrap();
-    assert_eq!(ready["kind"], "ready", "{first}");
+    assert_eq!(
+        ready,
+        serde_json::json!({"kind": "ready", "version": droidc::VERSION, "protocol": 1}),
+        "{first}"
+    );
 
     {
         let mut stdin = child.stdin.take().unwrap();
