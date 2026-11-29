@@ -5,7 +5,8 @@
 //! any compositor implementing the API works). The bridge:
 //!
 //! 1. creates a RemoteDesktop session and a ScreenCast session linked to it, records the monitor
-//!    and waits for its PipeWire node;
+//!    and waits for its PipeWire node, then presses and releases Shift so the seat has a
+//!    keyboard before the first key (see [`keyboard_priming`]);
 //! 2. reads BGRx frames from `gst-launch-1.0 pipewiresrc` (the image's own PipeWire client: a
 //!    static binary can't load libpipewire), linked to the stream with `pw-link`;
 //! 3. presents them as one fullscreen `xdg_toplevel` through `wl_shm` on the host compositor
@@ -57,6 +58,21 @@ const SC_SESSION: &str = "org.gnome.Mutter.ScreenCast.Session";
 const SC_STREAM: &str = "org.gnome.Mutter.ScreenCast.Stream";
 const DISPLAY_CONFIG: &str = "org.gnome.Mutter.DisplayConfig";
 const DISPLAY_CONFIG_PATH: &str = "/org/gnome/Mutter/DisplayConfig";
+/// evdev `KEY_LEFTSHIFT`, the key [`keyboard_priming`] presses and releases.
+const PRIME_KEY: u32 = 42;
+
+/// The key events the bridge sends as soon as its RemoteDesktop session starts.
+///
+/// Mutter makes a session's virtual input devices lazily, on the first event of each kind, and
+/// the seat advertises `wl_seat.capabilities: keyboard` only while that device exists. Until then
+/// a fresh session has no keyboard, so wl-clipboard (`wl-copy`, `wl-paste`, editors' clipboard
+/// providers) refuses to run ("This seat has no keyboard"), and apps that only look at the seat
+/// once at start-up never get one. A lone Shift press and release types nothing.
+///
+/// The pointer is left alone: a pointer event would show the cursor on a touch-only session.
+fn keyboard_priming() -> [(u32, bool); 2] {
+    [(PRIME_KEY, true), (PRIME_KEY, false)]
+}
 
 /// A virtual monitor's sides are a multiple of this. Mutter offers a fractional scale only where
 /// the monitor's logical size comes out in whole pixels on both sides, so a 1920x1600 monitor
@@ -258,7 +274,7 @@ impl Remote {
             .recv_timeout(Duration::from_secs(30))
             .map_err(|_| Error::internal("no PipeWireStreamAdded for the recorded monitor"))?
             .map_err(dbus_err)?;
-        Ok(Remote {
+        let remote = Remote {
             conn,
             rd,
             stream,
@@ -267,7 +283,16 @@ impl Remote {
                 Target::Monitor(c) => Some(c),
                 Target::Virtual => None,
             },
-        })
+        };
+        remote.prime_keyboard();
+        Ok(remote)
+    }
+
+    /// Makes Mutter create the session's virtual keyboard now (see [`keyboard_priming`]).
+    fn prime_keyboard(&self) {
+        for event in keyboard_priming() {
+            self.notify("NotifyKeyboardKeycode", &event);
+        }
     }
 
     fn is_virtual(&self) -> bool {
@@ -1307,6 +1332,14 @@ wayland_client::delegate_noop!(State: ignore wl_surface::WlSurface);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_priming_presses_and_releases_shift() {
+        let events = keyboard_priming();
+        // Shift on its own types nothing, and a release leaves no key held.
+        assert_eq!(events, [(PRIME_KEY, true), (PRIME_KEY, false)]);
+        assert_eq!(PRIME_KEY, 42, "evdev KEY_LEFTSHIFT");
+    }
 
     #[test]
     fn closest_supported_scale() {
