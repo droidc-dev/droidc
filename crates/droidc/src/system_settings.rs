@@ -19,9 +19,8 @@
 //!   keyboard in `/etc/vconsole.conf` (its `KEYMAP` and `XKB*` keys, else
 //!   `/etc/X11/xorg.conf.d/00-keyboard.conf`); setters write `locale.conf` and `vconsole.conf`.
 //!
-//! GNOME Settings and `hostnamectl --json` read these. Plain `hostnamectl`, `timedatectl` and
-//! `localectl` still stop at `Properties.GetAll` with an empty interface name, which zbus refuses, as
-//! with `loginctl` and the logind stand-in (droidc#49).
+//! GNOME Settings and `hostnamectl --json` read these. The compatibility Properties interface accepts
+//! `GetAll` with an empty interface name, as systemd clients including `loginctl` do.
 //!
 //! Each name is claimed on its own: one a real daemon already owns is left to it. There is no polkit
 //! check, as everything on this bus is the container's one user.
@@ -1116,6 +1115,7 @@ impl SettingsProperties {
         Ok(properties.into_iter().collect())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn set(
         &self,
         interface_name: &str,

@@ -27,6 +27,18 @@ pub const NAME: &str = "org.freedesktop.login1";
 const MANAGER_PATH: &str = "/org/freedesktop/login1";
 const SEAT: &str = "seat0";
 const SESSION_ID: &str = "1";
+type ExtendedSession = (
+    String,
+    u32,
+    String,
+    String,
+    u32,
+    String,
+    String,
+    bool,
+    u64,
+    OwnedObjectPath,
+);
 
 /// Who the single session belongs to.
 #[derive(Debug, Clone)]
@@ -216,6 +228,7 @@ impl LoginProperties {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn set(
         &self,
         interface_name: &str,
@@ -375,20 +388,7 @@ impl Manager {
         )]
     }
     /// `a(sussussbto)`: id, uid, user, seat, VT, type, class, active, timestamp, object path.
-    fn list_sessions_ex(
-        &self,
-    ) -> Vec<(
-        String,
-        u32,
-        String,
-        String,
-        u32,
-        String,
-        String,
-        bool,
-        u64,
-        OwnedObjectPath,
-    )> {
+    fn list_sessions_ex(&self) -> Vec<ExtendedSession> {
         vec![(
             SESSION_ID.into(),
             self.id.uid,
@@ -976,18 +976,7 @@ mod tests {
             .deserialize()
             .unwrap();
         let _ = cs;
-        let sessions_ex: Vec<(
-            String,
-            u32,
-            String,
-            String,
-            u32,
-            String,
-            String,
-            bool,
-            u64,
-            OwnedObjectPath,
-        )> = call(&c, MANAGER_PATH, m, "ListSessionsEx", &())
+        let sessions_ex: Vec<ExtendedSession> = call(&c, MANAGER_PATH, m, "ListSessionsEx", &())
             .unwrap()
             .body()
             .deserialize()
