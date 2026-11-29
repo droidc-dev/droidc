@@ -184,6 +184,7 @@ locally → keep local; deleted locally → stays deleted. First deployment: liv
 
 ```
 droidc [--root DIR] [--container NAME] [--json] [--dns IPS] <command>
+  version                       engine version and host-link protocol version
   switch <ref> [--insecure-allow-unsigned] [--platform os/arch] [--links auto|hardlink|link2symlink|copy]
          [--apply-ownership]    (root) fix-ownership the deployment it activates
   upgrade                       re-pull current ref; no-op if digest unchanged
@@ -231,6 +232,13 @@ The last line is always a `result`. Exit status is 0 iff `ok`.
 
 `--version` prints `droidc 0.1.0 (9cf69ff)`: the git revision droidc was built from, with `-dirty` for
 uncommitted changes (`build.rs`; set `DROIDC_GIT_REV` to build without a git checkout).
+
+`version` data: `{"version":"0.1.0 (9cf69ff)", "git_rev":"9cf69ff"|null,
+"host_link_protocol":1}`. The protocol is bumped on breaking changes to CLI output or NDJSON events
+that Selkie parses. Plain `version` prints the same data as a JSON object.
+
+`host-link` writes `{"kind":"ready","version":"0.1.0 (9cf69ff)","protocol":1}` as its first
+guest-to-host line; `protocol` is the same host-link protocol version.
 
 `status` data: `{"version":"0.1.0 (9cf69ff)", "git_rev":"9cf69ff"|null, "root":..., "container":"default", "platform":{...}, "current":<record>|null, "previous":<record>|null,
 "staged":<PENDING>|null}` (`staged` is non-null only while an operation runs or was interrupted).

@@ -70,7 +70,7 @@ the host already owns the process, so there is no peer to check and nothing to l
 - Host to guest (stdin): `appearance` (`dark`, `accent` as `#rrggbb`, `text_scale`, `animations`,
   `high_contrast`, `clock_24h`; each optional). Settings are written with the image's `gsettings` (or
   `DROIDC_GSETTINGS`), only when they change; a key the image's GNOME lacks is tried once.
-- Guest to host (stdout): `ready` with droidc's version, first; then `open-uri` (`uri`) for each link
+- Guest to host (stdout): `ready` with droidc's `version` and host-link `protocol`, first; then `open-uri` (`uri`) for each link
   the desktop opens. host-link serves `dev.droidc.HostLink1.OpenUri` on the session bus for
   `droidc open` to call, and only passes the schemes in `open::SCHEMES` (no `file:`, no `intent:`).
   The host opens it with `ACTION_VIEW`. `ready` comes after the bus name is taken, so a host that has

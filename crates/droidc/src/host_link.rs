@@ -150,7 +150,10 @@ pub enum HostMsg {
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum GuestMsg {
     /// The link is up: the host can send state.
-    Ready { version: &'static str },
+    Ready {
+        version: &'static str,
+        protocol: u32,
+    },
     /// Open this link on Android (see [`crate::open`]).
     OpenUri { uri: String },
     /// Keep the screen on (a desktop app holds an idle inhibitor), or let it sleep again.
@@ -906,6 +909,7 @@ pub fn run() -> Result<i32> {
 
     send(&GuestMsg::Ready {
         version: crate::VERSION,
+        protocol: crate::HOST_LINK_PROTOCOL,
     })?;
     // Notifications: a bus monitor whose lines share stdout with ours, after `ready`.
     link.notifications = Some(crate::notifications::start(out.clone()));

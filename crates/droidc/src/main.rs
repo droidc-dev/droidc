@@ -39,6 +39,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Show the engine and host-link protocol versions
+    Version,
     /// Pull, verify, unpack and activate an image
     Switch {
         reference: String,
@@ -385,6 +387,16 @@ fn target(cli: &Cli) -> Result<Root> {
 }
 
 fn run(cli: &Cli, em: &Emitter) -> Result<(&'static str, Value)> {
+    if matches!(cli.cmd, Cmd::Version) {
+        return Ok((
+            "version",
+            serde_json::json!({
+                "version": droidc::VERSION,
+                "git_rev": droidc::git_rev(),
+                "host_link_protocol": droidc::HOST_LINK_PROTOCOL,
+            }),
+        ));
+    }
     let root = target(cli)?;
     let http = HttpConfig::from_env(cli.dns.clone());
     let l2s = std::env::var("DROIDC_L2S_PREFIX").unwrap_or_else(|_| DEFAULT_L2S_PREFIX.to_string());
@@ -437,7 +449,8 @@ fn run(cli: &Cli, em: &Emitter) -> Result<(&'static str, Value)> {
             "container",
             deploy::remove_container(&Root::with_container(&root.path, name)?, em)?,
         )),
-        Cmd::Supervise { .. }
+        Cmd::Version
+        | Cmd::Supervise { .. }
         | Cmd::UserServices { .. }
         | Cmd::SpawnServer { .. }
         | Cmd::Spawn { .. }
