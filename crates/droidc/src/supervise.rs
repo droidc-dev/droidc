@@ -1142,7 +1142,18 @@ pub(crate) fn start_user_services(
                         svc.stop();
                         return Err(Error::internal(why));
                     }
-                    eprintln!("warn: {why}; stopping systemd --user and using dbus-daemon");
+                    if dbus_daemon_bin().is_none() && crate::broker::find().is_none() {
+                        // Nothing to fall back to. Keep systemd --user and its socket, as before the
+                        // check, so the session still starts (#194).
+                        eprintln!(
+                            "warn: {why}; the image has neither dbus-daemon nor dbus-broker to use \
+                             instead, so the bus there may not answer"
+                        );
+                        svc.bus = format!("unix:path={}", bus.display());
+                        std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &svc.bus);
+                        return Ok(svc);
+                    }
+                    eprintln!("warn: {why}; stopping systemd --user and starting a bus itself");
                     if let Some(o) = svc.owner.take() {
                         // stop_all reaps it.
                         #[allow(clippy::zombie_processes)]
