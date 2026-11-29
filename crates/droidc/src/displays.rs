@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 /// Whether something accepts connections on `p`. A missing file, a refused connection or a file that
 /// is not a socket all count as dead; any other error (permissions) as live, to be safe.
-fn socket_live(p: &Path) -> bool {
+pub(crate) fn socket_live(p: &Path) -> bool {
     match UnixStream::connect(p) {
         Ok(_) => true,
         Err(e) => {
@@ -71,7 +71,7 @@ fn wayland_name(n: &str) -> bool {
 }
 
 /// The display number of `X<n>` (a socket) or `.X<n>-lock`.
-fn x_display(n: &str) -> Option<u32> {
+pub(crate) fn x_display(n: &str) -> Option<u32> {
     n.strip_prefix(".X")
         .and_then(|r| r.strip_suffix("-lock"))
         .or_else(|| n.strip_prefix('X'))

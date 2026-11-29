@@ -756,3 +756,169 @@ fn flatpak_apps_get_picks_through_the_document_store() {
     drop(link.stdin.take());
     let _ = link.wait();
 }
+
+/// `droidc host-link` on `socket` with no session bus, as the host starts it; returns it once `ready`.
+fn link_at(
+    socket: &std::path::Path,
+    dir: &std::path::Path,
+) -> (std::process::Child, BufReader<std::process::ChildStdout>) {
+    let mut link = Command::new(env!("CARGO_BIN_EXE_droidc"))
+        .arg("host-link")
+        .env("DROIDC_HOST_LINK_SOCKET", socket)
+        .env("DROIDC_GSETTINGS", "/bin/true")
+        .env("HOME", dir)
+        .env("XDG_DATA_HOME", dir.join("data"))
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={}/no-bus", dir.display()),
+        )
+        .env(
+            "DBUS_SYSTEM_BUS_ADDRESS",
+            format!("unix:path={}/no-bus", dir.display()),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(link.stdout.take().unwrap());
+    assert_eq!(next_json(&mut out)["kind"], "ready");
+    (link, out)
+}
+
+/// `droidc open` from a terminal: no session bus, only the link's socket.
+fn open_from_terminal(
+    socket: &std::path::Path,
+    dir: &std::path::Path,
+    uri: &str,
+) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_droidc"))
+        .args(["open", uri])
+        .env("DROIDC_HOST_LINK_SOCKET", socket)
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={}/no-bus", dir.display()),
+        )
+        .output()
+        .unwrap()
+}
+
+/// The next line to the host that isn't about sensors.
+fn next_open_uri(out: &mut impl BufRead) -> serde_json::Value {
+    loop {
+        let v = next_json(out);
+        if v["kind"] == "open-uri" {
+            return v;
+        }
+    }
+}
+
+#[test]
+fn droidc_open_reaches_the_host_through_the_socket_without_a_bus() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("link.sock");
+    let (mut link, mut out) = link_at(&socket, dir.path());
+
+    let ok = open_from_terminal(&socket, dir.path(), "https://example.org/login?code=1");
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let msg = next_open_uri(&mut out);
+    assert_eq!(msg["uri"], "https://example.org/login?code=1", "{msg}");
+    assert!(
+        msg.get("id").is_none(),
+        "the host's open-uri line is the bus one: {msg}"
+    );
+
+    // Asked straight at the socket, a scheme Android isn't given is refused there.
+    {
+        let mut s = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        writeln!(s, r#"{{"kind":"open-uri","uri":"file:///etc/passwd"}}"#).unwrap();
+        let mut reply = String::new();
+        BufReader::new(&s).read_line(&mut reply).unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["ok"], false, "{reply}");
+    }
+
+    drop(link.stdin.take());
+    assert!(link.wait().unwrap().success());
+    assert!(!socket.exists(), "the link removes its socket when it ends");
+}
+
+#[test]
+fn droidc_open_fails_fast_without_a_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let started = std::time::Instant::now();
+    let out = open_from_terminal(
+        &dir.path().join("none.sock"),
+        dir.path(),
+        "https://example.org/",
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("can't reach Selkie"), "{err}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_link_ending_leaves_the_socket_to_the_links_still_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("link.sock");
+    let (mut older, older_out) = link_at(&socket, dir.path());
+    let (mut newer, mut newer_out) = link_at(&socket, dir.path());
+
+    // The newer link took the socket over; the older one ending leaves it alone.
+    drop(older.stdin.take());
+    assert!(older.wait().unwrap().success());
+    assert!(
+        socket.exists(),
+        "the older link removed the newer one's socket"
+    );
+    let ok = open_from_terminal(&socket, dir.path(), "https://example.org/newer");
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert_eq!(
+        next_open_uri(&mut newer_out)["uri"],
+        "https://example.org/newer"
+    );
+    drop(older_out);
+
+    // A third link, then the newest ends: the one still running binds the socket again.
+    let (mut third, third_out) = link_at(&socket, dir.path());
+    drop(third.stdin.take());
+    assert!(third.wait().unwrap().success());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut last = None;
+    while std::time::Instant::now() < deadline {
+        let o = open_from_terminal(&socket, dir.path(), "https://example.org/again");
+        if o.status.success() {
+            last = None;
+            break;
+        }
+        last = Some(String::from_utf8_lossy(&o.stderr).to_string());
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    assert!(last.is_none(), "no link took the socket back: {last:?}");
+    assert_eq!(
+        next_open_uri(&mut newer_out)["uri"],
+        "https://example.org/again"
+    );
+    drop(third_out);
+
+    drop(newer.stdin.take());
+    assert!(newer.wait().unwrap().success());
+    assert!(
+        !socket.exists(),
+        "the last link removes its socket when it ends"
+    );
+}

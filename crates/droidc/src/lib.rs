@@ -42,6 +42,7 @@ pub mod record;
 pub mod registry;
 pub mod sensors;
 pub mod session;
+pub mod session_env;
 pub mod spawn;
 pub mod status;
 pub mod supervise;

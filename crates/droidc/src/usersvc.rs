@@ -11,12 +11,21 @@
 //! The order of the locks makes joining race-free: a supervisor takes the lease before it looks for a
 //! keeper, and a keeper that is going away holds the lease exclusively until it has let go of
 //! `keeper.lock`, so a supervisor either finds a live keeper or none at all, never one about to leave.
+//!
+//! The keeper runs in one deployment's rootfs, the one its proot or chroot was started on, while
+//! `$XDG_RUNTIME_DIR` is shared by every deployment of the container. So it publishes that deployment,
+//! holds it against gc (see [`Root::hold_deployment`]) while it runs, and once a switch or rollback
+//! has made another deployment current it stops as soon as no supervisor holds the lease, `--stay` or
+//! not, so the next session starts the services on the current deployment. A supervisor that joins a
+//! keeper on another deployment says so.
 
 use crate::error::{Context, Error, Result};
+use crate::layout::{Root, DEFAULT_CONTAINER};
 use crate::supervise::{self, SystemdMode};
 use rustix::fs::{flock, FlockOperation};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -28,6 +37,8 @@ pub const DIR: &str = "droidc";
 const DEFAULT_LINGER: Duration = Duration::from_secs(10);
 /// How long a supervisor waits for a keeper to answer.
 const START_TIMEOUT: Duration = Duration::from_secs(45);
+/// How often a keeper looks at which deployment is current.
+const DEPLOYMENT_CHECK: Duration = Duration::from_secs(2);
 
 /// What the keeper publishes in `state.json` once its bus answers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +51,48 @@ pub struct State {
     /// `DBUS_SYSTEM_BUS_ADDRESS`, when the keeper runs the system bus (with `systemd --user`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_bus: Option<String>,
+    /// The deployment the services run on, when the keeper could tell (see [`running_deployment`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment: Option<String>,
+}
+
+/// The droidc root and container the guest was entered from (`DROIDC_ROOT`, `DROIDC_CONTAINER`).
+pub fn env_root() -> Option<Root> {
+    let path = std::env::var_os("DROIDC_ROOT").filter(|v| !v.is_empty())?;
+    let name = std::env::var("DROIDC_CONTAINER")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| DEFAULT_CONTAINER.into());
+    Root::with_container(PathBuf::from(path), &name).ok()
+}
+
+/// The guest's own `/` (`DROIDC_GUEST_ROOTFS` stands in for it in tests).
+fn guest_rootfs() -> PathBuf {
+    std::env::var_os("DROIDC_GUEST_ROOTFS")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// Which of `root`'s deployments `rootfs` is. Inside the guest `/` is a deployment's rootfs, which
+/// the bound droidc root reaches too, so they are matched by device and inode: the `current` link
+/// may have moved on since the guest was entered. `None` outside a guest, or once the deployment is
+/// gone.
+pub fn running_deployment(root: &Root, rootfs: &Path) -> Option<String> {
+    let me = fs::metadata(rootfs).ok()?;
+    fs::read_dir(root.deployments())
+        .ok()?
+        .flatten()
+        .find(|e| {
+            fs::metadata(e.path().join("rootfs"))
+                .is_ok_and(|m| m.dev() == me.dev() && m.ino() == me.ino())
+        })
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+}
+
+/// When services on deployment `ours` run behind the container: another deployment is current.
+fn superseded(root: &Root, ours: &str) -> Option<String> {
+    root.current_id().filter(|cur| cur != ours)
 }
 
 struct Paths {
@@ -106,6 +159,17 @@ fn keeper(p: &Paths) -> Result<Keeper> {
     )
 }
 
+/// The container's running user services as their keeper published them, for `droidc status`
+/// inside the guest. Reads only: no directory is made, and a stale `state.json` is no keeper.
+pub fn running(run: &Path) -> Option<State> {
+    let d = run.join(DIR);
+    let f = File::open(d.join("keeper.lock")).ok()?;
+    if lock(&f, FlockOperation::NonBlockingLockShared).ok()? {
+        return None;
+    }
+    serde_json::from_slice(&fs::read(d.join("state.json")).ok()?).ok()
+}
+
 /// Whether a bus at `addr` (a D-Bus address) accepts connections. Only `unix:path=` is checked; any
 /// other transport is taken on trust.
 pub fn bus_alive(addr: &str) -> bool {
@@ -126,6 +190,8 @@ fn unix_path(addr: &str) -> Option<PathBuf> {
 #[derive(Debug)]
 pub struct Lease {
     _file: File,
+    /// The supervisor's own deployment, held against gc.
+    _deployment: Option<File>,
     pub state: State,
 }
 
@@ -190,6 +256,14 @@ pub fn join(run: &Path, mode: SystemdMode) -> Result<Lease> {
     let p = paths(run)?;
     let file = open_lock(&p.lease)?;
     lock(&file, FlockOperation::LockShared)?;
+    let root = env_root();
+    let mine = root
+        .as_ref()
+        .and_then(|r| running_deployment(r, &guest_rootfs()));
+    let held = root
+        .as_ref()
+        .zip(mine.as_deref())
+        .and_then(|(r, id)| r.hold_deployment(id));
     let deadline = Instant::now() + START_TIMEOUT;
     let host_wait = Instant::now() + wait_secs("DROIDC_USER_SERVICES_WAIT", Duration::ZERO);
     let mut ours: Option<std::process::Child> = None;
@@ -200,7 +274,14 @@ pub fn join(run: &Path, mode: SystemdMode) -> Result<Lease> {
                     // It runs on after we go (reaped by whoever inherits it); don't leave a zombie meanwhile.
                     std::thread::spawn(move || c.wait());
                 }
-                return Ok(Lease { _file: file, state });
+                if let Some(w) = deployment_mismatch(mine.as_deref(), state.deployment.as_deref()) {
+                    eprintln!("warn: {w}");
+                }
+                return Ok(Lease {
+                    _file: file,
+                    _deployment: held,
+                    state,
+                });
             }
             Keeper::None if ours.is_none() && Instant::now() >= host_wait => {
                 eprintln!("note: starting the container's user services");
@@ -228,6 +309,18 @@ pub fn join(run: &Path, mode: SystemdMode) -> Result<Lease> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// What to tell a supervisor on deployment `mine` that joins services running on `theirs`.
+fn deployment_mismatch(mine: Option<&str>, theirs: Option<&str>) -> Option<String> {
+    let (mine, theirs) = (mine?, theirs?);
+    (mine != theirs).then(|| {
+        format!(
+            "this session runs on deployment {mine}, but the container's user services still run on \
+             {theirs}, where they were started; they move to the current deployment once every \
+             session using them has ended"
+        )
+    })
 }
 
 /// The supervisor's side: use an inherited bus that answers, else join the container's user services
@@ -278,6 +371,11 @@ pub fn run(mode: SystemdMode, root: Option<&crate::layout::Root>, stay: bool) ->
         std::thread::sleep(Duration::from_millis(20));
     }
     let _ = fs::remove_file(&p.state);
+    let deployment = root.and_then(|r| running_deployment(r, &guest_rootfs()));
+    // Our rootfs stays on disk while we run, whatever gc does after a switch.
+    let _held = root
+        .zip(deployment.as_deref())
+        .and_then(|(r, id)| r.hold_deployment(id));
     // The session's own units are masked from the start (see `units_replaced_by_services`): the image's
     // session is a property of the deployment, whichever supervisor comes first.
     let spec = root.and_then(|r| crate::session::resolve(r).ok().flatten().map(|(s, _)| s));
@@ -287,18 +385,23 @@ pub fn run(mode: SystemdMode, root: Option<&crate::layout::Root>, stay: bool) ->
         systemd: svc.systemd,
         bus: svc.bus.clone(),
         system_bus: svc.system_bus.clone(),
+        deployment: deployment.clone(),
     };
     let tmp = p.state.with_extension("json.tmp");
     fs::write(&tmp, serde_json::to_vec(&state).unwrap_or_default()).context(tmp.display())?;
     fs::rename(&tmp, &p.state).context(p.state.display())?;
     eprintln!(
-        "droidc user-services: bus {} ({})",
+        "droidc user-services: bus {} ({}){}",
         state.bus,
         if state.systemd {
             "systemd --user"
         } else {
             "dbus-daemon"
-        }
+        },
+        deployment
+            .as_deref()
+            .map(|d| format!(" on deployment {d}"))
+            .unwrap_or_default()
     );
 
     let lease = open_lock(&p.lease)?;
@@ -306,8 +409,25 @@ pub fn run(mode: SystemdMode, root: Option<&crate::layout::Root>, stay: bool) ->
     let mut idle_since: Option<Instant> = None;
     let mut backoff = Duration::from_secs(1);
     let mut restart_at: Option<Instant> = None;
+    // Set once another deployment has been made current: the deployment that is now.
+    let mut behind: Option<String> = None;
+    let mut checked = Instant::now();
     loop {
         std::thread::sleep(Duration::from_millis(200));
+        if let (Some(r), Some(ours)) = (root, deployment.as_deref()) {
+            if checked.elapsed() >= DEPLOYMENT_CHECK {
+                checked = Instant::now();
+                let now = superseded(r, ours);
+                if now.is_some() && now != behind {
+                    eprintln!(
+                        "warn: deployment {} is now current; these services run on {ours} and stop \
+                         once no session uses them",
+                        now.as_deref().unwrap_or_default()
+                    );
+                }
+                behind = now;
+            }
+        }
         // Reap everything (orphans come to us as a subreaper); notice the bus owner going.
         loop {
             match rustix::process::wait(rustix::process::WaitOptions::NOHANG) {
@@ -345,14 +465,22 @@ pub fn run(mode: SystemdMode, root: Option<&crate::layout::Root>, stay: bool) ->
                 }
             }
         }
-        if stay {
+        // The host stops a keeper that stays, unless a switch has left it on an old deployment.
+        if stay && behind.is_none() {
             continue;
         }
         if lock(&lease, FlockOperation::NonBlockingLockExclusive)? {
             // No supervisor. Keep the lease while deciding so none can join a keeper about to leave.
             let since = *idle_since.get_or_insert_with(Instant::now);
-            if since.elapsed() >= linger {
-                eprintln!("droidc user-services: no sessions left; stopping");
+            if behind.is_some() || since.elapsed() >= linger {
+                eprintln!(
+                    "droidc user-services: no sessions left{}; stopping",
+                    if behind.is_some() {
+                        " and another deployment is current"
+                    } else {
+                        ""
+                    }
+                );
                 let _ = fs::remove_file(&p.state);
                 svc.stop();
                 // keeper.lock first, then the lease: a supervisor waiting on the lease then finds no keeper.
@@ -399,6 +527,7 @@ mod tests {
             systemd: false,
             bus: "unix:path=/x".into(),
             system_bus: None,
+            deployment: None,
         };
         fs::write(&p.state, serde_json::to_vec(&st).unwrap()).unwrap();
         assert_eq!(keeper(&p).unwrap(), Keeper::Ready(st));
@@ -429,6 +558,71 @@ mod tests {
             !lock(&late, FlockOperation::NonBlockingLockShared).unwrap(),
             "a supervisor waits while the keeper decides"
         );
+    }
+
+    /// A container with deployments `ids` (each with an empty rootfs), `current` at the first.
+    fn fake_root(d: &Path, ids: &[&str]) -> Root {
+        let r = Root::new(d.join("root"));
+        for id in ids {
+            fs::create_dir_all(r.deployment(id).join("rootfs")).unwrap();
+        }
+        r.set_link("current", ids[0]).unwrap();
+        r
+    }
+
+    #[test]
+    fn the_guest_s_deployment_is_found_by_its_rootfs_not_by_current() {
+        let d = tempfile::tempdir().unwrap();
+        let r = fake_root(d.path(), &["aaaa", "bbbb"]);
+        let a = r.deployment("aaaa").join("rootfs");
+        let b = r.deployment("bbbb").join("rootfs");
+        assert_eq!(running_deployment(&r, &a).as_deref(), Some("aaaa"));
+        assert_eq!(running_deployment(&r, &b).as_deref(), Some("bbbb"));
+        // The same directory reached through the current link (as `/` is, through the bound root).
+        assert_eq!(
+            running_deployment(&r, &r.current_link().join("rootfs")).as_deref(),
+            Some("aaaa")
+        );
+        assert_eq!(running_deployment(&r, d.path()), None, "not a deployment");
+        assert_eq!(superseded(&r, "aaaa"), None);
+        r.set_link("current", "bbbb").unwrap();
+        assert_eq!(superseded(&r, "aaaa").as_deref(), Some("bbbb"));
+        assert_eq!(
+            running_deployment(&r, &a).as_deref(),
+            Some("aaaa"),
+            "a switch doesn't move it"
+        );
+        fs::remove_dir_all(r.deployment("aaaa")).unwrap();
+        assert_eq!(running_deployment(&r, &b).as_deref(), Some("bbbb"));
+    }
+
+    #[test]
+    fn joining_services_on_another_deployment_is_called_out() {
+        assert_eq!(deployment_mismatch(Some("aaaa"), Some("aaaa")), None);
+        assert_eq!(deployment_mismatch(None, Some("aaaa")), None);
+        assert_eq!(deployment_mismatch(Some("aaaa"), None), None);
+        let w = deployment_mismatch(Some("bbbb"), Some("aaaa")).unwrap();
+        assert!(w.contains("bbbb") && w.contains("aaaa"), "{w}");
+    }
+
+    #[test]
+    fn running_services_are_read_without_making_anything() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(running(d.path()), None);
+        assert!(!d.path().join(DIR).exists());
+        let p = paths(d.path()).unwrap();
+        let st = State {
+            pid: 1,
+            systemd: true,
+            bus: "unix:path=/x".into(),
+            system_bus: None,
+            deployment: Some("aaaa".into()),
+        };
+        fs::write(&p.state, serde_json::to_vec(&st).unwrap()).unwrap();
+        assert_eq!(running(d.path()), None, "no keeper holds the lock");
+        let held = open_lock(&p.keeper).unwrap();
+        assert!(lock(&held, FlockOperation::NonBlockingLockExclusive).unwrap());
+        assert_eq!(running(d.path()), Some(st));
     }
 
     #[test]

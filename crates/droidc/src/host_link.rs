@@ -27,7 +27,14 @@
 //! container's `/run` ([`SOCKET`], or `DROIDC_HOST_LINK_SOCKET`), and passes a client's one request line on
 //! with an `id`. The host answers with `progress` lines (shown to the user while it waits on them) and one
 //! `reply`, each carrying that `id`, which go back to that client. Only the kinds in [`CLIENT_KINDS`] are
-//! passed on. `droidc adb` is the first client ([`crate::adb`]).
+//! passed on. `droidc adb` is the first client ([`crate::adb`]). `open-uri` from `droidc open` is answered
+//! by the link itself, once the line is written for the host, so links from terminals reach Android
+//! without the session bus ([`crate::open`]).
+//!
+//! Every session of a container (terminals, the desktop) shares that socket, and the host may run more
+//! than one link for a while (one starting as an older one stops). A link only ever removes the socket it
+//! made, and while it runs it binds the socket again if it goes (see [`keep`]), so a terminal always has a
+//! link to reach while any link runs.
 //!
 //! A line that doesn't parse, or a kind this droidc doesn't know, is reported on stderr and skipped, so
 //! a newer host can talk to an older droidc. Status and errors go to stderr. Closing stdin ends the link.
@@ -54,6 +61,11 @@ pub const SOCKET: &str = "/run/droidc-host-link.sock";
 pub const SOCKET_ENV: &str = "DROIDC_HOST_LINK_SOCKET";
 /// Requests a guest command may send the host. Anything else is refused at the socket.
 pub const CLIENT_KINDS: [&str; 2] = ["adb-pair", "adb-port"];
+/// A link from a guest command for Android (`droidc open`): written for the host as an `open-uri` line
+/// and answered by the link itself.
+pub const OPEN_URI: &str = "open-uri";
+/// How often a running link checks that its socket is still there.
+pub const KEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 /// The longest request line a client may send.
 const MAX_REQUEST: u64 = 4096;
 
@@ -367,6 +379,9 @@ impl Clients {
             .and_then(|k| k.as_str())
             .unwrap_or("")
             .to_string();
+        if kind == OPEN_URI {
+            return self.open_uri(&stream, obj.get("uri").and_then(|u| u.as_str()));
+        }
         if !CLIENT_KINDS.contains(&kind.as_str()) {
             return refuse(&stream, format!("host-link doesn't pass on '{kind}'"));
         }
@@ -387,6 +402,22 @@ impl Clients {
             }
         }
         eprintln!("host-link: {kind} request {id} passed to the host");
+    }
+
+    /// `droidc open`'s link: written for the host as an `open-uri` line (as the bus method does), then
+    /// answered. A scheme Android isn't given is refused, and nothing reaches the host.
+    fn open_uri(&self, mut stream: &UnixStream, uri: Option<&str>) {
+        let uri = uri.unwrap_or("");
+        let reply = if crate::open::allowed(uri).is_none() {
+            serde_json::json!({"kind": "reply", "ok": false,
+                "error": format!("not opened on Android: only {} links are", crate::open::SCHEMES.join(", "))})
+        } else {
+            match self.emit_value(&serde_json::json!({"kind": OPEN_URI, "uri": uri})) {
+                Ok(()) => serde_json::json!({"kind": "reply", "ok": true}),
+                Err(e) => serde_json::json!({"kind": "reply", "ok": false, "error": e.to_string()}),
+            }
+        };
+        let _ = writeln!(stream, "{reply}");
     }
 
     /// Hands a `progress` or `reply` line from the host to the command waiting on its `id`. A `reply`
@@ -413,20 +444,91 @@ impl Clients {
     }
 }
 
-/// Listens for guest commands at `path` until the process ends, one thread per command. A stale socket
-/// file from an earlier link is replaced.
-pub fn listen(path: &str, clients: Arc<Clients>) -> Result<()> {
+/// A socket file a link made, by device and inode: what tells it from one another link made at the
+/// same path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Made {
+    dev: u64,
+    ino: u64,
+}
+
+/// The file at `path` as [`Made`], or `None` when nothing is there.
+fn made(path: &str) -> Option<Made> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).ok().map(|m| Made {
+        dev: m.dev(),
+        ino: m.ino(),
+    })
+}
+
+/// Binds `path` and serves guest commands there until the process ends, one thread per command.
+/// `replace` first removes what is there (a stale socket, or an older link's: the newest link takes
+/// over); without it a path already taken fails.
+fn bind(path: &str, clients: Arc<Clients>, replace: bool) -> Result<Made> {
     use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::remove_file(path);
+    if replace {
+        let _ = std::fs::remove_file(path);
+    }
     let listener = UnixListener::bind(path).map_err(|e| Error::internal(format!("{path}: {e}")))?;
     let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    let ours =
+        made(path).ok_or_else(|| Error::internal(format!("{path}: gone right after bind")))?;
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let c = Arc::clone(&clients);
             std::thread::spawn(move || c.accept(stream));
         }
     });
-    Ok(())
+    Ok(ours)
+}
+
+/// Listens for guest commands at `path` until the process ends, one thread per command. A socket file
+/// already there (a stale one, or an older link's) is replaced. Returns the file made.
+pub fn listen(path: &str, clients: Arc<Clients>) -> Result<Made> {
+    bind(path, clients, true)
+}
+
+/// While the link runs, every `every`: when nothing is at `path` any more (another link that took it
+/// over ended, or something removed it), binds it again, so guest commands always have a link to reach.
+/// A socket another link made there is left alone. `mine` is the file this link made last.
+pub fn keep(
+    path: String,
+    clients: Arc<Clients>,
+    mine: Arc<Mutex<Option<Made>>>,
+    every: std::time::Duration,
+) {
+    std::thread::spawn(move || {
+        // Said once, not every round, while binding keeps failing the same way.
+        let mut last_warning = String::new();
+        loop {
+            std::thread::sleep(every);
+            if made(&path).is_some() {
+                continue;
+            }
+            match bind(&path, Arc::clone(&clients), false) {
+                Ok(m) => {
+                    *mine.lock().unwrap_or_else(|e| e.into_inner()) = Some(m);
+                    last_warning.clear();
+                    eprintln!("host-link: nothing listened at {path}; listening there again");
+                }
+                // Another link bound it first.
+                Err(_) if made(&path).is_some() => {}
+                Err(e) => {
+                    let w = e.to_string();
+                    if w != last_warning {
+                        eprintln!("host-link: warn: no socket for guest commands: {w}");
+                        last_warning = w;
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Removes the socket at `path` if it is the one `mine` says this link made, never one another link
+/// made after it. Returns whether it was removed.
+pub fn release(path: &str, mine: Option<Made>) -> bool {
+    mine.is_some() && made(path) == mine && std::fs::remove_file(path).is_ok()
 }
 
 fn screen_on() -> bool {
@@ -771,10 +873,18 @@ pub fn run() -> Result<i32> {
     // Guest commands (`droidc adb`): requests on a socket in /run, answers routed back by id.
     let clients = Clients::new(out.clone());
     let path = socket_path();
+    let mine = Arc::new(Mutex::new(None));
     match listen(&path, Arc::clone(&clients)) {
-        Ok(()) => link.clients = Some(clients),
-        Err(e) => eprintln!("host-link: warn: no socket for guest commands: {e}"),
+        Ok(m) => *mine.lock().unwrap_or_else(|e| e.into_inner()) = Some(m),
+        Err(e) => eprintln!("host-link: warn: no socket for guest commands yet: {e}"),
     }
+    keep(
+        path.clone(),
+        Arc::clone(&clients),
+        Arc::clone(&mine),
+        KEEP_EVERY,
+    );
+    link.clients = Some(clients);
 
     // Open and Save dialogs: a FileChooser portal backend answered by Android's picker.
     let chooser = crate::file_chooser::Chooser::new(send.clone(), crate::file_chooser::files_dir());
@@ -820,9 +930,7 @@ pub fn run() -> Result<i32> {
         }
     }
     eprintln!("host-link: the host closed the link");
-    if link.clients.is_some() {
-        let _ = std::fs::remove_file(&path);
-    }
+    release(&path, *mine.lock().unwrap_or_else(|e| e.into_inner()));
     Ok(0)
 }
 

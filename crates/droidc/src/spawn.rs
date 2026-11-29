@@ -819,7 +819,13 @@ pub fn serve_asking(
 /// `HOME`, `USER` and `LOGNAME`. `DROIDC_SPAWNER` stays: a root Flatpak runs its install triggers
 /// under the bwrap shim, which needs the spawner too.
 fn root_env() -> BTreeMap<String, String> {
-    let mut env: BTreeMap<String, String> = std::env::vars()
+    root_env_from(std::env::vars())
+}
+
+/// [`root_env`] from `vars` (tests pass their own rather than change the process's environment,
+/// which every child that another test spawns meanwhile would inherit).
+fn root_env_from(vars: impl Iterator<Item = (String, String)>) -> BTreeMap<String, String> {
+    let mut env: BTreeMap<String, String> = vars
         .filter(|(k, _)| !UNSAFE_ENV.contains(&k.as_str()))
         .collect();
     if let Some(user) = env.get("USER").cloned() {
@@ -1126,17 +1132,17 @@ mod tests {
 
     #[test]
     fn the_root_environment_drops_what_sudo_drops() {
-        std::env::set_var("LD_PRELOAD", "/x.so");
-        std::env::set_var("USER", "selkie");
-        std::env::set_var(SOCKET_ENV, "droidc-test");
-        let env = root_env();
+        let vars = [
+            ("LD_PRELOAD", "/x.so"),
+            ("USER", "selkie"),
+            (SOCKET_ENV, "droidc-test"),
+        ];
+        let env = root_env_from(vars.iter().map(|(k, v)| (k.to_string(), v.to_string())));
         assert!(!env.contains_key("LD_PRELOAD"));
         assert_eq!(env[SOCKET_ENV], "droidc-test");
         assert_eq!(env["USER"], "root");
         assert_eq!(env["SUDO_USER"], "selkie");
         assert_eq!(env["HOME"], "/root");
-        std::env::remove_var("LD_PRELOAD");
-        std::env::remove_var(SOCKET_ENV);
     }
 
     /// A server with `/bin/sh -c 'exec "$@"' --` for a launcher: it runs the command where proot would

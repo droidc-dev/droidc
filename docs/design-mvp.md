@@ -464,6 +464,14 @@ already set; once the session compositor's own `wayland-N` socket appears, droid
 `UpdateActivationEnvironment`, so D-Bus-activated apps open in the session, not on the host compositor.
 The session bus is the container's (see "One bus per container" below), shared with its terminals.
 
+Terminals get the session's display too (#169). droidc writes `$XDG_RUNTIME_DIR/droidc/session.env`
+(mode 0600, owned by the supervising pid) with `WAYLAND_DISPLAY` and the `XDG_*` desktop variables once
+the compositor's socket appears, and adds `DISPLAY` and `XAUTHORITY` once Xwayland's
+`/tmp/.X11-unix/X<n>` answers. A plain `droidc supervise -- …` (how Selkie starts a terminal) that has no
+`WAYLAND_DISPLAY` of its own takes the record's variables, but only while its Wayland socket still
+answers; `DISPLAY` and `XAUTHORITY` only while that X socket answers. The session removes the record when
+it ends, and a stale one is ignored rather than trusted.
+
 Before the compositor starts, and again when the session ends, droidc clears what dead sessions left
 (#12): `wayland-N` sockets that refuse connections and whose `.lock` nobody holds (libwayland keeps an
 exclusive `flock` on it), `/tmp/.X11-unix/X<n>` sockets that refuse connections with their
@@ -574,7 +582,13 @@ with the system bus and `droidc login1` its units expect:
   and runs `cgroups.rs`: a poller that does what the kernel would, keeping `cgroup.procs` and
   `cgroup.events` (`populated`) current and honouring `cgroup.kill`. Membership comes from the pids
   systemd appends, forks, and `INVOCATION_ID` for orphans. Without it a finished unit never ends.
-- The session bus is then `dbus.socket`/`dbus-broker` started by systemd itself, so activation works.
+- The session bus is then the image's `dbus.socket`, started by systemd itself, so activation works.
+  Its service is `dbus-daemon` whenever the image has it: `dbus-broker-launch` can't run under proot
+  (`launcher_connect` fails with `ENOENT` or `ENOMEDIUM`, droidc#173). Drop-ins in
+  `$XDG_RUNTIME_DIR/systemd/user/{dbus,dbus-broker}.service.d/` replace the broker's command, since an
+  alias in `/etc/systemd/user` outranks that directory. Once the socket is up the keeper checks that
+  a bus answers on it; if none does, `on` fails and `auto` stops `systemd --user` and runs
+  `dbus-daemon` itself, rather than leave a socket that accepts clients and never replies.
 - `auto` uses it when the image has systemd and the shim exists; `off` (default) keeps
   `dbus-daemon` and the session's own services. Not verified on Android yet: see
   [`systemd-on-proot.md`](systemd-on-proot.md).
