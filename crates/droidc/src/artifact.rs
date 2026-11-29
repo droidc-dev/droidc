@@ -1,8 +1,15 @@
 //! Offline validation of engine artifact manifests.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::error::{Error, Result};
+use sha2::{Digest, Sha256};
+
+use crate::error::{Context, Error, Result};
 use crate::registry::Manifest;
 
 pub const ENGINE_ARTIFACT_TYPE: &str = "application/vnd.droidc.engine.v1";
@@ -83,11 +90,118 @@ pub fn engine_files(m: &Manifest) -> Result<EngineManifest> {
     })
 }
 
+/// Place previously downloaded blobs from a validated engine manifest.
+pub fn place_files(engine: &EngineManifest, blobs: &Path, dest: &Path) -> Result<()> {
+    match fs::symlink_metadata(dest) {
+        Ok(_) => {
+            return Err(Error::invalid(format!(
+                "destination {} exists",
+                dest.display()
+            )))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context(dest.display()),
+    }
+
+    dest.file_name()
+        .ok_or_else(|| Error::invalid(format!("invalid destination {}", dest.display())))?;
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent).context(parent.display())?;
+
+    static NEXT_STAGING: AtomicU64 = AtomicU64::new(0);
+    let staging = loop {
+        let staging_name = format!(
+            ".droidc-artifact.partial-{}-{}",
+            std::process::id(),
+            NEXT_STAGING.fetch_add(1, Ordering::Relaxed)
+        );
+        let path = parent.join(staging_name);
+        match DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => break path,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).context(path.display()),
+        }
+    };
+
+    let result = (|| {
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o700))
+            .context(staging.display())?;
+        for file in &engine.files {
+            let hex = file.digest.strip_prefix("sha256:").ok_or_else(|| {
+                Error::invalid(format!("bad digest for {}: {}", file.title, file.digest))
+            })?;
+            let mut input = File::open(blobs.join(hex)).context(&file.title)?;
+            let mut output = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(staging.join(&file.title))
+                .context(&file.title)?;
+            let mut hasher = Sha256::new();
+            let mut size = 0u64;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = input.read(&mut buf).context(&file.title)?;
+                if n == 0 {
+                    break;
+                }
+                size = size
+                    .checked_add(n as u64)
+                    .ok_or_else(|| Error::invalid(format!("size mismatch for {}", file.title)))?;
+                if size > file.size {
+                    return Err(Error::invalid(format!("size mismatch for {}", file.title)));
+                }
+                hasher.update(&buf[..n]);
+                output.write_all(&buf[..n]).context(&file.title)?;
+            }
+            if size != file.size {
+                return Err(Error::invalid(format!("size mismatch for {}", file.title)));
+            }
+            if hex::encode(hasher.finalize()) != hex {
+                return Err(Error::invalid(format!(
+                    "digest mismatch for {}",
+                    file.title
+                )));
+            }
+            output
+                .set_permissions(fs::Permissions::from_mode(0o644))
+                .context(&file.title)?;
+        }
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o755))
+            .context(staging.display())?;
+        rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            &staging,
+            rustix::fs::CWD,
+            dest,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )
+        .map_err(std::io::Error::from)
+        .context(dest.display())?;
+        Ok(())
+    })();
+
+    if let Err(error) = result {
+        if let Err(cleanup) = fs::remove_dir_all(&staging) {
+            return Err(Error::new(
+                error.kind,
+                format!("{error}; cleanup {}: {cleanup}", staging.display()),
+            ));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::error::ErrorKind;
     use serde_json::{json, Value};
+    use tempfile::TempDir;
 
     fn fixture() -> Value {
         json!({
@@ -200,5 +314,130 @@ mod tests {
             value["annotations"][PROTOCOL] = json!(protocol);
             assert_invalid(value, PROTOCOL);
         }
+    }
+
+    fn placement_fixture() -> (TempDir, EngineManifest) {
+        let tmp = TempDir::new().unwrap();
+        let blobs = tmp.path().join("blobs");
+        fs::create_dir(&blobs).unwrap();
+        let mut value = fixture();
+        for (index, content) in [b"engine".as_slice(), b"shim"].iter().enumerate() {
+            let hex = hex::encode(Sha256::digest(content));
+            fs::write(blobs.join(&hex), content).unwrap();
+            value["layers"][index]["digest"] = json!(format!("sha256:{hex}"));
+            value["layers"][index]["size"] = json!(content.len());
+        }
+        (tmp, check(value).unwrap())
+    }
+
+    fn assert_clean_failure(tmp: &TempDir, engine: &EngineManifest, title: &str) {
+        let parent = tmp.path().join("parent");
+        let dest = parent.join("engine");
+        let err = place_files(engine, &tmp.path().join("blobs"), &dest).unwrap_err();
+        assert!(err.message.contains(title), "{}", err.message);
+        assert!(!dest.exists());
+        assert_eq!(fs::read_dir(parent).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn places_files_with_contents_and_modes() {
+        let (tmp, engine) = placement_fixture();
+        let dest = tmp.path().join("new/engine");
+        place_files(&engine, &tmp.path().join("blobs"), &dest).unwrap();
+        assert_eq!(
+            fs::metadata(&dest).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
+        for (name, content) in [
+            ("libdroidc.so", b"engine".as_slice()),
+            ("libcgshim.so", b"shim".as_slice()),
+        ] {
+            let path = dest.join(name);
+            assert_eq!(fs::read(&path).unwrap(), content);
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o7777,
+                0o644
+            );
+        }
+        assert_eq!(fs::read_dir(dest.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn missing_blob_cleans_staging() {
+        let (tmp, engine) = placement_fixture();
+        fs::remove_file(tmp.path().join("blobs").join(&engine.files[1].digest[7..])).unwrap();
+        assert_clean_failure(&tmp, &engine, "libcgshim.so");
+    }
+
+    #[test]
+    fn wrong_size_cleans_staging() {
+        for adjustment in [-1, 1] {
+            let (tmp, mut engine) = placement_fixture();
+            engine.files[1].size = engine.files[1].size.checked_add_signed(adjustment).unwrap();
+            assert_clean_failure(&tmp, &engine, "libcgshim.so");
+        }
+    }
+
+    #[test]
+    fn wrong_digest_cleans_staging() {
+        let (tmp, engine) = placement_fixture();
+        fs::write(
+            tmp.path().join("blobs").join(&engine.files[1].digest[7..]),
+            b"fake",
+        )
+        .unwrap();
+        assert_clean_failure(&tmp, &engine, "libcgshim.so");
+    }
+
+    #[test]
+    fn existing_destination_is_untouched() {
+        let (tmp, engine) = placement_fixture();
+        let dest = tmp.path().join("engine");
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("sentinel"), b"keep").unwrap();
+        assert!(place_files(&engine, &tmp.path().join("blobs"), &dest).is_err());
+        assert_eq!(fs::read(dest.join("sentinel")).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+
+        fs::remove_dir_all(&dest).unwrap();
+        std::os::unix::fs::symlink("missing", &dest).unwrap();
+        assert!(place_files(&engine, &tmp.path().join("blobs"), &dest).is_err());
+        assert_eq!(fs::read_link(dest).unwrap(), Path::new("missing"));
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn places_files_under_long_destination_name() {
+        let (tmp, engine) = placement_fixture();
+        let dest = tmp.path().join("x".repeat(255));
+        place_files(&engine, &tmp.path().join("blobs"), &dest).unwrap();
+        assert_eq!(fs::read(dest.join("libdroidc.so")).unwrap(), b"engine");
+    }
+
+    #[test]
+    fn concurrent_placements_do_not_replace_destination() {
+        let (tmp, engine) = placement_fixture();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let place = || {
+                barrier.wait();
+                place_files(
+                    &engine,
+                    &tmp.path().join("blobs"),
+                    &tmp.path().join("engine"),
+                )
+            };
+            let first = scope.spawn(place);
+            let second = scope.spawn(place);
+            assert_ne!(
+                first.join().unwrap().is_ok(),
+                second.join().unwrap().is_ok()
+            );
+        });
+        assert_eq!(
+            fs::read(tmp.path().join("engine/libdroidc.so")).unwrap(),
+            b"engine"
+        );
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
     }
 }
