@@ -400,7 +400,7 @@ host compositor (Selkie's in-app Wayland compositor, listening on `$XDG_RUNTIME_
 | --- | --- |
 | `containers.droidc.session.renderer` | `wayland`: the session compositor runs nested, as a Wayland client of the host compositor (KWin `--wayland-display`, cosmic-comp, gamescope, weston, sway, labwc...). `screencast`: it runs headless with a virtual monitor and exposes Mutter's `org.gnome.Mutter.ScreenCast`/`RemoteDesktop` D-Bus API (gnome-shell 49+, which has no nested mode); `droidc bridge` presents it. |
 | `containers.droidc.session.exec` | JSON argv of the session compositor. Placeholders: `{width}`, `{height}`, `{scale}`, `{wayland_display}`. |
-| `containers.droidc.session.services` | Optional JSON list of argv started first, in order, e.g. `[["pipewire"],["wireplumber"]]`. The services after `pipewire` start once its socket (`$XDG_RUNTIME_DIR/pipewire-0`, or `$PIPEWIRE_CORE`) answers, up to 10 s; `pipewire-pulse` is added after them when PipeWire is listed without it and the image has it. A service that exits within 5 s of starting is restarted (up to 3 times, 250 ms backoff doubling); every exit is logged with its status (#66). |
+| `containers.droidc.session.services` | Optional JSON list of argv started first, in order, e.g. `[["pipewire"],["wireplumber"]]`. The services after `pipewire` start once its socket (`$XDG_RUNTIME_DIR/pipewire-0`, or `$PIPEWIRE_CORE`) answers, up to 10 s; `pipewire-pulse` is added after them when PipeWire is listed without it and the image has it. A service that fails (a non-zero status or a signal) within 5 s of starting is restarted (up to 3 times, 250 ms backoff doubling); every exit is logged with its status (#66). |
 
 For example, in a Containerfile:
 
@@ -522,6 +522,17 @@ kept three to six cores busy on a Galaxy Tab S11. droidc does this once per exte
 `$XDG_STATE_HOME/droidc/software-render-disabled`: an extension turned back on in Extensions stays on,
 and a session with a GPU takes back what droidc turned off. The value is read back before it counts
 (`gsettings` exits 0 when dconf could not save). The image is not changed.
+
+Settings daemons (#68): a `gnome-shell` session has no `gnome-session`, and the image's
+`org.gnome.SettingsDaemon.*.target` units require `gnome-session-initialized.target`, so systemd won't
+start them. The daemons themselves only try to register with `org.gnome.SessionManager` and carry on
+when that fails, so droidc starts the binaries (from each unit's `ExecStart=`, else `gsd-<plugin>` in
+`/usr/libexec`, `/usr/lib/gnome-settings-daemon` or `/usr/lib`) as watched session services:
+A11ySettings, Color (night light), Datetime, Housekeeping, Keyboard, MediaKeys and Sound once the
+shell's Wayland display is up, and XSettings (X11 apps' theme, fonts and scale) once its X display
+answers. Left out: Power (Android owns suspend and the screen), ScreensaverProxy (it only forwards to
+the session manager), and Sharing, Wacom, Smartcard, UsbProtection, PrintNotifications, Rfkill and Wwan.
+A daemon whose bus name already has an owner is left alone.
 
 ## `supervise`
 
@@ -706,3 +717,12 @@ the system installation, and the helper asks polkit first.
 `os-release`, `/etc/localtime`, `/etc/locale.conf`, `/etc/vconsole.conf`), and writes the same files
 when asked. Android owns the clock, the time zone and the running hostname, so those setters are
 refused. Each name it finds already owned (a guest with its own systemd) is left alone.
+
+`droidc session-manager` (`session_manager.rs`) answers `org.gnome.SessionManager` on the session bus
+in a `gnome-shell` session, which has no `gnome-session` (#68). It is started before the shell as a
+watched session service. `Inhibit`/`Uninhibit` keep inhibitors (with `Inhibitor` objects for the
+shell's log-out dialog) and publish their flags as `InhibitedActions`, which host-link turns into
+`keep-awake`; an inhibitor goes when its caller leaves the bus. `Setenv` (Mutter's `DISPLAY`) updates the
+bus's activation environment and the user manager's. `RegisterClient` hands out a path and nothing more.
+`Logout` ends the session: the stand-in exits 64 and the supervisor stops the session with status 0.
+`Shutdown` and `Reboot` are refused, and `CanShutdown` is false. A real gnome-session keeps the name.
