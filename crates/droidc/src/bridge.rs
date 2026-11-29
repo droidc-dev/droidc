@@ -76,6 +76,8 @@ pub fn virtual_size(width: u32, height: u32) -> (u32, u32) {
 const CHECK_EVERY: Duration = Duration::from_secs(2);
 /// Re-recording more often than this many times a minute ends the bridge instead.
 const MAX_RESTARTS_PER_MINUTE: usize = 5;
+/// How long after Mutter's monitors change the bridge reports what the stream did meanwhile.
+const REPORT_AFTER_CHANGE: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone)]
 pub struct Opts {
@@ -715,6 +717,11 @@ fn present(opts: &Opts, remote: Arc<Remote>) -> Result<i32> {
     // Quick re-checks after a monitor change: Mutter may drop the stream a moment later.
     let mut quick_checks = 0u32;
     let mut restarts: Vec<Instant> = Vec::new();
+    // Frames taken from the capture, and the counts when the monitors last changed, so the log
+    // shows whether a stalled picture is Mutter not sending frames or the compositor not
+    // showing them.
+    let mut taken: u64 = 0;
+    let mut since_change: Option<(Instant, u64, u64)> = None;
     let code = loop {
         queue.dispatch_pending(&mut st).map_err(wl_err)?;
         if st.closed {
@@ -723,6 +730,19 @@ fn present(opts: &Opts, remote: Arc<Remote>) -> Result<i32> {
         if changed.swap(false, Ordering::SeqCst) {
             quick_checks = 4;
             next_check = Instant::now() + Duration::from_millis(250);
+            since_change = Some((Instant::now(), taken, st.commits));
+        }
+        if let Some((at, t0, c0)) = since_change {
+            if at.elapsed() >= REPORT_AFTER_CHANGE {
+                since_change = None;
+                eprintln!(
+                    "bridge: Mutter's monitors changed; in the {}s after, {} frame(s) came from the stream and {} were shown{}",
+                    at.elapsed().as_secs(),
+                    taken - t0,
+                    st.commits - c0,
+                    st.waiting_note(),
+                );
+            }
         }
         if let Some((nw, nh)) = st.resize.take() {
             eprintln!(
@@ -804,6 +824,7 @@ fn present(opts: &Opts, remote: Arc<Remote>) -> Result<i32> {
             }
         }
         if let Some(frame) = frame {
+            taken += 1;
             if !st.present(&qh, &frame) {
                 // No free buffer or the last frame isn't shown yet: keep it for the next wakeup.
                 cap.frames.lock().unwrap().latest.get_or_insert(frame);
@@ -904,6 +925,8 @@ struct State {
     toplevel: Option<xdg_toplevel::XdgToplevel>,
     configured: bool,
     frame_pending: bool,
+    /// Frames committed to the host compositor.
+    commits: u64,
     bufs: Vec<Buf>,
     mem: Option<(OwnedFd, *mut u8, usize)>,
     pointer: (f64, f64),
@@ -929,6 +952,7 @@ impl State {
             toplevel: None,
             configured: false,
             frame_pending: false,
+            commits: 0,
             bufs: Vec::new(),
             mem: None,
             pointer: (0.0, 0.0),
@@ -1048,7 +1072,24 @@ impl State {
         s.commit();
         self.bufs[i].busy = true;
         self.frame_pending = true;
+        self.commits += 1;
         true
+    }
+
+    /// What the window is waiting on from the host compositor, for the log.
+    fn waiting_note(&self) -> String {
+        let busy = self.bufs.iter().filter(|b| b.busy).count();
+        match (self.configured, self.frame_pending, busy) {
+            (false, ..) => " (the window is not configured yet)".into(),
+            (true, true, _) => format!(
+                " (waiting for the compositor's frame callback; {busy} of {} buffers held)",
+                self.bufs.len()
+            ),
+            (true, false, b) if b == self.bufs.len() => {
+                " (the compositor holds every buffer)".into()
+            }
+            _ => String::new(),
+        }
     }
 
     fn stream(&self) -> &str {
