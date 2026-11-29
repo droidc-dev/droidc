@@ -1173,6 +1173,18 @@ pub(crate) fn start_user_services(
                         svc.stop();
                         return Err(Error::internal(why));
                     }
+                    if dbus_daemon_bin().is_none() {
+                        // Nothing to fall back to: start_bus would try dbus-broker-launch again, the
+                        // very thing that failed. Keep systemd --user and its socket, as before the
+                        // check, so the session still starts (#194).
+                        eprintln!(
+                            "warn: {why}; the image has no dbus-daemon to use instead, so the bus \
+                             there may not answer"
+                        );
+                        svc.bus = format!("unix:path={}", bus.display());
+                        std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &svc.bus);
+                        return Ok(svc);
+                    }
                     eprintln!("warn: {why}; stopping systemd --user and using dbus-daemon");
                     if let Some(o) = svc.owner.take() {
                         // stop_all reaps it.
@@ -1207,7 +1219,8 @@ pub(crate) fn start_user_services(
             Err(_) => {
                 svc.stop();
                 return Err(Error::not_found(
-                    "no session bus: the image has neither dbus-daemon nor dbus-broker-launch",
+                    "no session bus: the image has no dbus-daemon or dbus-broker-launch, or neither started \
+                     (see the warnings above)",
                 ));
             }
         }

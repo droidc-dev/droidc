@@ -588,7 +588,9 @@ with the system bus and `droidc login1` its units expect:
   `$XDG_RUNTIME_DIR/systemd/user/{dbus,dbus-broker}.service.d/` replace the broker's command, since an
   alias in `/etc/systemd/user` outranks that directory. Once the socket is up the keeper checks that
   a bus answers on it; if none does, `on` fails and `auto` stops `systemd --user` and runs
-  `dbus-daemon` itself, rather than leave a socket that accepts clients and never replies.
+  `dbus-daemon` itself, rather than leave a socket that accepts clients and never replies. An image
+  with no `dbus-daemon` (CentOS Stream 10 ships only `dbus-broker`) has nothing to fall back to, so
+  `auto` keeps `systemd --user` and its socket and warns (droidc#194).
 - `auto` uses it when the image has systemd and the shim exists; `off` (default) keeps
   `dbus-daemon` and the session's own services. Not verified on Android yet: see
   [`systemd-on-proot.md`](systemd-on-proot.md).
