@@ -2408,10 +2408,8 @@ mod tests {
             supervise_with(&["sh".into(), "-c".into(), "exit 9".into()], &opts).unwrap(),
             9
         );
-        std::env::remove_var("DROIDC_BRIDGE");
-        std::env::remove_var("DROIDC_LOGIN1");
-        std::env::remove_var("DROIDC_POLKIT");
-        std::env::remove_var("DROIDC_SYSTEM_SETTINGS");
+        // The stand-in stubs stay for the next block: the real ones would run this test binary, and
+        // killing it at the session's end can cut its coverage profile short.
 
         // The session's display is recorded for terminals once its own sockets answer, then removed.
         {
@@ -2485,6 +2483,10 @@ mod tests {
             let _ = fs::remove_file(run.join("wayland-1"));
             std::env::set_var("WAYLAND_DISPLAY", "wayland-0");
         }
+        std::env::remove_var("DROIDC_BRIDGE");
+        std::env::remove_var("DROIDC_LOGIN1");
+        std::env::remove_var("DROIDC_POLKIT");
+        std::env::remove_var("DROIDC_SYSTEM_SETTINGS");
 
         // --session without a configured session is not-found
         let empty = tempfile::tempdir().unwrap();
