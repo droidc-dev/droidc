@@ -92,13 +92,13 @@ pub struct DependencyGraph {
 }
 
 impl DependencyGraph {
-    /// Loads the `default.target` graph from the given search path.
+    /// Loads the system manager's `default.target` graph from the given search path.
     pub fn load_default_target(loader: &Loader) -> DependencyGraph {
         let root = UnitName::parse("default.target").expect("default.target is a valid unit name");
         DependencyGraph::load(loader, &root)
     }
 
-    /// Loads the dependency graph rooted at `root`.
+    /// Loads the system manager's dependency graph rooted at `root`.
     pub fn load(loader: &Loader, root: &UnitName) -> DependencyGraph {
         Self::load_with_scope(loader, root, Scope::System)
     }
@@ -252,7 +252,11 @@ impl<'a> GraphBuilder<'a> {
                 DependencyKind::Requisite | DependencyKind::OnFailure | DependencyKind::OnSuccess
             )
         {
-            self.units.entry(to.clone()).or_insert(loaded);
+            if kind.starts_unit() && !self.queued.contains(&to) {
+                self.units.insert(to.clone(), loaded);
+            } else {
+                self.units.entry(to.clone()).or_insert(loaded);
+            }
         }
         if kind.starts_unit() && self.queued.insert(to.clone()) {
             self.queue.push_back(to.clone());
@@ -270,6 +274,8 @@ impl<'a> GraphBuilder<'a> {
             if self.scope == Scope::System {
                 self.add_dependency(unit, DependencyKind::Requires, "sysinit.target", true);
                 self.add_dependency(unit, DependencyKind::After, "sysinit.target", true);
+            } else {
+                self.add_dependency(unit, DependencyKind::Requires, "basic.target", true);
             }
             self.add_dependency(unit, DependencyKind::After, "basic.target", true);
         }
@@ -565,11 +571,44 @@ mod tests {
         t.write("units/user.service", "[Unit]\n");
         let graph = DependencyGraph::load_with_scope(&loader, &name("user.service"), Scope::User);
         assert!(graph.unit(&name("sysinit.target")).is_none());
+        assert!(graph.unit(&name("basic.target")).is_some());
+        assert!(graph.dependencies().contains(&Dependency {
+            from: name("user.service"),
+            to: name("basic.target"),
+            kind: DependencyKind::Requires,
+            implicit: true,
+        }));
         assert!(graph.dependencies().contains(&Dependency {
             from: name("user.service"),
             to: name("basic.target"),
             kind: DependencyKind::After,
             implicit: true,
+        }));
+    }
+
+    #[test]
+    fn start_alias_loads_its_dropins_after_handler_reference() {
+        let (t, loader) = setup();
+        t.write(
+            "units/default.target",
+            "[Unit]\nDefaultDependencies=no\nOnFailure=real.service\nWants=other.service\n",
+        );
+        t.write(
+            "units/other.service",
+            "[Unit]\nDefaultDependencies=no\nWants=alias.service\n",
+        );
+        t.write("units/real.service", "[Unit]\nDefaultDependencies=no\n");
+        t.link("units/alias.service", t.path().join("units/real.service"));
+        t.write(
+            "units/alias.service.d/extra.conf",
+            "[Unit]\nWants=extra.service\n",
+        );
+        let graph = DependencyGraph::load_default_target(&loader);
+        assert!(graph.dependencies().contains(&Dependency {
+            from: name("real.service"),
+            to: name("extra.service"),
+            kind: DependencyKind::Wants,
+            implicit: false,
         }));
     }
 }
