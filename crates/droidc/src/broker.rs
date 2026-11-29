@@ -547,7 +547,21 @@ pub(crate) fn start(
     let conn = match controller_connection(ours) {
         Ok(c) => c,
         Err(e) => {
-            let st = child.try_wait().ok().flatten();
+            // The controller socket can close before the child's exit status is available.
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let st = loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => break Some(st),
+                    Ok(None) => {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break None;
+                        }
+                        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                    }
+                    Err(_) => break None,
+                }
+            };
             let why = match st {
                 Some(st) => format!("{} exited with {st}", bin.display()),
                 None => format!("connecting to {}: {e}", bin.display()),
@@ -763,6 +777,24 @@ mod tests {
         let sock = d.path().join("bus");
         let e = start(&sock, &bad, Scope::Session, Vec::new()).unwrap_err();
         assert!(e.to_string().contains("exited with"), "{e}");
+        assert!(!sock.exists());
+    }
+
+    #[test]
+    fn a_broker_that_closes_its_controller_before_exiting_reports_its_status() {
+        let d = tempfile::tempdir().unwrap();
+        let bad = d.path().join("bad");
+        // Bash's named descriptor syntax can close the inherited fd even if it is above 9.
+        fs::write(
+            &bad,
+            "#!/bin/bash\nfd=$2\nexec {fd}>&- || exit 2\nsleep 0.2\nexit 42\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&bad, fs::Permissions::from_mode(0o755)).unwrap();
+        let sock = d.path().join("bus");
+        let e = start(&sock, &bad, Scope::Session, Vec::new()).unwrap_err();
+        assert!(e.to_string().contains("exited with exit status: 42"), "{e}");
         assert!(!sock.exists());
     }
 }
