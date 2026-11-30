@@ -13,12 +13,14 @@
 //! - [`name`]: unit names, templates, instances and `systemd-escape` rules.
 //! - [`paths`]: the unit search path for the system and user instances, with droidc's own units.
 //! - [`loader`]: finding a unit's fragment, aliases, masks, drop-ins and `.wants/` directories.
+//! - [`graph`]: the transitive start dependencies and ordering edges of a target.
 //! - [`specifier`]: `%n`, `%i` and the other specifiers.
 //! - [`condition`]: `Condition*=` and `Assert*=`.
 //! - [`options`]: which settings the stand-in honours, and a notice for every one it doesn't.
 //! - [`tmpfiles`]: which `tmpfiles.d(5)` files apply, merged for the image's own `systemd-tmpfiles`.
 
 pub mod condition;
+pub mod graph;
 pub mod loader;
 pub mod name;
 pub mod options;
@@ -27,6 +29,7 @@ pub mod specifier;
 pub mod syntax;
 pub mod tmpfiles;
 
+pub use graph::{Dependency, DependencyGraph, DependencyKind, GraphWarning};
 pub use loader::{LoadState, LoadedUnit, Loader};
 pub use name::{UnitName, UnitType};
 pub use options::Notice;
