@@ -223,7 +223,7 @@ impl Asker {
         use std::sync::atomic::Ordering;
         for line in input.lines().map_while(std::result::Result::ok) {
             let Ok(host) = serde_json::from_str::<HostLine>(&line) else {
-                eprintln!("warn: spawn-server: not an answer: {line:?}");
+                diagnostic(format_args!("warn: spawn-server: not an answer: {line:?}"));
                 continue;
             };
             if host.forget {
@@ -495,20 +495,24 @@ fn reply(sock: &UnixStream, msg: &Message) {
 
 fn debug(message: std::fmt::Arguments<'_>) {
     if std::env::var_os(DEBUG_ENV).is_some_and(|v| !v.is_empty() && v != "0") {
-        // A host that stops draining stderr must not stop the accept loop or a reply.
-        static LOG: std::sync::OnceLock<std::sync::mpsc::SyncSender<String>> =
-            std::sync::OnceLock::new();
-        let log = LOG.get_or_init(|| {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<String>(64);
-            std::thread::spawn(move || {
-                for line in rx {
-                    eprintln!("{line}");
-                }
-            });
-            tx
-        });
-        let _ = log.try_send(format!("debug: spawn-server: {message}"));
+        diagnostic(format_args!("debug: spawn-server: {message}"));
     }
+}
+
+fn diagnostic(message: std::fmt::Arguments<'_>) {
+    // A host that stops draining stderr must not stop the accept loop or a reply.
+    static LOG: std::sync::OnceLock<std::sync::mpsc::SyncSender<String>> =
+        std::sync::OnceLock::new();
+    let log = LOG.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(64);
+        std::thread::spawn(move || {
+            for line in rx {
+                eprintln!("{line}");
+            }
+        });
+        tx
+    });
+    let _ = log.try_send(message.to_string());
 }
 
 /// The command to run for a request: the host's launcher, then the working directory, then the
@@ -620,11 +624,11 @@ fn sandbox_argv(
         }
         (false, None) => {
             let names: Vec<&str> = loader.keys().map(String::as_str).collect();
-            eprintln!(
+            diagnostic(format_args!(
                 "droidc spawn-server: bwrap: no guest droidc in the launcher to set {} in the \
                  sandbox; started without them",
                 names.join(", ")
-            );
+            ));
             argv.extend(req.argv.iter().cloned());
         }
     }
@@ -664,7 +668,10 @@ fn run_request(
             }
             let (argv, env, staging) = sandbox_argv(launcher, req, sb)?;
             // The spawner's own log: what a sandbox was started as, for when it fails.
-            eprintln!("droidc spawn-server: bwrap: {}", argv.join(" "));
+            diagnostic(format_args!(
+                "droidc spawn-server: bwrap: {}",
+                argv.join(" ")
+            ));
             (argv, Some(env), Some(staging))
         }
     };
@@ -786,19 +793,19 @@ pub fn serve_asking(
     let listener = UnixListener::from(sock);
     let allow = allow_uid.unwrap_or_else(|| rustix::process::getuid().as_raw());
     let launcher = &resolve_launcher(launcher);
-    eprintln!(
+    diagnostic(format_args!(
         "droidc spawn-server: listening on @{name} for uid {allow}{}",
         if asker.is_some() {
             ", asking first"
         } else {
             ""
         }
-    );
+    ));
     for conn in listener.incoming() {
         let conn = match conn {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("warn: accept: {e}");
+                diagnostic(format_args!("warn: accept: {e}"));
                 continue;
             }
         };
@@ -811,7 +818,7 @@ pub fn serve_asking(
         std::thread::spawn(move || {
             if let Some(uid) = peer_uid(&conn) {
                 if uid != allow {
-                    eprintln!("warn: refused a request from uid {uid}");
+                    diagnostic(format_args!("warn: refused a request from uid {uid}"));
                     reply(
                         &conn,
                         &Message::Failed {
@@ -832,7 +839,7 @@ pub fn serve_asking(
             let (line, fds) = match recv_with_fds(&conn) {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!("warn: {e}");
+                    diagnostic(format_args!("warn: {e}"));
                     reply(
                         &conn,
                         &Message::Failed {
@@ -857,14 +864,14 @@ pub fn serve_asking(
                 run_request(&launcher, &conn, &req, &fds)
             });
             if let Some(why) = refused {
-                eprintln!("droidc spawn-server: not run: {why}");
+                diagnostic(format_args!("droidc spawn-server: not run: {why}"));
                 reply(&conn, &Message::Refused { refused: why });
                 return;
             }
             match done {
                 Ok(status) => reply(&conn, &Message::Done { status }),
                 Err(e) => {
-                    eprintln!("warn: {e}");
+                    diagnostic(format_args!("warn: {e}"));
                     reply(
                         &conn,
                         &Message::Failed {
@@ -1232,6 +1239,26 @@ mod tests {
             for _ in 0..100 {
                 debug(format_args!("{line}"));
             }
+            // Exercise the sandbox launch diagnostic too, not just debug's enqueue path.
+            let (server, _client) = UnixStream::pair().unwrap();
+            let null = std::fs::File::open("/dev/null").unwrap();
+            let fds: Vec<OwnedFd> = (0..3).map(|_| null.try_clone().unwrap().into()).collect();
+            let mut sandbox = req(&["true"]);
+            sandbox.sandbox = Some(crate::bwrap::Sandbox {
+                ops: vec![],
+                fds: vec![],
+                root: false,
+            });
+            assert_eq!(
+                run_request(
+                    &["/bin/true".into(), "-r".into(), "/".into()],
+                    &server,
+                    &sandbox,
+                    &fds,
+                )
+                .unwrap(),
+                0
+            );
         }
         let result = request("spawn", &request_data, &[], |_| {
             if let Some(path) = std::env::var_os("DROIDC_SPAWN_TEST_STARTED") {
