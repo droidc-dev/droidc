@@ -7,7 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::loader::{LoadState, LoadedUnit, Loader};
-use crate::name::UnitName;
+use crate::name::{UnitName, UnitType};
+use crate::paths::Scope;
+use crate::specifier::{self, SpecContext};
 
 /// A relationship declared by a unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -17,6 +19,12 @@ pub enum DependencyKind {
     Requisite,
     BindsTo,
     Upholds,
+    PartOf,
+    Conflicts,
+    OnFailure,
+    OnSuccess,
+    PropagatesReloadTo,
+    ReloadPropagatedFrom,
     After,
     Before,
 }
@@ -29,6 +37,12 @@ impl DependencyKind {
             DependencyKind::Requisite => "Requisite",
             DependencyKind::BindsTo => "BindsTo",
             DependencyKind::Upholds => "Upholds",
+            DependencyKind::PartOf => "PartOf",
+            DependencyKind::Conflicts => "Conflicts",
+            DependencyKind::OnFailure => "OnFailure",
+            DependencyKind::OnSuccess => "OnSuccess",
+            DependencyKind::PropagatesReloadTo => "PropagatesReloadTo",
+            DependencyKind::ReloadPropagatedFrom => "ReloadPropagatedFrom",
             DependencyKind::After => "After",
             DependencyKind::Before => "Before",
         }
@@ -51,6 +65,8 @@ pub struct Dependency {
     pub from: UnitName,
     pub to: UnitName,
     pub kind: DependencyKind,
+    /// True for relationships added by the manager rather than declared by the unit.
+    pub implicit: bool,
 }
 
 /// A malformed dependency reference ignored while building a graph.
@@ -76,128 +92,20 @@ pub struct DependencyGraph {
 }
 
 impl DependencyGraph {
-    /// Loads the `default.target` graph from the given search path.
+    /// Loads the system manager's `default.target` graph from the given search path.
     pub fn load_default_target(loader: &Loader) -> DependencyGraph {
         let root = UnitName::parse("default.target").expect("default.target is a valid unit name");
         DependencyGraph::load(loader, &root)
     }
 
-    /// Loads the dependency graph rooted at `root`.
+    /// Loads the system manager's dependency graph rooted at `root`.
     pub fn load(loader: &Loader, root: &UnitName) -> DependencyGraph {
-        let first = loader.load(root);
-        let root = first.id.clone();
-        let mut units = BTreeMap::new();
-        let mut queue = VecDeque::new();
-        let mut queued = BTreeSet::new();
-        let mut expanded = BTreeSet::new();
-        let mut dependencies = BTreeSet::new();
-        let mut warnings = Vec::new();
-        units.insert(root.clone(), first);
-        queue.push_back(root.clone());
-        queued.insert(root.clone());
+        Self::load_with_scope(loader, root, Scope::System)
+    }
 
-        while let Some(name) = queue.pop_front() {
-            if !expanded.insert(name.clone()) {
-                continue;
-            }
-            let Some(unit) = units.get(&name).cloned() else {
-                continue;
-            };
-            if unit.state != LoadState::Loaded {
-                continue;
-            }
-
-            for kind in [
-                DependencyKind::Wants,
-                DependencyKind::Requires,
-                DependencyKind::Requisite,
-                DependencyKind::BindsTo,
-                DependencyKind::Upholds,
-            ] {
-                for assignment in unit.list("Unit", kind.key()) {
-                    let Some(names) = crate::syntax::split_words(&assignment.value) else {
-                        warnings.push(GraphWarning {
-                            unit: unit.id.clone(),
-                            key: kind.key().to_string(),
-                            value: assignment.value.clone(),
-                            message: "unterminated quoted dependency list".into(),
-                        });
-                        continue;
-                    };
-                    for value in names {
-                        add_start_dependency(
-                            loader,
-                            &unit,
-                            kind,
-                            &value,
-                            &mut units,
-                            &mut queue,
-                            &mut queued,
-                            &mut dependencies,
-                            &mut warnings,
-                        );
-                    }
-                }
-            }
-
-            for (kind, names) in [
-                (DependencyKind::Wants, unit.wants_dir.as_slice()),
-                (DependencyKind::Requires, unit.requires_dir.as_slice()),
-                (DependencyKind::Upholds, unit.upholds_dir.as_slice()),
-            ] {
-                for dependency in names {
-                    add_start_dependency(
-                        loader,
-                        &unit,
-                        kind,
-                        &dependency.to_string(),
-                        &mut units,
-                        &mut queue,
-                        &mut queued,
-                        &mut dependencies,
-                        &mut warnings,
-                    );
-                }
-            }
-
-            for kind in [DependencyKind::After, DependencyKind::Before] {
-                for assignment in unit.list("Unit", kind.key()) {
-                    let Some(names) = crate::syntax::split_words(&assignment.value) else {
-                        warnings.push(GraphWarning {
-                            unit: unit.id.clone(),
-                            key: kind.key().to_string(),
-                            value: assignment.value.clone(),
-                            message: "unterminated quoted ordering list".into(),
-                        });
-                        continue;
-                    };
-                    for value in names {
-                        match UnitName::parse(&value) {
-                            Ok(to) => {
-                                dependencies.insert(Dependency {
-                                    from: unit.id.clone(),
-                                    to,
-                                    kind,
-                                });
-                            }
-                            Err(error) => warnings.push(GraphWarning {
-                                unit: unit.id.clone(),
-                                key: kind.key().to_string(),
-                                value,
-                                message: error.to_string(),
-                            }),
-                        }
-                    }
-                }
-            }
-        }
-
-        DependencyGraph {
-            root,
-            units,
-            dependencies: dependencies.into_iter().collect(),
-            warnings,
-        }
+    /// Loads a graph for the given manager scope.
+    pub fn load_with_scope(loader: &Loader, root: &UnitName, scope: Scope) -> DependencyGraph {
+        GraphBuilder::new(loader, root, scope).finish()
     }
 
     pub fn root(&self) -> &UnitName {
@@ -221,43 +129,175 @@ impl DependencyGraph {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn add_start_dependency(
-    loader: &Loader,
-    from: &LoadedUnit,
-    kind: DependencyKind,
-    value: &str,
-    units: &mut BTreeMap<UnitName, LoadedUnit>,
-    queue: &mut VecDeque<UnitName>,
-    queued: &mut BTreeSet<UnitName>,
-    dependencies: &mut BTreeSet<Dependency>,
-    warnings: &mut Vec<GraphWarning>,
-) {
-    let requested = match UnitName::parse(value) {
-        Ok(name) => name,
-        Err(error) => {
-            warnings.push(GraphWarning {
-                unit: from.id.clone(),
-                key: kind.key().to_string(),
-                value: value.to_string(),
-                message: error.to_string(),
-            });
+struct GraphBuilder<'a> {
+    loader: &'a Loader,
+    scope: Scope,
+    root: UnitName,
+    units: BTreeMap<UnitName, LoadedUnit>,
+    queue: VecDeque<UnitName>,
+    queued: BTreeSet<UnitName>,
+    dependencies: BTreeSet<Dependency>,
+    warnings: Vec<GraphWarning>,
+}
+
+impl<'a> GraphBuilder<'a> {
+    fn new(loader: &'a Loader, root: &UnitName, scope: Scope) -> Self {
+        let first = loader.load(root);
+        let root = first.id.clone();
+        Self {
+            loader,
+            scope,
+            units: BTreeMap::from([(root.clone(), first)]),
+            queue: VecDeque::from([root.clone()]),
+            queued: BTreeSet::from([root.clone()]),
+            root,
+            dependencies: BTreeSet::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    fn finish(mut self) -> DependencyGraph {
+        while let Some(name) = self.queue.pop_front() {
+            let unit = self.units[&name].clone();
+            if unit.state != LoadState::Loaded {
+                continue;
+            }
+            let mut context = SpecContext::for_unit(unit.id.clone(), self.scope);
+            context.fragment = unit.fragment.clone();
+            for kind in [
+                DependencyKind::Wants,
+                DependencyKind::Requires,
+                DependencyKind::Requisite,
+                DependencyKind::BindsTo,
+                DependencyKind::Upholds,
+                DependencyKind::PartOf,
+                DependencyKind::Conflicts,
+                DependencyKind::OnFailure,
+                DependencyKind::OnSuccess,
+                DependencyKind::PropagatesReloadTo,
+                DependencyKind::ReloadPropagatedFrom,
+                DependencyKind::After,
+                DependencyKind::Before,
+            ] {
+                for assignment in unit.list("Unit", kind.key()) {
+                    let Some(words) = crate::syntax::split_words(&assignment.value) else {
+                        self.warn(
+                            &unit,
+                            kind,
+                            &assignment.value,
+                            "unterminated quoted dependency list",
+                        );
+                        continue;
+                    };
+                    for word in words {
+                        match specifier::expand(&word, &context) {
+                            Ok(value) => self.add_dependency(&unit, kind, &value, false),
+                            Err(error) => self.warn(&unit, kind, &word, &error.to_string()),
+                        }
+                    }
+                }
+            }
+            for (kind, names) in [
+                (DependencyKind::Wants, &unit.wants_dir),
+                (DependencyKind::Requires, &unit.requires_dir),
+                (DependencyKind::Upholds, &unit.upholds_dir),
+            ] {
+                for dependency in names {
+                    self.add_dependency(&unit, kind, &dependency.to_string(), false);
+                }
+            }
+            if unit.bool("Unit", "DefaultDependencies").unwrap_or(true) {
+                self.add_defaults(&unit);
+            }
+        }
+        DependencyGraph {
+            root: self.root,
+            units: self.units,
+            dependencies: self.dependencies.into_iter().collect(),
+            warnings: self.warnings,
+        }
+    }
+
+    fn warn(&mut self, from: &LoadedUnit, kind: DependencyKind, value: &str, message: &str) {
+        self.warnings.push(GraphWarning {
+            unit: from.id.clone(),
+            key: kind.key().to_string(),
+            value: value.to_string(),
+            message: message.to_string(),
+        });
+    }
+
+    fn add_dependency(
+        &mut self,
+        from: &LoadedUnit,
+        kind: DependencyKind,
+        value: &str,
+        implicit: bool,
+    ) {
+        let requested = match UnitName::parse(value) {
+            Ok(name) => name,
+            Err(error) => {
+                self.warn(from, kind, value, &error.to_string());
+                return;
+            }
+        };
+        let loaded = self.loader.load(&requested);
+        let to = loaded.id.clone();
+        if implicit && to == from.id {
             return;
         }
-    };
-    let loaded = loader.load(&requested);
-    let to = loaded.id.clone();
-    if !units.contains_key(&to) {
-        units.insert(to.clone(), loaded);
+        if kind.starts_unit()
+            || matches!(
+                kind,
+                DependencyKind::Requisite | DependencyKind::OnFailure | DependencyKind::OnSuccess
+            )
+        {
+            if kind.starts_unit() && !self.queued.contains(&to) {
+                self.units.insert(to.clone(), loaded);
+            } else {
+                self.units.entry(to.clone()).or_insert(loaded);
+            }
+        }
+        if kind.starts_unit() && self.queued.insert(to.clone()) {
+            self.queue.push_back(to.clone());
+        }
+        self.dependencies.insert(Dependency {
+            from: from.id.clone(),
+            to,
+            kind,
+            implicit,
+        });
     }
-    if kind.starts_unit() && queued.insert(to.clone()) {
-        queue.push_back(to.clone());
+
+    fn add_defaults(&mut self, unit: &LoadedUnit) {
+        if unit.id.ty() == UnitType::Service {
+            if self.scope == Scope::System {
+                self.add_dependency(unit, DependencyKind::Requires, "sysinit.target", true);
+                self.add_dependency(unit, DependencyKind::After, "sysinit.target", true);
+            } else {
+                self.add_dependency(unit, DependencyKind::Requires, "basic.target", true);
+            }
+            self.add_dependency(unit, DependencyKind::After, "basic.target", true);
+        }
+        if matches!(unit.id.ty(), UnitType::Service | UnitType::Target) {
+            self.add_dependency(unit, DependencyKind::Conflicts, "shutdown.target", true);
+            self.add_dependency(unit, DependencyKind::Before, "shutdown.target", true);
+        }
+        if unit.id.ty() == UnitType::Target {
+            let names: Vec<_> = self
+                .dependencies
+                .iter()
+                .filter(|edge| {
+                    edge.from == unit.id
+                        && matches!(edge.kind, DependencyKind::Wants | DependencyKind::Requires)
+                })
+                .map(|edge| edge.to.to_string())
+                .collect();
+            for name in names {
+                self.add_dependency(unit, DependencyKind::After, &name, true);
+            }
+        }
     }
-    dependencies.insert(Dependency {
-        from: from.id.clone(),
-        to,
-        kind,
-    });
 }
 
 #[cfg(test)]
@@ -297,28 +337,32 @@ mod tests {
         let graph = DependencyGraph::load_default_target(&loader);
 
         assert_eq!(graph.root(), &name("default.target"));
-        assert_eq!(graph.units().len(), 5);
+        assert_eq!(graph.units().len(), 6);
         assert!(graph.unit(&name("network.target")).is_none());
         assert!(graph.unit(&name("not-started.service")).is_none());
         assert!(graph.dependencies().contains(&Dependency {
             from: name("default.target"),
             to: name("base.service"),
             kind: DependencyKind::Requires,
+            implicit: false,
         }));
         assert!(graph.dependencies().contains(&Dependency {
             from: name("default.target"),
             to: name("already.service"),
             kind: DependencyKind::Requisite,
+            implicit: false,
         }));
         assert!(graph.dependencies().contains(&Dependency {
             from: name("default.target"),
             to: name("network.target"),
             kind: DependencyKind::After,
+            implicit: false,
         }));
         assert!(graph.dependencies().contains(&Dependency {
             from: name("base.service"),
             to: name("helper.service"),
             kind: DependencyKind::Wants,
+            implicit: false,
         }));
     }
 
@@ -343,7 +387,7 @@ mod tests {
 
         let graph = DependencyGraph::load(&loader, &name("default.target"));
 
-        assert_eq!(graph.units().len(), 5);
+        assert_eq!(graph.units().len(), 6);
         assert_eq!(
             graph.unit(&name("masked.service")).unwrap().state,
             LoadState::Masked
@@ -369,12 +413,202 @@ mod tests {
         let (t, loader) = setup();
         t.write(
             "units/default.target",
-            "[Unit]\nWants=bad.service*\nAfter=bad\n",
+            "[Unit]\nWants=bad.service*\nAfter=bad\nBefore=\"unterminated\n",
         );
 
         let graph = DependencyGraph::load_default_target(&loader);
 
-        assert_eq!(graph.warnings().len(), 2);
-        assert_eq!(graph.warnings()[0].unit, name("default.target"));
+        assert_eq!(
+            graph.warnings(),
+            &[
+                GraphWarning {
+                    unit: name("default.target"),
+                    key: "Wants".into(),
+                    value: "bad.service*".into(),
+                    message: "unknown unit type 'service*'".into(),
+                },
+                GraphWarning {
+                    unit: name("default.target"),
+                    key: "After".into(),
+                    value: "bad".into(),
+                    message: "unit name has no type suffix".into(),
+                },
+                GraphWarning {
+                    unit: name("default.target"),
+                    key: "Before".into(),
+                    value: "\"unterminated".into(),
+                    message: "unterminated quoted dependency list".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn records_lifecycle_relationships_without_starting_their_units() {
+        let (t, loader) = setup();
+        t.write("units/default.target", "[Unit]\nDefaultDependencies=no\nPartOf=part.service\nConflicts=conflict.service\nOnFailure=failure.service\nOnSuccess=success.service\nPropagatesReloadTo=reload.service\nReloadPropagatedFrom=source.service\n");
+        for unit in ["failure.service", "success.service"] {
+            t.write(
+                &format!("units/{unit}"),
+                "[Unit]\nWants=not-started.service\n",
+            );
+        }
+        let graph = DependencyGraph::load_default_target(&loader);
+        for (kind, target, loaded) in [
+            (DependencyKind::PartOf, "part.service", false),
+            (DependencyKind::Conflicts, "conflict.service", false),
+            (DependencyKind::OnFailure, "failure.service", true),
+            (DependencyKind::OnSuccess, "success.service", true),
+            (DependencyKind::PropagatesReloadTo, "reload.service", false),
+            (
+                DependencyKind::ReloadPropagatedFrom,
+                "source.service",
+                false,
+            ),
+        ] {
+            assert!(
+                graph.dependencies().contains(&Dependency {
+                    from: name("default.target"),
+                    to: name(target),
+                    kind,
+                    implicit: false,
+                }),
+                "{kind:?}"
+            );
+            assert_eq!(graph.unit(&name(target)).is_some(), loaded, "{kind:?}");
+        }
+        assert!(graph.unit(&name("not-started.service")).is_none());
+    }
+
+    #[test]
+    fn adds_default_dependencies_and_respects_opt_out() {
+        let (t, loader) = setup();
+        t.write(
+            "units/default.target",
+            "[Unit]\nWants=foo.service\nRequires=bar.service\n",
+        );
+        t.write("units/foo.service", "[Unit]\n");
+        t.write("units/bar.service", "[Unit]\nDefaultDependencies=no\n");
+        let graph = DependencyGraph::load_default_target(&loader);
+        for (from, kind, to) in [
+            ("default.target", DependencyKind::After, "foo.service"),
+            ("default.target", DependencyKind::After, "bar.service"),
+            (
+                "default.target",
+                DependencyKind::Conflicts,
+                "shutdown.target",
+            ),
+            ("default.target", DependencyKind::Before, "shutdown.target"),
+            ("foo.service", DependencyKind::Requires, "sysinit.target"),
+            ("foo.service", DependencyKind::After, "sysinit.target"),
+            ("foo.service", DependencyKind::After, "basic.target"),
+            ("foo.service", DependencyKind::Conflicts, "shutdown.target"),
+            ("foo.service", DependencyKind::Before, "shutdown.target"),
+        ] {
+            assert!(
+                graph.dependencies().contains(&Dependency {
+                    from: name(from),
+                    to: name(to),
+                    kind,
+                    implicit: true,
+                }),
+                "{from} {kind:?} {to}"
+            );
+        }
+        assert!(graph.unit(&name("sysinit.target")).is_some());
+        assert!(!graph
+            .dependencies()
+            .iter()
+            .any(|e| e.from == name("bar.service") && e.implicit));
+    }
+
+    #[test]
+    fn expands_specifiers_and_resolves_ordering_aliases() {
+        let (t, loader) = setup();
+        t.write("units/demo@.service", "[Unit]\nDefaultDependencies=no\nWants=helper@%i.service\nRequires=%N-setup.service\nAfter=alias@%i.service bad%q.service\nBefore=other@%i.service\n");
+        t.write("units/helper@.service", "[Unit]\nDefaultDependencies=no\n");
+        t.write(
+            "units/demo@blue-setup.service",
+            "[Unit]\nDefaultDependencies=no\n",
+        );
+        t.write(
+            "units/real@blue.service",
+            "[Unit]\nDefaultDependencies=no\n",
+        );
+        t.link(
+            "units/alias@blue.service",
+            t.path().join("units/real@blue.service"),
+        );
+        let graph = DependencyGraph::load(&loader, &name("demo@blue.service"));
+        for (kind, to) in [
+            (DependencyKind::Wants, "helper@blue.service"),
+            (DependencyKind::Requires, "demo@blue-setup.service"),
+            (DependencyKind::After, "real@blue.service"),
+            (DependencyKind::Before, "other@blue.service"),
+        ] {
+            assert!(graph.dependencies().contains(&Dependency {
+                from: name("demo@blue.service"),
+                to: name(to),
+                kind,
+                implicit: false,
+            }));
+        }
+        assert!(graph.unit(&name("real@blue.service")).is_none());
+        assert_eq!(
+            graph.warnings(),
+            &[GraphWarning {
+                unit: name("demo@blue.service"),
+                key: "After".into(),
+                value: "bad%q.service".into(),
+                message: "unknown specifier %q".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn user_scope_does_not_require_system_sysinit() {
+        let (t, loader) = setup();
+        t.write("units/user.service", "[Unit]\n");
+        let graph = DependencyGraph::load_with_scope(&loader, &name("user.service"), Scope::User);
+        assert!(graph.unit(&name("sysinit.target")).is_none());
+        assert!(graph.unit(&name("basic.target")).is_some());
+        assert!(graph.dependencies().contains(&Dependency {
+            from: name("user.service"),
+            to: name("basic.target"),
+            kind: DependencyKind::Requires,
+            implicit: true,
+        }));
+        assert!(graph.dependencies().contains(&Dependency {
+            from: name("user.service"),
+            to: name("basic.target"),
+            kind: DependencyKind::After,
+            implicit: true,
+        }));
+    }
+
+    #[test]
+    fn start_alias_loads_its_dropins_after_handler_reference() {
+        let (t, loader) = setup();
+        t.write(
+            "units/default.target",
+            "[Unit]\nDefaultDependencies=no\nOnFailure=real.service\nWants=other.service\n",
+        );
+        t.write(
+            "units/other.service",
+            "[Unit]\nDefaultDependencies=no\nWants=alias.service\n",
+        );
+        t.write("units/real.service", "[Unit]\nDefaultDependencies=no\n");
+        t.link("units/alias.service", t.path().join("units/real.service"));
+        t.write(
+            "units/alias.service.d/extra.conf",
+            "[Unit]\nWants=extra.service\n",
+        );
+        let graph = DependencyGraph::load_default_target(&loader);
+        assert!(graph.dependencies().contains(&Dependency {
+            from: name("real.service"),
+            to: name("extra.service"),
+            kind: DependencyKind::Wants,
+            implicit: false,
+        }));
     }
 }

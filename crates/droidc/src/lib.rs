@@ -20,7 +20,6 @@ pub mod bridge;
 pub mod broker;
 pub mod bwrap;
 pub mod cgroups;
-pub(crate) mod dbus_properties;
 pub mod deploy;
 pub mod displays;
 pub mod documents;
