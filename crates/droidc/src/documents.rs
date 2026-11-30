@@ -590,6 +590,7 @@ pub fn serve(store: Arc<Store>) -> Result<zbus::blocking::Connection> {
         .map_err(ctx)?
         .build()
         .map_err(ctx)?;
+    crate::dbus_properties::cover::<Portal, _>(&conn.object_server(), OBJECT_PATH).map_err(ctx)?;
     conn.request_name_with_flags(
         BUS_NAME,
         zbus::fdo::RequestNameFlags::AllowReplacement.into(),

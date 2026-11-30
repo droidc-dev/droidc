@@ -558,15 +558,15 @@ impl Portal {
 /// Serves the backend on the session bus. The connection serves while it is kept.
 pub fn serve(chooser: Arc<Chooser>) -> Result<zbus::blocking::Connection> {
     let ctx = |e: zbus::Error| Error::internal(format!("session bus: {e}"));
-    zbus::blocking::connection::Builder::session()
+    let conn = zbus::blocking::connection::Builder::session()
         .map_err(ctx)?
         .serve_at(OBJECT_PATH, Portal { chooser })
         .map_err(ctx)?
-        .name(BUS_NAME)
-        .map_err(ctx)?
-        .replace_existing_names(true)
         .build()
-        .map_err(ctx)
+        .map_err(ctx)?;
+    crate::dbus_properties::cover::<Portal, _>(&conn.object_server(), OBJECT_PATH).map_err(ctx)?;
+    conn.request_name(BUS_NAME).map_err(ctx)?;
+    Ok(conn)
 }
 
 /// The `.portal` file that tells xdg-desktop-portal about the backend.

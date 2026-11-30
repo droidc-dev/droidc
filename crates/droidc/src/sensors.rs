@@ -288,7 +288,8 @@ impl Server {
         let ctx = |e: zbus::Error| Error::internal(format!("system bus: {e}"));
         let state: Shared = Arc::new(Mutex::new(State::default()));
         let os = conn.object_server();
-        os.at(
+        crate::dbus_properties::at(
+            &os,
             PATH,
             Proxy {
                 state: state.clone(),
@@ -296,7 +297,7 @@ impl Server {
             },
         )
         .map_err(ctx)?;
-        os.at(COMPASS_PATH, Compass).map_err(ctx)?;
+        crate::dbus_properties::at(&os, COMPASS_PATH, Compass).map_err(ctx)?;
         drop(os);
         use zbus::fdo::RequestNameFlags as F;
         match conn.request_name_with_flags(NAME, F::DoNotQueue.into()) {
@@ -491,6 +492,10 @@ mod tests {
         )
         .unwrap();
         assert!(!compass.get_property::<bool>("HasCompass").unwrap());
+        let all = crate::dbus_properties::get_all(&client, NAME, PATH);
+        assert!(bool::try_from(all["HasAmbientLight"].clone()).unwrap());
+        let all = crate::dbus_properties::get_all(&client, NAME, COMPASS_PATH);
+        assert!(!bool::try_from(all["HasCompass"].clone()).unwrap());
 
         // The first claim and the last release reach the host; a client that leaves releases too.
         proxy.call_method("ClaimLight", &()).unwrap();

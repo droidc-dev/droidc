@@ -958,15 +958,15 @@ impl Server {
         let state: Shared = Arc::new(Mutex::new(Inner::default()));
         {
             let server = conn.object_server();
-            server
-                .at(
-                    PATH,
-                    Manager {
-                        state: state.clone(),
-                    },
-                )
-                .map_err(ctx)?;
-            server.at(SETTINGS_PATH, Settings).map_err(ctx)?;
+            crate::dbus_properties::at(
+                &server,
+                PATH,
+                Manager {
+                    state: state.clone(),
+                },
+            )
+            .map_err(ctx)?;
+            crate::dbus_properties::at(&server, SETTINGS_PATH, Settings).map_err(ctx)?;
             // After the objects, so one InterfacesAdded per object goes out, before the name is ours.
             server.at(ROOT, zbus::fdo::ObjectManager).map_err(ctx)?;
         }
@@ -1258,6 +1258,11 @@ mod tests {
         let server = Server::serve(connect()).unwrap();
         let client = connect();
         assert_eq!(u32::try_from(get(&client, "Connectivity")).unwrap(), 4);
+        let all = crate::dbus_properties::get_all(&client, NAME, PATH);
+        assert_eq!(u32::try_from(all["Connectivity"].clone()).unwrap(), 4);
+        assert!(
+            crate::dbus_properties::get_all(&client, NAME, SETTINGS_PATH).contains_key("Hostname")
+        );
 
         server.set(&net(true, true, "cellular")).unwrap();
         assert_eq!(u32::try_from(get(&client, "Metered")).unwrap(), 1);

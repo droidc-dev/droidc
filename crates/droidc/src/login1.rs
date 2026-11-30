@@ -547,7 +547,7 @@ pub fn write_state(run: &Path, id: &Identity) -> std::io::Result<()> {
 pub fn serve(address: &str, id: Identity) -> Result<zbus::blocking::Connection> {
     let ctx = |e: zbus::Error| Error::internal(format!("login1: {e}"));
     let h = SharedHints::default();
-    zbus::blocking::connection::Builder::address(address)
+    let conn = zbus::blocking::connection::Builder::address(address)
         .map_err(ctx)?
         .serve_at(
             MANAGER_PATH,
@@ -575,19 +575,25 @@ pub fn serve(address: &str, id: Identity) -> Result<zbus::blocking::Connection> 
             },
         )
         .map_err(ctx)?
-        .name(NAME)
-        .map_err(ctx)?
-        // Never take the name from a real logind (or another stub), and never let one take ours.
-        .replace_existing_names(false)
-        .allow_name_replacements(false)
         .build()
-        .map_err(|e| match e {
-            zbus::Error::NameTaken => Error::new(
-                crate::error::ErrorKind::Locked,
-                format!("{NAME} is already owned"),
-            ),
-            e => ctx(e),
-        })
+        .map_err(ctx)?;
+    let os = conn.object_server();
+    use crate::dbus_properties::cover;
+    cover::<Manager, _>(&os, MANAGER_PATH).map_err(ctx)?;
+    cover::<Session, _>(&os, session_path()).map_err(ctx)?;
+    cover::<Seat, _>(&os, seat_path()).map_err(ctx)?;
+    cover::<User, _>(&os, user_path(id.uid)).map_err(ctx)?;
+    drop(os);
+    // Never take the name from a real logind (or another stub), and never let one take ours.
+    use zbus::fdo::RequestNameFlags as F;
+    match conn.request_name_with_flags(NAME, F::DoNotQueue.into()) {
+        Ok(fdo::RequestNameReply::PrimaryOwner) => Ok(conn),
+        Ok(_) | Err(zbus::Error::NameTaken) => Err(Error::new(
+            crate::error::ErrorKind::Locked,
+            format!("{NAME} is already owned"),
+        )),
+        Err(e) => Err(ctx(e)),
+    }
 }
 
 /// Android's lock and screen state as the session's hints, through the login1 on `conn` (this stand-in or
@@ -823,6 +829,62 @@ mod tests {
             &(226u32, 0u32)
         )
         .is_err());
+        // sd-bus clients such as loginctl read every property at once, naming no interface.
+        let props = "org.freedesktop.DBus.Properties";
+        let all = |path: &str, iface: &str| {
+            call(&c, path, props, "GetAll", &(iface,)).map(|r| {
+                r.body()
+                    .deserialize::<std::collections::HashMap<String, zbus::zvariant::OwnedValue>>()
+                    .unwrap()
+            })
+        };
+        let everything = all(session, "").unwrap();
+        assert_eq!(
+            String::try_from(everything["Type"].clone()).unwrap(),
+            "wayland"
+        );
+        assert_eq!(everything, all(session, sess).unwrap());
+        assert!(all(MANAGER_PATH, "").unwrap().contains_key("IdleHint"));
+        assert!(all(user_path(1000).as_str(), "")
+            .unwrap()
+            .contains_key("UID"));
+        assert!(all(seat_path().as_str(), "")
+            .unwrap()
+            .contains_key("CanGraphical"));
+        // A named interface answers as before: only its own, nothing for the standard ones, and an
+        // error for one the object doesn't have.
+        assert!(!all(session, sess).unwrap().contains_key("NAutoVTs"));
+        assert!(all(session, "org.freedesktop.DBus.Peer")
+            .unwrap()
+            .is_empty());
+        assert!(all(session, m).is_err());
+        let v: zbus::zvariant::OwnedValue = call(&c, session, props, "Get", &("", "Type"))
+            .unwrap()
+            .body()
+            .deserialize()
+            .unwrap();
+        assert_eq!(String::try_from(v).unwrap(), "wayland");
+        assert!(call(&c, session, props, "Get", &(sess, "Nope")).is_err());
+        let ro = zbus::zvariant::Value::from(false);
+        assert!(call(&c, session, props, "Set", &("", "Active", &ro)).is_err());
+        if which("loginctl").is_some() {
+            // supervise's tests reap any child (waitpid(-1)); hold their lock so loginctl's exit is ours.
+            let _lock = crate::supervise::CHILD_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let o = Command::new("loginctl")
+                .args(["list-sessions", "--no-legend"])
+                .env("DBUS_SYSTEM_BUS_ADDRESS", &addr)
+                .output()
+                .unwrap();
+            let (out, err) = (
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr),
+            );
+            assert!(o.status.success(), "{err}");
+            assert!(out.contains("kepler"), "{out}");
+            assert!(!err.contains("Failed"), "{err}");
+        }
         let _ = bus.kill();
         let _ = bus.wait();
     }
