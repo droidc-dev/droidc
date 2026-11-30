@@ -47,6 +47,10 @@ re-parented orphans was false under proot). Now:
 | cgroup accounting helper | `cgroups.rs` |
 | Probes under bwrap and proot | `tests/systemd-probe.sh` + two report-only `measure-bluefin` steps (not yet run) |
 
+`droidc-graphical-session.target` pulls in both `graphical-session-pre.target` and
+`graphical-session.target`. Systemd orders the pre-target first, so enabled setup units such as
+`xdg-user-dirs.service` can initialize the XDG folder mappings before graphical session services start.
+
 ## Results so far
 
 Run here (x86_64 Linux, unprivileged user namespaces, tmpfs over `/sys/fs/cgroup`; **not** proot, not
