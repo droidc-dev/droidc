@@ -40,6 +40,12 @@
 //! the shim says so on its stderr; a refusal ends it with status 1, as a refused `sudo` does. Asked
 //! commands also get a fixed `PATH` and none of the variables `sudo` drops, whatever the shim sent,
 //! so what the host approved is what runs.
+//!
+//! The server immediately acknowledges connections with an empty `Waiting`, and sends `Started`
+//! for both root commands and sandboxes. The client waits at most 15 seconds for its first reply
+//! (`DROIDC_SPAWNER_TIMEOUT_MS` overrides this), not for the user's answer. Terminal signals before
+//! `Started` exit the shim; afterwards the first of each kind is forwarded and a repeat exits it.
+//! `DROIDC_SPAWN_DEBUG=1` logs accepted connections and replies on the server's stderr.
 
 use crate::error::{Context, Error, Result};
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -49,7 +55,7 @@ use rustix::net::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -59,6 +65,10 @@ use std::process::{Command, Stdio};
 pub const SOCKET_ENV: &str = "DROIDC_SPAWNER";
 /// Set (to anything but `0`) in the server's environment: ask the host before each root command.
 pub const ASK_ENV: &str = "DROIDC_SPAWNER_ASK";
+/// First-reply deadline in milliseconds (default 15 seconds), not a deadline for host approval.
+pub const TIMEOUT_ENV: &str = "DROIDC_SPAWNER_TIMEOUT_MS";
+/// Enable debug diagnostics for accepted connections and replies on the server's stderr.
+pub const DEBUG_ENV: &str = "DROIDC_SPAWN_DEBUG";
 /// Where the shims are bound in the guest (`shell-spec`), all of them the guest droidc binary.
 /// `bwrap` is `crate::bwrap`, the rest are root commands.
 pub const SHIMS: [&str; 4] = [
@@ -108,7 +118,7 @@ enum Message {
     Failed {
         error: String,
     },
-    /// A sandbox started (its host pid, for `bwrap --info-fd`).
+    /// A command started (its host pid, also used for `bwrap --info-fd`).
     Started {
         pid: u32,
     },
@@ -401,6 +411,8 @@ fn abstract_addr(name: &str) -> Result<SocketAddrUnix> {
 }
 
 fn send_fds(sock: &UnixStream, line: &str, fds: &[BorrowedFd]) -> Result<()> {
+    let timeout = sock.write_timeout().context("socket timeout")?;
+    let started = std::time::Instant::now();
     let mut space =
         [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS))];
     let mut buf = SendAncillaryBuffer::new(&mut space);
@@ -408,6 +420,14 @@ fn send_fds(sock: &UnixStream, line: &str, fds: &[BorrowedFd]) -> Result<()> {
     let bytes = format!("{line}\n");
     let mut sent = 0;
     while sent < bytes.len() {
+        if let Some(timeout) = timeout {
+            let remaining = timeout
+                .checked_sub(started.elapsed())
+                .filter(|remaining| !remaining.is_zero())
+                .ok_or_else(|| Error::internal("spawner is not answering while sending request"))?;
+            sock.set_write_timeout(Some(remaining))
+                .context("socket timeout")?;
+        }
         // The fds ride the first byte; later writes carry the rest of the line.
         let n = rustix::net::sendmsg(
             sock.as_fd(),
@@ -415,7 +435,15 @@ fn send_fds(sock: &UnixStream, line: &str, fds: &[BorrowedFd]) -> Result<()> {
             &mut buf,
             SendFlags::empty(),
         )
-        .map_err(|e| Error::internal(format!("sendmsg: {e}")))?;
+        .map_err(|e| {
+            if timeout.is_some()
+                && matches!(e, rustix::io::Errno::AGAIN | rustix::io::Errno::TIMEDOUT)
+            {
+                Error::internal("spawner is not answering while sending request")
+            } else {
+                Error::internal(format!("sendmsg: {e}"))
+            }
+        })?;
         sent += n;
         buf.clear();
     }
@@ -461,7 +489,26 @@ fn recv_with_fds(sock: &UnixStream) -> Result<(String, Vec<OwnedFd>)> {
 fn reply(sock: &UnixStream, msg: &Message) {
     let mut w = sock;
     let line = serde_json::to_string(msg).unwrap_or_default();
+    debug(format_args!("reply fd {}: {line}", sock.as_raw_fd()));
     let _ = writeln!(w, "{line}");
+}
+
+fn debug(message: std::fmt::Arguments<'_>) {
+    if std::env::var_os(DEBUG_ENV).is_some_and(|v| !v.is_empty() && v != "0") {
+        // A host that stops draining stderr must not stop the accept loop or a reply.
+        static LOG: std::sync::OnceLock<std::sync::mpsc::SyncSender<String>> =
+            std::sync::OnceLock::new();
+        let log = LOG.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<String>(64);
+            std::thread::spawn(move || {
+                for line in rx {
+                    eprintln!("{line}");
+                }
+            });
+            tx
+        });
+        let _ = log.try_send(format!("debug: spawn-server: {message}"));
+    }
 }
 
 /// The command to run for a request: the host's launcher, then the working directory, then the
@@ -663,9 +710,7 @@ fn run_request(
     let mut child = cmd.spawn().context(&argv[0])?;
     let pid = child.id();
     let sandboxed = req.sandbox.is_some();
-    if sandboxed {
-        reply(sock, &Message::Started { pid });
-    }
+    reply(sock, &Message::Started { pid });
     let exited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     // While it runs, the shim may send signals (it has the terminal, we do not).
     let signals = sock.try_clone().context("socket")?;
@@ -757,6 +802,10 @@ pub fn serve_asking(
                 continue;
             }
         };
+        debug(format_args!(
+            "accepted connection on @{name}, fd {}",
+            conn.as_raw_fd()
+        ));
         let launcher = launcher.to_vec();
         let asker = asker.clone();
         std::thread::spawn(move || {
@@ -772,10 +821,24 @@ pub fn serve_asking(
                     return;
                 }
             }
+            // Acknowledge before reading the request, host pipes, filesystem work or launching
+            // can block. An empty Waiting is a liveness reply, not a prompt to the user.
+            reply(
+                &conn,
+                &Message::Waiting {
+                    waiting: String::new(),
+                },
+            );
             let (line, fds) = match recv_with_fds(&conn) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("warn: {e}");
+                    reply(
+                        &conn,
+                        &Message::Failed {
+                            error: e.to_string(),
+                        },
+                    );
                     return;
                 }
             };
@@ -972,6 +1035,7 @@ pub fn request(
     rustix::net::connect(&sock, &abstract_addr(&name_str)?)
         .map_err(|e| Error::internal(format!("connect @{name_str}: {e}")))?;
     let stream = UnixStream::from(sock);
+    let signals = forward_signals();
     let line = serde_json::to_string(req).map_err(|e| Error::internal(e.to_string()))?;
     // SAFETY: borrowing our own descriptors for the duration of the send.
     let fds: Vec<BorrowedFd> = [0, 1, 2]
@@ -979,25 +1043,80 @@ pub fn request(
         .chain(extra)
         .map(|fd| unsafe { BorrowedFd::borrow_raw(*fd) })
         .collect();
-    send_fds(&stream, &line, &fds)?;
-    forward_signals(&stream);
-    for line in BufReader::new(&stream)
-        .lines()
-        .map_while(std::result::Result::ok)
-    {
-        match serde_json::from_str::<Message>(&line) {
-            Ok(Message::Done { status }) => return Ok(status),
-            Ok(Message::Failed { error }) => {
-                return Err(Error::internal(format!("{name}: {error}")))
+    let timeout = std::time::Duration::from_millis(
+        std::env::var(TIMEOUT_ENV)
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(15_000),
+    );
+    let sent = std::time::Instant::now();
+    stream
+        .set_write_timeout(Some(timeout))
+        .context("socket timeout")?;
+    send_fds(&stream, &line, &fds).context(format!("{name}: spawner on @{name_str}"))?;
+    let tick = std::time::Duration::from_millis(100);
+    stream
+        .set_read_timeout(Some(tick))
+        .context("socket timeout")?;
+    stream
+        .set_write_timeout(Some(tick))
+        .context("socket timeout")?;
+    let mut answered = false;
+    let mut pending = Vec::new();
+    let mut input = &stream;
+    loop {
+        if !answered && sent.elapsed() >= timeout {
+            return Err(Error::internal(format!(
+                "{name}: spawner on @{name_str} is not answering"
+            )));
+        }
+        signals.forward(&stream)?;
+        // Read chunks rather than lines: a partial line must not extend the first-reply deadline.
+        let mut bytes = [0; 4096];
+        match input.read(&mut bytes) {
+            Ok(0) => break,
+            Ok(n) => pending.extend_from_slice(&bytes[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
             }
-            Ok(Message::Started { pid }) => started(pid),
-            Ok(Message::Waiting { waiting }) => eprintln!("{name}: {waiting}"),
-            // Refused, as `sudo` refuses: status 1 and why.
-            Ok(Message::Refused { refused }) => {
-                eprintln!("{name}: {refused}");
-                return Ok(1);
+            Err(e) => return Err(Error::internal(format!("{name}: socket: {e}"))),
+        }
+        while let Some(end) = pending.iter().position(|b| *b == b'\n') {
+            let line: Vec<_> = pending.drain(..=end).collect();
+            let Ok(message) = serde_json::from_slice::<Message>(&line) else {
+                continue;
+            };
+            if matches!(message, Message::Signal { .. }) {
+                continue;
             }
-            _ => {}
+            answered = true;
+            match message {
+                Message::Done { status } => return Ok(status),
+                Message::Failed { error } => {
+                    return Err(Error::internal(format!("{name}: {error}")))
+                }
+                Message::Started { pid } => {
+                    signals.started();
+                    started(pid);
+                }
+                Message::Waiting { waiting } if !waiting.is_empty() => {
+                    eprintln!("{name}: {waiting}")
+                }
+                // Refused, as `sudo` refuses: status 1 and why.
+                Message::Refused { refused } => {
+                    eprintln!("{name}: {refused}");
+                    return Ok(1);
+                }
+                _ => {}
+            }
         }
     }
     Err(Error::internal(format!(
@@ -1006,36 +1125,66 @@ pub fn request(
 }
 
 /// Terminal signals reach the shim, not the root command (the host started it). Forward them.
-fn forward_signals(stream: &UnixStream) {
-    use std::sync::atomic::{AtomicI32, Ordering};
-    static CAUGHT: AtomicI32 = AtomicI32::new(0);
-    extern "C" fn catch(sig: libc::c_int) {
-        CAUGHT.store(sig, Ordering::SeqCst);
+static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static CAUGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+struct ForwardSignals {
+    previous: [libc::sighandler_t; GIVE_UP.len()],
+}
+
+impl ForwardSignals {
+    fn started(&self) {
+        STARTED.store(true, std::sync::atomic::Ordering::SeqCst);
     }
-    let handler: extern "C" fn(libc::c_int) = catch;
-    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
-        // SAFETY: the handler only stores an integer.
-        unsafe { libc::signal(sig, handler as usize as libc::sighandler_t) };
-    }
-    let Ok(mut out) = stream.try_clone() else {
-        return;
-    };
-    std::thread::spawn(move || loop {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        let sig = CAUGHT.swap(0, Ordering::SeqCst);
-        if sig != 0 {
-            let line = serde_json::to_string(&Message::Signal { signal: sig }).unwrap_or_default();
-            if writeln!(out, "{line}").is_err() {
-                return;
+
+    fn forward(&self, stream: &UnixStream) -> Result<()> {
+        let caught = CAUGHT.swap(0, std::sync::atomic::Ordering::SeqCst);
+        for sig in GIVE_UP {
+            if caught & (1 << sig) != 0 {
+                let mut out = stream;
+                let line = serde_json::to_string(&Message::Signal { signal: sig })
+                    .map_err(|e| Error::internal(e.to_string()))?;
+                writeln!(out, "{line}").context("forward signal")?;
             }
         }
+        Ok(())
+    }
+}
+
+impl Drop for ForwardSignals {
+    fn drop(&mut self) {
+        for (sig, previous) in GIVE_UP.into_iter().zip(self.previous) {
+            // SAFETY: restore the disposition that was installed before this request.
+            unsafe { libc::signal(sig, previous) };
+        }
+    }
+}
+
+fn forward_signals() -> ForwardSignals {
+    use std::sync::atomic::Ordering;
+    extern "C" fn catch(sig: libc::c_int) {
+        let bit = 1 << sig;
+        if !STARTED.load(Ordering::SeqCst) || SEEN.fetch_or(bit, Ordering::SeqCst) & bit != 0 {
+            // SAFETY: _exit is async-signal-safe; even a blocked socket write cannot swallow this.
+            unsafe { libc::_exit(128 + sig) };
+        }
+        CAUGHT.fetch_or(bit, Ordering::SeqCst);
+    }
+    STARTED.store(false, Ordering::SeqCst);
+    SEEN.store(0, Ordering::SeqCst);
+    CAUGHT.store(0, Ordering::SeqCst);
+    let handler: extern "C" fn(libc::c_int) = catch;
+    let previous = GIVE_UP.map(|sig| {
+        // SAFETY: the handler only uses atomics and _exit.
+        unsafe { libc::signal(sig, handler as usize as libc::sighandler_t) }
     });
+    ForwardSignals { previous }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
 
     fn req(argv: &[&str]) -> Request {
         Request {
@@ -1045,6 +1194,268 @@ mod tests {
             sandbox: None,
             via: None,
         }
+    }
+
+    fn response(stream: &UnixStream) -> serde_json::Value {
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        loop {
+            let mut line = String::new();
+            // Do not read ahead: callers may read another reply with a new reader.
+            BufReader::with_capacity(1, stream)
+                .read_line(&mut line)
+                .unwrap();
+            let message: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if message["waiting"] != "" {
+                return message;
+            }
+        }
+    }
+
+    fn finished(stream: &UnixStream) -> serde_json::Value {
+        let started = response(stream);
+        assert!(started["pid"].as_u64().unwrap() > 0, "{started}");
+        response(stream)
+    }
+
+    #[test]
+    fn spawn_client_helper() {
+        let Some(mode) = std::env::var_os("DROIDC_SPAWN_TEST_CLIENT") else {
+            return;
+        };
+        let mut request_data = req(&["true"]);
+        if mode == "large" {
+            request_data.env.insert("LARGE".into(), "x".repeat(1 << 20));
+        } else if mode == "debug" {
+            let line = "x".repeat(8192);
+            for _ in 0..100 {
+                debug(format_args!("{line}"));
+            }
+        }
+        let result = request("spawn", &request_data, &[], |_| {
+            if let Some(path) = std::env::var_os("DROIDC_SPAWN_TEST_STARTED") {
+                std::fs::write(path, "").unwrap();
+            }
+        });
+        match result {
+            Ok(status) => std::process::exit(status),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    struct TestClient(std::process::Child);
+
+    impl TestClient {
+        fn status(&mut self) -> i32 {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                if let Some(status) = self.0.try_wait().unwrap() {
+                    return status.code().unwrap();
+                }
+                assert!(std::time::Instant::now() < deadline, "client hung");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+
+        fn wait(&mut self) -> (i32, String) {
+            let status = self.status();
+            let mut error = String::new();
+            self.0
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut error)
+                .unwrap();
+            (status, error)
+        }
+    }
+
+    impl Drop for TestClient {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn fake_server(
+        timeout_ms: u64,
+        started: Option<&std::path::Path>,
+        mode: &str,
+    ) -> (String, UnixStream, TestClient) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        let name = format!(
+            "droidc-silent-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        );
+        let sock = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+        rustix::net::bind(&sock, &abstract_addr(&name).unwrap()).unwrap();
+        rustix::net::listen(&sock, 1).unwrap();
+        let listener = UnixListener::from(sock);
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "spawn::tests::spawn_client_helper",
+                "--nocapture",
+            ])
+            .env("DROIDC_SPAWN_TEST_CLIENT", mode)
+            .env(DEBUG_ENV, "1")
+            .env(SOCKET_ENV, &name)
+            .env(TIMEOUT_ENV, timeout_ms.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        if let Some(path) = started {
+            command.env("DROIDC_SPAWN_TEST_STARTED", path);
+        }
+        let client = TestClient(command.spawn().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "client did not connect"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        if mode != "large" {
+            let (line, fds) = recv_with_fds(&stream).unwrap();
+            assert!(serde_json::from_str::<Request>(&line).is_ok());
+            assert_eq!(fds.len(), 3);
+        }
+        (name, stream, client)
+    }
+
+    #[test]
+    fn terminal_signals_exit_before_started_even_while_waiting_for_approval() {
+        let _lock = crate::supervise::CHILD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for waiting in [false, true] {
+            for sig in GIVE_UP {
+                let (_, stream, mut client) = fake_server(5_000, None, "1");
+                if waiting {
+                    reply(
+                        &stream,
+                        &Message::Waiting {
+                            waiting: "waiting for approval".into(),
+                        },
+                    );
+                }
+                // SAFETY: only the isolated helper process is signalled.
+                assert_eq!(unsafe { libc::kill(client.0.id() as i32, sig) }, 0);
+                assert_eq!(client.wait().0, 128 + sig);
+            }
+        }
+    }
+
+    #[test]
+    fn a_silent_or_partial_reply_hits_the_first_reply_deadline() {
+        let _lock = crate::supervise::CHILD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for bytes in [
+            b"".as_slice(),
+            b"{\"waiting\":",
+            b"{\"signal\":15}\n",
+            b"not json\n",
+        ] {
+            let (name, mut stream, mut client) = fake_server(200, None, "1");
+            stream.write_all(bytes).unwrap();
+            let (status, error) = client.wait();
+            assert_eq!(status, 1);
+            assert!(error.contains("not answering"), "{error}");
+            assert!(error.contains(&format!("@{name}")), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_server_that_never_reads_cannot_block_request_transmission() {
+        let _lock = crate::supervise::CHILD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (name, stream, mut client) = fake_server(200, None, "large");
+        let status = client.status();
+        // Unread SCM_RIGHTS holds the child's stderr open until the server socket is closed.
+        drop(stream);
+        let (_, error) = client.wait();
+        assert_eq!(status, 1);
+        assert!(error.contains("not answering"), "{error}");
+        assert!(error.contains(&format!("@{name}")), "{error}");
+    }
+
+    #[test]
+    fn debug_logging_does_not_block_when_stderr_is_not_drained() {
+        let _lock = crate::supervise::CHILD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // The helper fills its stderr pipe before connecting; we drain it only after it exits.
+        let (_, stream, mut client) = fake_server(5_000, None, "debug");
+        reply(&stream, &Message::Done { status: 0 });
+        assert_eq!(client.wait().0, 0);
+    }
+
+    #[test]
+    fn waiting_disables_the_deadline_without_needing_a_host_answer() {
+        let _lock = crate::supervise::CHILD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (_, stream, mut client) = fake_server(200, None, "1");
+        reply(
+            &stream,
+            &Message::Waiting {
+                waiting: String::new(),
+            },
+        );
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(client.0.try_wait().unwrap().is_none());
+        reply(&stream, &Message::Done { status: 7 });
+        assert_eq!(client.wait().0, 7);
+    }
+
+    #[test]
+    fn after_started_the_first_signal_is_forwarded_and_the_second_exits() {
+        let _lock = crate::supervise::CHILD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started");
+        let (_, stream, mut client) = fake_server(5_000, Some(&marker), "1");
+        reply(&stream, &Message::Started { pid: 123 });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !marker.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Started was not received"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
+            // Each kind gets one forwarded signal, independently of the others.
+            assert_eq!(unsafe { libc::kill(client.0.id() as i32, sig) }, 0);
+            assert_eq!(response(&stream)["signal"], sig);
+            assert!(client.0.try_wait().unwrap().is_none());
+        }
+        assert_eq!(
+            unsafe { libc::kill(client.0.id() as i32, libc::SIGTERM) },
+            0
+        );
+        assert_eq!(client.wait().0, 128 + libc::SIGTERM);
     }
 
     #[test]
@@ -1205,12 +1616,7 @@ mod tests {
             &[null.as_fd(), out.as_file().as_fd(), out.as_file().as_fd()],
         )
         .unwrap();
-        let mut reply = String::new();
-        BufReader::new(&stream).read_line(&mut reply).unwrap();
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&reply).unwrap()["status"],
-            3
-        );
+        assert_eq!(finished(&stream)["status"], 3);
         let mut written = String::new();
         std::fs::File::open(out.path())
             .unwrap()
@@ -1222,6 +1628,13 @@ mod tests {
         );
         drop(stream);
         assert!(!serving.is_finished(), "the server serves more requests");
+        let mut malformed = connect().unwrap();
+        malformed.write_all(b"not json\n").unwrap();
+        let failed = response(&malformed);
+        assert!(
+            failed["error"].as_str().unwrap().contains("bad request"),
+            "{failed}"
+        );
     }
 
     /// With an asker, a root command waits for the host: allowed, refused, given up by the caller,
@@ -1294,11 +1707,7 @@ mod tests {
             .unwrap();
             (stream, out)
         };
-        let reply_of = |s: &UnixStream| -> serde_json::Value {
-            let mut l = String::new();
-            BufReader::new(s).read_line(&mut l).unwrap();
-            serde_json::from_str(&l).unwrap()
-        };
+        let reply_of = response;
         let output = |f: &tempfile::NamedTempFile| std::fs::read_to_string(f.path()).unwrap();
         let mut answer = |line: String| writeln!(answers, "{line}").unwrap();
 
@@ -1312,7 +1721,7 @@ mod tests {
         assert_eq!(q["ask"]["argv"][0], "/bin/sh");
         assert_eq!(output(&o1), "", "nothing runs before the answer");
         answer(r#"{"answer":{"id":1,"allow":true}}"#.into());
-        assert_eq!(reply_of(&s1)["status"], 5);
+        assert_eq!(finished(&s1)["status"], 5);
         assert_eq!(
             next_question(&mut questions)["settled"],
             serde_json::json!({"id": 1, "allowed": true, "by": "host"})
@@ -1353,10 +1762,10 @@ mod tests {
         assert!(reply_of(&s5)["waiting"].is_string());
         assert_eq!(next_question(&mut questions)["ask"]["id"], 5);
         answer(r#"{"answer":{"id":5,"allow":true,"remember":true}}"#.into());
-        assert_eq!(reply_of(&s5)["status"], 5);
+        assert_eq!(finished(&s5)["status"], 5);
         assert_eq!(next_question(&mut questions)["settled"]["allowed"], true);
         let (s6, o6) = send();
-        assert_eq!(reply_of(&s6)["status"], 5);
+        assert_eq!(finished(&s6)["status"], 5);
         assert!(output(&o6).starts_with("ran "));
 
         // Forgotten: it asks again.
@@ -1482,9 +1891,12 @@ mod tests {
         ]
         .map(String::from)
         .to_vec();
+        let (q_w, _questions) = UnixStream::pair().unwrap();
+        let (_answers, a_r) = UnixStream::pair().unwrap();
+        let asker = Asker::new(Box::new(q_w), BufReader::new(a_r));
         {
             let (name, launcher) = (name.clone(), launcher.clone());
-            std::thread::spawn(move || serve(&name, None, &launcher));
+            std::thread::spawn(move || serve_asking(&name, None, &launcher, Some(asker)));
         }
         let mut stream = None;
         for _ in 0..100 {
@@ -1495,7 +1907,24 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let stream = stream.expect("the server bound its socket");
+        let waiting = stream.expect("the server bound its socket");
+        let null = std::fs::File::open("/dev/null").unwrap();
+        send_fds(
+            &waiting,
+            &serde_json::to_string(&req(&["true"])).unwrap(),
+            &[null.as_fd(), null.as_fd(), null.as_fd()],
+        )
+        .unwrap();
+        assert!(response(&waiting)["waiting"].is_string());
+        // A root command waiting on the user must not hold up a bwrap request or a malformed line.
+        let sock = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+        rustix::net::connect(&sock, &abstract_addr(&name).unwrap()).unwrap();
+        let mut malformed = UnixStream::from(sock);
+        malformed.write_all(b"not json\n").unwrap();
+        assert!(response(&malformed)["error"].is_string());
+        let sock = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+        rustix::net::connect(&sock, &abstract_addr(&name).unwrap()).unwrap();
+        let stream = UnixStream::from(sock);
         let bind = |p: &str| Op::Bind {
             src: p.into(),
             dest: p.into(),
@@ -1554,12 +1983,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let mut lines = BufReader::new(&stream).lines();
-        let started: serde_json::Value =
-            serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
-        assert!(started["pid"].as_u64().unwrap() > 0, "{started}");
-        let done: serde_json::Value =
-            serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        let done = finished(&stream);
         let written = std::fs::read_to_string(out.path()).unwrap();
         assert_eq!(done["status"], 4, "{done} {written}");
         // The shell sets a default PATH of its own when it is given none.
