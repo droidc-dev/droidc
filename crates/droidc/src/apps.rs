@@ -66,6 +66,8 @@ pub struct App {
     /// Static launch preflight; this does not guarantee that the application will run.
     pub available: bool,
     pub unavailable_reason: Option<UnavailableReason>,
+    /// Service required by the app when `unavailable_reason` is `service-missing`.
+    pub unavailable_service: Option<&'static str>,
     pub terminal: bool,
     /// `OnlyShowIn` names desktops: the app expects to run inside one of them.
     pub only_show_in: Vec<String>,
@@ -97,6 +99,7 @@ pub enum UnavailableReason {
     ExecNotFound,
     TryExecNotFound,
     FlatpakNotInstalled,
+    ServiceMissing,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -688,6 +691,34 @@ fn flatpak_installed(
     })
 }
 
+/// Executable basename, required leading arguments, and the service the application needs.
+const SERVICE_REQUIREMENTS: &[(&str, &[&str], &str)] = &[
+    ("gnome-disks", &[], "UDisks2"),
+    ("gcm-viewer", &[], "colord"),
+    ("ujust", &["update"], "bootc"),
+];
+const FLATPAK_SERVICE_REQUIREMENTS: &[(&str, &str)] = &[("org.gnome.DiskUtility", "UDisks2")];
+
+fn missing_service(argv: &[String], provided: &[&str]) -> Option<&'static str> {
+    let program = Path::new(argv.first()?).file_name()?.to_str()?;
+    SERVICE_REQUIREMENTS
+        .iter()
+        .find(|(executable, args, service)| {
+            program == *executable
+                && argv.len() > args.len()
+                && argv[1..].iter().zip(args.iter()).all(|(a, b)| a == b)
+                && !provided.contains(service)
+        })
+        .map(|(_, _, service)| *service)
+        .or_else(|| {
+            let id = flatpak_ref(argv)?.id;
+            FLATPAK_SERVICE_REQUIREMENTS
+                .iter()
+                .find(|(app, service)| id == *app && !provided.contains(service))
+                .map(|(_, service)| *service)
+        })
+}
+
 /// Reads one entry. `Err` carries why it isn't listed.
 fn read_entry(
     g: &GuestFs,
@@ -714,6 +745,7 @@ fn read_entry(
     let icon_name = e.get("Icon").filter(|i| !i.is_empty());
     let argv = exec_argv(&exec, icon_name.map(String::as_str), &name, &path_s)
         .ok_or(HiddenReason::Invalid)?;
+    let missing_service = missing_service(&argv, crate::supervise::APP_SERVICE_CAPABILITIES);
     let unavailable_reason = if e
         .get("TryExec")
         .filter(|t| !t.is_empty())
@@ -726,6 +758,8 @@ fn read_entry(
         .is_some_and(|r| !flatpak_installed(g, r.id, r.arch, r.branch, r.user, r.system))
     {
         Some(UnavailableReason::FlatpakNotInstalled)
+    } else if missing_service.is_some() {
+        Some(UnavailableReason::ServiceMissing)
     } else {
         None
     };
@@ -769,6 +803,11 @@ fn read_entry(
         argv,
         available: unavailable_reason.is_none(),
         unavailable_reason,
+        unavailable_service: if unavailable_reason == Some(UnavailableReason::ServiceMissing) {
+            missing_service
+        } else {
+            None
+        },
     })
 }
 
@@ -935,6 +974,55 @@ mod tests {
     }
 
     #[test]
+    fn service_requirements_match_commands_and_clear_for_provided_services() {
+        let check = |command: &[&str], provided: &[&str]| {
+            missing_service(
+                &command.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(),
+                provided,
+            )
+        };
+        for (command, service) in [
+            (vec!["gnome-disks", "--help"], "UDisks2"),
+            (vec!["/usr/bin/gcm-viewer"], "colord"),
+            (vec!["/usr/bin/ujust", "update"], "bootc"),
+            (
+                vec!["/usr/bin/flatpak", "run", "org.gnome.DiskUtility"],
+                "UDisks2",
+            ),
+        ] {
+            assert_eq!(check(&command, &[]), Some(service));
+            assert_eq!(check(&command, &[service]), None);
+            assert_eq!(check(&command, &["other"]), Some(service));
+        }
+        for command in [
+            vec!["ujust"],
+            vec!["ujust", "update-extra"],
+            vec!["ujust", "other", "update"],
+            vec!["not-gnome-disks"],
+            vec!["flatpak", "run", "gnome-disks"],
+        ] {
+            assert_eq!(check(&command, &[]), None);
+        }
+        assert_eq!(check(&[], &[]), None);
+    }
+
+    #[test]
+    fn missing_executable_takes_precedence_over_missing_service() {
+        let (_t, g) = guest();
+        write(
+            &g.host(Path::new("/usr/share/applications/disks.desktop"))
+                .unwrap(),
+            "[Desktop Entry]\nType=Application\nName=Disks\nExec=gnome-disks\n",
+        );
+        let app = list_in(&g, "test").apps.remove(0);
+        assert_eq!(
+            app.unavailable_reason,
+            Some(UnavailableReason::ExecNotFound)
+        );
+        assert_eq!(app.unavailable_service, None);
+    }
+
+    #[test]
     fn flatpak_checks_active_system_and_user_deployments() {
         let (_t, g) = guest();
         let host = |p: &str| g.host(Path::new(p)).unwrap();
@@ -942,6 +1030,7 @@ mod tests {
         fs::set_permissions(host("/usr/bin/flatpak"), fs::Permissions::from_mode(0o755)).unwrap();
         for dir in [
             "/var/lib/flatpak/app/org.example.System/x86_64/stable",
+            "/var/lib/flatpak/app/org.gnome.DiskUtility/x86_64/stable",
             "/home/kepler/.local/share/flatpak/app/org.example.User/x86_64/beta",
         ] {
             fs::create_dir_all(host(&format!("{dir}/commit"))).unwrap();
@@ -951,6 +1040,8 @@ mod tests {
             ("system", "--arch=x86_64 --branch stable org.example.System"),
             ("user", "--user --command=viewer org.example.User"),
             ("env", "--env FOO=bar org.example.System"),
+            ("disks", "org.gnome.DiskUtility"),
+            ("disks-missing", "--branch=missing org.gnome.DiskUtility"),
             ("missing", "org.example.Missing"),
             ("wrong-branch", "--branch=beta org.example.System"),
             ("wrong-scope", "--system org.example.User"),
@@ -967,11 +1058,21 @@ mod tests {
                 app.unavailable_reason,
                 if app.name == "system" || app.name == "user" || app.name == "env" {
                     None
+                } else if app.name == "disks" {
+                    Some(UnavailableReason::ServiceMissing)
                 } else {
                     Some(UnavailableReason::FlatpakNotInstalled)
                 },
                 "{}",
                 app.name
+            );
+            assert_eq!(
+                app.unavailable_service,
+                if app.name == "disks" {
+                    Some("UDisks2")
+                } else {
+                    None
+                }
             );
         }
     }

@@ -65,11 +65,14 @@ Items 2 to 4 are what makes a session feel native and most are read-only or one-
 an executable `Exec` program and, when set, `TryExec`, using the image config's `PATH` (or the
 shell-spec default if absent). For `flatpak run`, an active app deployment must exist in the system
 or a guest user's installation, respecting explicit `--user`, `--system`, `--arch` and `--branch`.
-Reasons are `exec-not-found`, `try-exec-not-found`, and `flatpak-not-installed`; available entries
-have a null reason. The check does not start programs, verify service dependencies, or guarantee a
-successful launch. In particular, actual session environment, Flatpak runtime and permissions may
-differ, and user installations are checked across the guest homes because the inventory is not
-scoped to one user.
+Known service-dependent commands are also checked against the services provided by droidc: GNOME
+Disks (native or Flatpak) needs UDisks2, `gcm-viewer` needs colord, and `ujust update` needs bootc. A missing service
+gives `unavailable_reason: "service-missing"` and names it in `unavailable_service`; otherwise
+`unavailable_service` is null. Other reasons are `exec-not-found`, `try-exec-not-found`, and
+`flatpak-not-installed`; available entries have a null reason. This is a static, limited list, not
+a live bus check or a guarantee of successful launch. In particular, actual session environment,
+Flatpak runtime and permissions may differ, and user installations are checked across the guest
+homes because the inventory is not scoped to one user.
 
 ## The host link
 

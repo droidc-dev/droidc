@@ -968,6 +968,10 @@ pub struct SessionOpts {
 
 pub const SYSTEM_BUS_SOCKET: &str = "/run/dbus/system_bus_socket";
 
+/// Services provided by the guest runtime for `droidc apps` preflight. Add a name here only when
+/// its stand-in is started by the runtime and supports the corresponding application.
+pub(crate) const APP_SERVICE_CAPABILITIES: &[&str] = &[];
+
 /// A system bus for the session. Nothing system-wide runs on it, so most names are unknown, but
 /// clients that need a connection get one: gnome-shell 50 aborts at startup without it.
 fn start_system_bus() -> Option<Child> {
