@@ -110,11 +110,13 @@ avoids ending up with `previous == current` after a crash between the two symlin
   `/usr/etc` included; directories keep their read and search bits. Permission bits are all a
   non-root app uid has, so a guest `pip install`, `npm -g` or `make install` into `/usr` fails with
   EACCES instead of changing a verified image it would lose on the next upgrade. It is not a
-  security boundary: the app uid owns the files and can chmod them back. Real root ignores the bits
-  (the chroot launcher), and image-owned deployments (`fix-ownership`) keep their image modes and
-  are not sealed. Symlinks are never followed. Files hard-linked from outside `/usr` (found through
-  the `h` rows of `metadata.jsonl.zst`, such as a seeded `/var` file) keep their write bits, so the
-  other name stays writable. Sealing is best effort: an entry that cannot be changed is a warning,
+  security boundary: the app uid owns the files and can chmod them back. It only holds for
+  non-root guests (proot `-i uid:gid`, Selkie's default): root ignores the bits, and so does proot's
+  fake root (`-0`, Selkie's root mode, checked with upstream proot 5.1), as well as the chroot
+  launcher. Image-owned deployments (`fix-ownership`) keep their image modes and are not sealed.
+  Symlinks are never followed. Files hard-linked from outside `/usr` (found through the `h` rows of
+  `metadata.jsonl.zst`, such as a seeded `/var` file) keep their write bits, so the other name
+  stays writable. Sealing is best effort: an entry that cannot be changed is a warning,
   not a failed switch. gc and re-deploying an id delete the tree with `rmtree`, which makes each
   directory writable again first; apart from `fix-ownership` (root), no other droidc step writes
   into a deployed `rootfs/usr`.
