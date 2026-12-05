@@ -3,7 +3,8 @@
 Issues #126 (droidc side) and droidc-dev/Selkie#157 (Selkie side). Goal, in Kepler's words: "selkie
 gets droidc as an OCI artifact, rather than compiling in app. An OCI may be bundled, but updated".
 
-Status: spec only. Nothing below is built yet; each milestone has its own issues.
+Status: the OCI layout and publishing workflow are implemented; the remaining milestones have
+their own issues.
 
 proot is not part of this. On Nov 29 2026 Kepler said: "We can skip proot if if doesn't make sense out
 of band". It doesn't: proot `execve()`s `libproot-loader.so` inside every traced process, and that
@@ -55,13 +56,20 @@ read it and droidc's own registry client can fetch it.
 - **Tags.** `vX.Y.Z` for each semantic-release release, `main` and `sha-<short>` for every green
   push to main. Selkie pins a digest, never a tag.
 
+The publishing workflow currently sets the minimum Selkie version to `0.1.0-mvp.1`; update that
+value in both the CI layout and release build when the minimum compatible Selkie version changes.
+The `main` tag is advanced only if the tested commit is still the head of main; every green push
+also gets its own SHA tag. After the first push, a maintainer must make the GHCR package public for
+unauthenticated Selkie builds and devices to pull it.
+
 ## Signing and trust
 
 - Each pushed index is signed keylessly with `cosign sign` from the publishing repository's
   workflow on `main` (GitHub OIDC). Signatures land as the usual `sha256-<hex>.sig` tag, which
   droidc's verifier already reads.
 - droidc's default `policy.json` gains an entry for the repository, matching issuer
-  `https://token.actions.githubusercontent.com` and the publishing workflow's identity.
+  `https://token.actions.githubusercontent.com` and exact identity
+  `https://github.com/droidc-dev/droidc/.github/workflows/release.yml@refs/heads/main`.
   Selkie verifies a downloaded engine through the bundled engine
   (`droidc artifact pull`, below), so the same verifier checks images and engines.
 - Selkie's build verifies the signature before bundling, with `cosign verify` and the same identity.

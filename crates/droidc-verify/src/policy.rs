@@ -134,8 +134,27 @@ impl Policy {
     }
 
     /// Built-in policy: Bluefin LTS keyless, `ghcr.io/ublue-os/*`, `ghcr.io/pinniped-os/*` and
-    /// `quay.io/pocketblue/*` with their published cosign keys, default reject.
+    /// `quay.io/pocketblue/*` with their published cosign keys, and the engine publishing
+    /// workflow's keyless identity, default reject.
     pub fn default_policy() -> Self {
+        let mut p = Self::default_policy_v3();
+        p.images.push(ImagePolicy {
+            match_: "ghcr.io/droidc-dev/droidc-engine".into(),
+            keyless: Some(KeylessPolicy {
+                issuer: GITHUB_ACTIONS_ISSUER.into(),
+                subject: Some(
+                    "https://github.com/droidc-dev/droidc/.github/workflows/release.yml@refs/heads/main"
+                        .into(),
+                ),
+                subject_regex: None,
+            }),
+            keys: vec![],
+        });
+        p
+    }
+
+    /// The third built-in default: the second plus `quay.io/pocketblue/*`.
+    fn default_policy_v3() -> Self {
         let mut p = Self::default_policy_v2();
         p.images.push(ImagePolicy {
             match_: "quay.io/pocketblue/*".into(),
@@ -158,8 +177,12 @@ impl Policy {
 
     /// Earlier built-in defaults, oldest first. A `policy.json` equal to one of these was written
     /// by droidc and never edited, so [`Policy::upgrade_default`] may replace it.
-    fn earlier_defaults() -> [Self; 2] {
-        [Self::default_policy_v1(), Self::default_policy_v2()]
+    fn earlier_defaults() -> [Self; 3] {
+        [
+            Self::default_policy_v1(),
+            Self::default_policy_v2(),
+            Self::default_policy_v3(),
+        ]
     }
 
     /// If this is an unedited earlier built-in default, the current default; otherwise `None`.
@@ -218,6 +241,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_policy_trusts_only_the_engine_publishing_workflow() {
+        let p = Policy::default_policy();
+        let entry = p.find("ghcr.io/droidc-dev/droidc-engine").unwrap();
+        assert!(entry.keys.is_empty());
+        let keyless = entry.keyless.as_ref().unwrap();
+        assert_eq!(keyless.issuer, GITHUB_ACTIONS_ISSUER);
+        assert_eq!(
+            keyless.subject.as_deref(),
+            Some("https://github.com/droidc-dev/droidc/.github/workflows/release.yml@refs/heads/main")
+        );
+        assert_eq!(keyless.subject_regex, None);
+        assert!(p.find("ghcr.io/droidc-dev/droidc-engine/other").is_none());
+        assert!(p.find("ghcr.io/droidc-dev/droidc-engine-evil").is_none());
+    }
+
+    #[test]
     fn default_policy_trusts_pinniped_os_with_its_key() {
         let p = Policy::default_policy();
         for repo in [
@@ -273,7 +312,11 @@ mod tests {
 
     #[test]
     fn unedited_earlier_default_upgrades() {
-        for old in [Policy::default_policy_v1(), Policy::default_policy_v2()] {
+        for old in [
+            Policy::default_policy_v1(),
+            Policy::default_policy_v2(),
+            Policy::default_policy_v3(),
+        ] {
             let old = Policy::from_json(&old.to_json()).unwrap();
             assert_eq!(old.upgrade_default(), Some(Policy::default_policy()));
         }
