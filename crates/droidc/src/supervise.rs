@@ -1308,6 +1308,12 @@ pub fn supervise_with(cmd: &[String], opts: &Opts) -> Result<i32> {
     if spec.is_none() && cmd.is_empty() {
         return Err(Error::invalid("supervise needs a command after --"));
     }
+    if entry.as_ref().is_some_and(session::Entry::nested_phosh) {
+        let so = opts.session.as_ref().expect("session entry");
+        if let Err(e) = crate::phoc::set_scale(&so.root, so.params.scale) {
+            eprintln!("warn: could not configure nested Phosh output: {e}");
+        }
+    }
     if spec
         .as_ref()
         .is_some_and(|s| s.renderer == Renderer::Screencast)

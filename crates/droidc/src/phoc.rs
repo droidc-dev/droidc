@@ -1,0 +1,186 @@
+//! Runtime configuration for nested Phosh.
+
+use crate::apps::GuestFs;
+use crate::error::{Context, Error, Result};
+use crate::layout::Root;
+use rustix::fs::{open, openat, Mode, OFlags};
+use std::fs::{self, File};
+use std::io::Write;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+pub const TARGET: &str = "/etc/phosh/phoc.ini";
+const DEFAULT: &str = "/usr/share/phosh/phoc.ini";
+
+fn path(root: &Root) -> PathBuf {
+    root.cdir.join("phoc/phoc.ini")
+}
+
+fn image_config(guest: &GuestFs) -> Result<String> {
+    for name in [TARGET, DEFAULT] {
+        let host = guest
+            .host(Path::new(name))
+            .ok_or_else(|| Error::invalid(format!("cannot resolve {name}")))?;
+        match fs::read_to_string(&host) {
+            Ok(contents) => return Ok(contents),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).context(host.display()),
+        }
+    }
+    Ok(String::new())
+}
+
+fn open_config(root: &Root, flags: OFlags) -> Result<File> {
+    let path = path(root);
+    let dir = path.parent().expect("phoc directory");
+    let fd = open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(std::io::Error::from)
+    .context(dir.display())?;
+    let file = openat(
+        &fd,
+        "phoc.ini",
+        flags | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o644),
+    )
+    .map(File::from)
+    .map_err(std::io::Error::from)
+    .context(path.display())?;
+    let metadata = file.metadata().context(path.display())?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(Error::invalid(format!(
+            "{} is not a private regular file",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
+/// Seed a stable inode before the launcher binds it. Existing sessions may already bind it.
+pub fn prepare(root: &Root, guest: &GuestFs) -> Result<PathBuf> {
+    let path = path(root);
+    let dir = path.parent().expect("phoc directory");
+    fs::create_dir_all(dir).context(dir.display())?;
+    let input = image_config(guest)?;
+    let mut file = match open_config(root, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL) {
+        Ok(file) => file,
+        Err(_) if fs::symlink_metadata(&path).is_ok() => {
+            open_config(root, OFlags::RDONLY)?;
+            return Ok(path);
+        }
+        Err(e) => return Err(e),
+    };
+    file.write_all(input.as_bytes()).context(path.display())?;
+    Ok(path)
+}
+
+fn rewrite(input: &str, scale: f64) -> String {
+    let mut out = String::new();
+    let mut in_output = false;
+    let mut found = false;
+    for line in input.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_output = trimmed == "[output:WL-1]";
+            if in_output && !found {
+                found = true;
+                out.push_str(line);
+                if !line.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(&format!("scale = {scale}\n"));
+                continue;
+            }
+        } else if in_output
+            && trimmed
+                .split_once('=')
+                .is_some_and(|(key, _)| matches!(key.trim(), "mode" | "scale"))
+        {
+            continue;
+        }
+        out.push_str(line);
+    }
+    if !found {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!("[output:WL-1]\nscale = {scale}\n"));
+    }
+    out
+}
+
+/// Update the same inode the launcher bound, using the current image's unmodified configuration.
+pub fn set_scale(root: &Root, scale: f64) -> Result<()> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(Error::invalid(
+            "Phosh session scale must be finite and positive",
+        ));
+    }
+    let path = path(root);
+    let mut file = open_config(root, OFlags::WRONLY)?;
+    let input = image_config(&GuestFs::for_root(root)?)?;
+    let output = rewrite(&input, scale);
+    file.set_len(0).context(path.display())?;
+    file.write_all(output.as_bytes()).context(path.display())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrite_only_changes_nested_output_scale_and_mode() {
+        let input = "[core]\nxwayland = true\n[output:WL-1]\nmode = 360x720\nscale=1\nrotate = 90\n# mode = 1x1\n[output:DSI-1]\nmode = 720x1440\nscale = 2\n";
+        assert_eq!(
+            rewrite(input, 1.5),
+            "[core]\nxwayland = true\n[output:WL-1]\nscale = 1.5\nrotate = 90\n# mode = 1x1\n[output:DSI-1]\nmode = 720x1440\nscale = 2\n"
+        );
+        assert_eq!(
+            rewrite("[core]\nxwayland = false", 2.0),
+            "[core]\nxwayland = false\n[output:WL-1]\nscale = 2\n"
+        );
+        assert_eq!(rewrite("", 1.0), "[output:WL-1]\nscale = 1\n");
+        assert_eq!(
+            rewrite("[output:WL-1]\nmode=1x1\n[output:WL-1]\nscale=3", 2.0),
+            "[output:WL-1]\nscale = 2\n[output:WL-1]\n"
+        );
+    }
+
+    #[test]
+    fn prepare_prefers_etc_then_share_and_preserves_inode() {
+        use std::os::unix::fs::MetadataExt;
+        let t = tempfile::tempdir().unwrap();
+        let root = Root::new(t.path());
+        let image = t.path().join("image");
+        let guest = GuestFs::new(&image, vec![]);
+        let share = image.join("usr/share/phosh/phoc.ini");
+        fs::create_dir_all(share.parent().unwrap()).unwrap();
+        fs::write(&share, "[core]\nxwayland=true\n").unwrap();
+        let path = prepare(&root, &guest).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[core]\nxwayland=true\n"
+        );
+        let inode = fs::metadata(&path).unwrap().ino();
+        let etc = image.join("etc/phosh/phoc.ini");
+        fs::create_dir_all(etc.parent().unwrap()).unwrap();
+        fs::write(&etc, "[output:WL-1]\nmode=360x720\n").unwrap();
+        assert_eq!(
+            image_config(&guest).unwrap(),
+            "[output:WL-1]\nmode=360x720\n"
+        );
+        prepare(&root, &guest).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[core]\nxwayland=true\n"
+        );
+        fs::remove_file(etc).unwrap();
+        fs::remove_file(share).unwrap();
+        assert_eq!(image_config(&guest).unwrap(), "");
+    }
+}

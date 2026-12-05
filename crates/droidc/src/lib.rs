@@ -43,6 +43,7 @@ pub mod network;
 pub mod notifications;
 pub mod open;
 pub mod ownership;
+mod phoc;
 pub mod platform;
 pub mod polkit;
 pub mod power_profiles;
