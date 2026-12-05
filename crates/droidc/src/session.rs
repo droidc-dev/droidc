@@ -810,6 +810,7 @@ mod tests {
         );
         let es = xdg_entries(&g);
         let phosh = es.iter().find(|e| e.id == "sm.puri.Phosh").unwrap();
+        assert!(phosh.nested_phosh());
         assert!(phosh.runnable(), "{:?}", phosh.problem);
         let spec = phosh.spec.as_ref().unwrap();
         assert_eq!(spec.renderer, Renderer::Wayland);
@@ -842,6 +843,7 @@ mod tests {
 
         let mut phosh_headless = phosh.clone();
         phosh_headless.spec.as_mut().unwrap().renderer = Renderer::Screencast;
+        assert!(!phosh_headless.nested_phosh());
         assert!(phosh_headless.compositor_env(false).is_empty());
     }
 

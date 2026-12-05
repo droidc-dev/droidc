@@ -908,6 +908,7 @@ fn default_container_entries(root: &Root) -> Vec<PathBuf> {
         root.var(),
         root.home(),
         root.cgroup(),
+        root.cdir.join("phoc"),
         crate::session::override_path(root),
     ]
 }
@@ -1348,6 +1349,8 @@ mod tests {
         write_manifest(&root, "bbbb", &l2);
         fs::write(root.home().join("root/notes"), "mine").unwrap();
         fs::write(crate::session::override_path(&root), "{}").unwrap();
+        fs::create_dir_all(root.cdir.join("phoc")).unwrap();
+        fs::write(root.cdir.join("phoc/phoc.ini"), "runtime").unwrap();
         let r = remove_container(&root, &em).unwrap();
         assert_eq!(r["removed"], "default");
         for p in default_container_entries(&root) {

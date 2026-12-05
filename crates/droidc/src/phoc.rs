@@ -183,4 +183,22 @@ mod tests {
         fs::remove_file(share).unwrap();
         assert_eq!(image_config(&guest).unwrap(), "");
     }
+
+    #[test]
+    fn refuses_links_to_other_files() {
+        let t = tempfile::tempdir().unwrap();
+        let root = Root::new(t.path());
+        let guest = GuestFs::new(t.path().join("image"), vec![]);
+        let outside = t.path().join("outside");
+        fs::write(&outside, "unchanged").unwrap();
+        let dir = t.path().join("phoc");
+        fs::create_dir(&dir).unwrap();
+        let config = dir.join("phoc.ini");
+        std::os::unix::fs::symlink(&outside, &config).unwrap();
+        assert!(prepare(&root, &guest).is_err());
+        fs::remove_file(&config).unwrap();
+        fs::hard_link(&outside, &config).unwrap();
+        assert!(prepare(&root, &guest).is_err());
+        assert_eq!(fs::read_to_string(outside).unwrap(), "unchanged");
+    }
 }
