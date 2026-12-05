@@ -46,6 +46,14 @@ fn hand_back(root: &Root, file: &impl std::os::fd::AsFd) -> Result<()> {
             )
             .map_err(std::io::Error::from)
             .context("hand back Phosh runtime config")?;
+            if let Some(label) = crate::fsutil::selinux_label(&root.path, true) {
+                let _ = rustix::fs::fsetxattr(
+                    file,
+                    "security.selinux",
+                    &label,
+                    rustix::fs::XattrFlags::empty(),
+                );
+            }
         }
     }
     Ok(())
@@ -263,6 +271,13 @@ mod tests {
         let guest = GuestFs::new(t.path().join("image"), vec![]);
         let config = prepare(&root, &guest).unwrap();
         assert_eq!(fs::metadata(config.parent().unwrap()).unwrap().uid(), 12345);
-        assert_eq!(fs::metadata(config).unwrap().uid(), 12345);
+        assert_eq!(fs::metadata(&config).unwrap().uid(), 12345);
+        if let Some(label) = crate::fsutil::selinux_label(&root.path, true) {
+            assert_eq!(
+                crate::fsutil::selinux_label(config.parent().unwrap(), true),
+                Some(label.clone())
+            );
+            assert_eq!(crate::fsutil::selinux_label(&config, true), Some(label));
+        }
     }
 }
