@@ -579,7 +579,8 @@ fn probe_preload(shim: &std::path::Path, prog: &str, args: &[&str], tries: u32) 
 const GRAPHICAL_TARGET: &str = "droidc-graphical-session.target";
 
 fn graphical_target_unit() -> &'static str {
-    "[Unit]\nDescription=droidc graphical session\nWants=graphical-session.target\nBefore=graphical-session.target\n"
+    // The pre-target already orders itself before graphical-session.target.
+    "[Unit]\nDescription=droidc graphical session\nWants=graphical-session-pre.target\nWants=graphical-session.target\nBefore=graphical-session.target\n"
 }
 
 fn write_graphical_target(runtime: &std::path::Path) -> bool {
@@ -2215,13 +2216,15 @@ mod tests {
     }
 
     #[test]
-    fn graphical_target_unit_is_written_and_pulls_the_target_in() {
+    fn graphical_target_unit_is_written_and_pulls_both_targets_in() {
         let d = tempfile::tempdir().unwrap();
         assert!(write_graphical_target(d.path()));
         let body =
             fs::read_to_string(d.path().join("systemd/user").join(GRAPHICAL_TARGET)).unwrap();
-        assert!(body.contains("Wants=graphical-session.target"));
-        assert!(body.contains("Before=graphical-session.target"));
+        let lines: Vec<_> = body.lines().collect();
+        assert!(lines.contains(&"Wants=graphical-session-pre.target"));
+        assert!(lines.contains(&"Wants=graphical-session.target"));
+        assert!(lines.contains(&"Before=graphical-session.target"));
     }
 
     #[test]
