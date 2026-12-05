@@ -58,6 +58,9 @@ read it and droidc's own registry client can fetch it.
 
 The publishing workflow currently sets the minimum Selkie version to `0.1.0-mvp.1`; update that
 value in both the CI layout and release build when the minimum compatible Selkie version changes.
+The `main` tag is advanced only if the tested commit is still the head of main; every green push
+also gets its own SHA tag. After the first push, a maintainer must make the GHCR package public for
+unauthenticated Selkie builds and devices to pull it.
 
 ## Signing and trust
 

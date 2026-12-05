@@ -229,7 +229,13 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Publish the green main index
-        run: scripts/publish-engine-artifact.sh engine-main "$IMAGE" "pending-${SHA:0:7}" "sha-${SHA:0:7}" main
+        run: |
+          set -euo pipefail
+          scripts/publish-engine-artifact.sh engine-main "$IMAGE" "pending-${SHA:0:7}" "sha-${SHA:0:7}"
+          if [ "$(git ls-remote origin refs/heads/main | cut -f1)" = "$SHA" ]; then
+            digest=$(jq -r '.manifests[0].digest' engine-main/index.json)
+            oras tag "$IMAGE@$digest" main
+          fi
 
   engine-release:
     name: Publish and sign the release engine index
