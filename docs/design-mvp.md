@@ -164,7 +164,11 @@ locally → keep local; deleted locally → stays deleted. First deployment: liv
      "keyless": {"issuer": "https://token.actions.githubusercontent.com",
                  "subject_regex": "^https://github\\.com/projectbluefin/"}},
     {"match": "ghcr.io/ublue-os/*", "keys": ["-----BEGIN PUBLIC KEY-----..."]},
-    {"match": "ghcr.io/pinniped-os/*", "keys": ["-----BEGIN PUBLIC KEY-----..."]}
+    {"match": "ghcr.io/pinniped-os/*", "keys": ["-----BEGIN PUBLIC KEY-----..."]},
+    {"match": "quay.io/pocketblue/*", "keys": ["-----BEGIN PUBLIC KEY-----..."]},
+    {"match": "ghcr.io/droidc-dev/droidc-engine",
+     "keyless": {"issuer": "https://token.actions.githubusercontent.com",
+                 "subject": "https://github.com/droidc-dev/droidc/.github/workflows/release.yml@refs/heads/main"}}
   ]
 }
 ```

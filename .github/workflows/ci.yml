@@ -158,10 +158,16 @@ jobs:
           pattern: '*shim-*'
           path: dist
           merge-multiple: true
+      - uses: oras-project/setup-oras@8d34698a59f5ffe24821f0b48ab62a3de8b64b20 # v1.2.3
+        with:
+          version: 1.2.3
       - name: Test and pack the engine OCI layout
+        env:
+          DROIDC_SELKIE_MIN_VERSION: 0.1.0-mvp.1
         run: |
-          shellcheck scripts/pack-engine-artifact.sh tests/pack-engine-artifact.sh
+          shellcheck scripts/pack-engine-artifact.sh scripts/publish-engine-artifact.sh tests/pack-engine-artifact.sh tests/publish-engine-artifact.sh
           tests/pack-engine-artifact.sh
+          tests/publish-engine-artifact.sh
           chmod +x dist/droidc-x86_64-linux-musl
           DROIDC_HOST_LINK_PROTOCOL=$(dist/droidc-x86_64-linux-musl --json version | jq -er '.data.host_link_protocol')
           export DROIDC_HOST_LINK_PROTOCOL

@@ -81,6 +81,8 @@ default policy for `ghcr.io/pinniped-os/*`, which publishes the droidc-tuned ima
 (`https://github.com/pocketblue/pocketblue/blob/main/cosign.pub`, ECDSA P-256), used by the
 default policy for `quay.io/pocketblue/*`, Pocketblue's Fedora Atomic images for phones and
 tablets.
+The default policy also trusts the exact `release.yml` GitHub Actions identity on `main` for the
+keylessly signed `ghcr.io/droidc-dev/droidc-engine` index.
 A `policy.json` that is an unedited copy of an earlier built-in default is upgraded to the current
 one when droidc loads it; an edited policy is left as it is.
 

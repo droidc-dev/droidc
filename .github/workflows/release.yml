@@ -16,10 +16,6 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: release
-  cancel-in-progress: false
-
 jobs:
   release:
     name: Tag and draft the release (semantic-release)
@@ -29,6 +25,9 @@ jobs:
        github.event.workflow_run.head_branch == 'main' &&
        github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
+    concurrency:
+      group: release
+      cancel-in-progress: false
     environment: release
     permissions:
       contents: write
@@ -164,7 +163,7 @@ jobs:
 
   publish:
     name: Attach assets and publish the release
-    needs: [release, musl, android]
+    needs: [release, musl, android, engine-release]
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -191,3 +190,87 @@ jobs:
         run: |
           gh release upload "$TAG" dist/* --clobber
           gh release edit "$TAG" --draft=false --latest
+
+  engine-main:
+    name: Publish and sign the green main engine index
+    if: >-
+      github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+      id-token: write
+    env:
+      IMAGE: ghcr.io/droidc-dev/droidc-engine
+      SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SHA }}
+          persist-credentials: false
+      - uses: oras-project/setup-oras@8d34698a59f5ffe24821f0b48ab62a3de8b64b20 # v1.2.3
+        with:
+          version: 1.2.3
+      - uses: sigstore/cosign-installer@d7543c93d881b35a8faa02e8e3605f69b7a1ce62 # v3.10.0
+        with:
+          cosign-release: v2.4.3
+      - name: Log in to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Download the green CI layout
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: droidc-engine-oci-layout
+          path: engine-main
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish the green main index
+        run: scripts/publish-engine-artifact.sh engine-main "$IMAGE" "pending-${SHA:0:7}" "sha-${SHA:0:7}" main
+
+  engine-release:
+    name: Publish and sign the release engine index
+    needs: [release, musl, android]
+    if: needs.release.outputs.version != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    env:
+      IMAGE: ghcr.io/droidc-dev/droidc-engine
+      SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+      VERSION: ${{ needs.release.outputs.version }}
+      DROIDC_SELKIE_MIN_VERSION: 0.1.0-mvp.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SHA }}
+          persist-credentials: false
+      - uses: oras-project/setup-oras@8d34698a59f5ffe24821f0b48ab62a3de8b64b20 # v1.2.3
+        with:
+          version: 1.2.3
+      - uses: sigstore/cosign-installer@d7543c93d881b35a8faa02e8e3605f69b7a1ce62 # v3.10.0
+        with:
+          cosign-release: v2.4.3
+      - name: Log in to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Download release binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Pack and publish the release index
+        run: |
+          chmod +x dist/droidc-x86_64-linux-musl
+          export DROIDC_HOST_LINK_PROTOCOL
+          DROIDC_HOST_LINK_PROTOCOL=$(dist/droidc-x86_64-linux-musl --json version | jq -er '.data.host_link_protocol')
+          export DROIDC_ARTIFACT_VERSION="$VERSION" DROIDC_ARTIFACT_REVISION="$SHA"
+          scripts/pack-engine-artifact.sh dist engine-release
+          scripts/publish-engine-artifact.sh engine-release "$IMAGE" "release-${SHA:0:7}" "v$VERSION"
