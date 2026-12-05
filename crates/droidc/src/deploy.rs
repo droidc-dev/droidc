@@ -1586,7 +1586,7 @@ mod tests {
                 )
                 .bytes(),
         );
-        do_install(&root, &ld, "bbbb", layers, LinkKind::Copy);
+        let mut record = do_install(&root, &ld, "bbbb", layers, LinkKind::Copy);
         let rootfs = root.cdir.join("current/rootfs");
         let share = rootfs.join("usr/share/phosh/phoc.ini");
         let spec = crate::status::shell_spec(&root, Launcher::Proot).unwrap();
@@ -1610,6 +1610,24 @@ mod tests {
             fs::read_to_string(&share).unwrap(),
             "[output:WL-1]\nmode = 360x720\n"
         );
+        let fonts = _d.path().join("android-fonts");
+        fs::create_dir(&fonts).unwrap();
+        record.insecure = false;
+        record.signature.verified = true;
+        write_record(&root.deployment("bbbb").join("deployment.json"), &record).unwrap();
+        let both =
+            crate::status::shell_spec_with_fonts(&root, Launcher::Proot, &fonts, None, false)
+                .unwrap();
+        assert!(both.rootfs.ends_with("/deployments/bbbb/rootfs"));
+        assert!(both
+            .binds
+            .iter()
+            .any(|b| b.guest == config.guest && b.host == config.host));
+        assert!(both
+            .binds
+            .iter()
+            .any(|b| b.guest == "/run/droidc/android-fonts" && b.host == fonts.to_str().unwrap()));
+        assert!(both.env["FONTCONFIG_FILE"].starts_with("/run/droidc/fontconfig-"));
         let chroot = crate::status::shell_spec(&root, Launcher::Chroot).unwrap();
         assert!(!chroot.binds.iter().any(|b| b.guest == config.guest));
         let LauncherSpec::Chroot { warnings, .. } = chroot.launcher else {
@@ -1624,8 +1642,15 @@ mod tests {
         assert!(!chroot.binds.iter().any(|b| b.guest == config.guest));
         assert!(!rootfs.join("etc/phosh/phoc.ini").exists());
         fs::write(rootfs.join("etc/phosh/phoc.ini"), "[core]\n").unwrap();
-        let chroot = crate::status::shell_spec(&root, Launcher::Chroot).unwrap();
+        let chroot =
+            crate::status::shell_spec_with_fonts(&root, Launcher::Chroot, &fonts, None, false)
+                .unwrap();
         assert!(chroot.binds.iter().any(|b| b.guest == config.guest));
+        assert!(!chroot
+            .binds
+            .iter()
+            .any(|b| b.guest == "/run/droidc/android-fonts"));
+        assert!(!chroot.env.contains_key("FONTCONFIG_FILE"));
     }
 
     #[test]
