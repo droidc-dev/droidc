@@ -8,7 +8,8 @@ use droidc::platform::Platform;
 use droidc::registry::HttpConfig;
 use droidc::session::{self, Renderer, SessionSpec};
 use droidc::{
-    apps, bridge, enter, logcat, login1, ownership, polkit, status, supervise, system_settings,
+    apps, bridge, doctor, enter, logcat, login1, ownership, polkit, status, supervise,
+    system_settings,
 };
 use serde_json::Value;
 use std::path::PathBuf;
@@ -66,6 +67,8 @@ enum Cmd {
     Rollback,
     /// Show current, previous and staged
     Status,
+    /// Check the current process's guest preload configuration
+    Doctor,
     /// Applications in the current deployment, from its desktop entries
     Apps,
     /// Remove unreferenced deployments and blobs
@@ -391,6 +394,9 @@ fn target(cli: &Cli) -> Result<Root> {
 }
 
 fn run(cli: &Cli, em: &Emitter) -> Result<(&'static str, Value)> {
+    if matches!(cli.cmd, Cmd::Doctor) {
+        return Ok(("doctor", doctor::check()));
+    }
     if matches!(cli.cmd, Cmd::Version) {
         return Ok((
             "version",
@@ -453,7 +459,8 @@ fn run(cli: &Cli, em: &Emitter) -> Result<(&'static str, Value)> {
             "container",
             deploy::remove_container(&Root::with_container(&root.path, name)?, em)?,
         )),
-        Cmd::Version
+        Cmd::Doctor
+        | Cmd::Version
         | Cmd::Supervise { .. }
         | Cmd::UserServices { .. }
         | Cmd::SpawnServer { .. }

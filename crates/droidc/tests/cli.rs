@@ -74,6 +74,25 @@ fn status_reports_the_version() {
 }
 
 #[test]
+fn doctor_reports_preload_configuration_without_a_deployment() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("custom-ifshim.so");
+    let out = droidc()
+        .args(["--json", "doctor"])
+        .env("DROIDC_CONTAINER", "invalid/name")
+        .env("DROIDC_IFSHIM", &path)
+        .env("LD_PRELOAD", &path)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["event"], "result");
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["data"]["network_shim"]["state"], "configured");
+    assert_eq!(result["data"]["network_shim"]["ld_preload"], true);
+}
+
+#[test]
 fn session_without_a_subcommand_shows() {
     let d = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
