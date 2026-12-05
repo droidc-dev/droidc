@@ -1,4 +1,4 @@
-//! A control-only native PipeWire client, so static builds need neither libpipewire nor pw-link.
+//! A control-only native `PipeWire` client, so static builds need neither libpipewire nor pw-link.
 //!
 //! Protocol v3 uses native-endian words and eight-byte-aligned SPA PODs. We never bind media
 //! objects or receive their shared-memory descriptors: ordinary socket reads discard ancillary
@@ -146,7 +146,7 @@ struct Client {
 }
 
 impl Client {
-    fn send(&mut self, id: u32, opcode: u8, payload: Vec<u8>) -> io::Result<u32> {
+    fn send(&mut self, id: u32, opcode: u8, mut payload: Vec<u8>) -> io::Result<u32> {
         let sequence = self.sequence;
         self.sequence = (sequence + 1) & (ASYNC - 1);
         let size = u32::try_from(payload.len()).map_err(|_| invalid("PipeWire frame too large"))?;
@@ -157,7 +157,7 @@ impl Client {
         for word in [id, (u32::from(opcode) << 24) | size, sequence, 0] {
             frame.extend_from_slice(&word.to_ne_bytes());
         }
-        frame.extend_from_slice(&payload);
+        frame.append(&mut payload);
         let mut bytes = frame.as_slice();
         while !bytes.is_empty() {
             self.stream
@@ -199,7 +199,7 @@ impl Client {
     fn dispatch(&mut self, id: u32, opcode: u8, payload: &[u8]) -> io::Result<Option<u32>> {
         match (id, opcode) {
             (0, 1 | 2) => {
-                let mut pod = Pod::structure(&payload)?;
+                let mut pod = Pod::structure(payload)?;
                 let object = pod.int()?;
                 let seq = pod.int()?;
                 pod.end()?;
@@ -210,7 +210,7 @@ impl Client {
                 }
             }
             (0, 3) => {
-                let mut pod = Pod::structure(&payload)?;
+                let mut pod = Pod::structure(payload)?;
                 let object = pod.int()?;
                 let seq = pod.int()?;
                 let result = i32::from_ne_bytes(pod.int()?.to_ne_bytes());
@@ -220,28 +220,28 @@ impl Client {
                 )));
             }
             (0, 4) => {
-                let mut pod = Pod::structure(&payload)?;
+                let mut pod = Pod::structure(payload)?;
                 if pod.int()? == 3 {
                     return Err(invalid("PipeWire removed the link"));
                 }
             }
             (0, 5 | 8) => {
-                let mut pod = Pod::structure(&payload)?;
+                let mut pod = Pod::structure(payload)?;
                 let proxy = pod.int()?;
                 let _global = pod.int()?;
                 if proxy == 3 {
                     self.bound = true;
                 }
             }
-            (2, 0) => self.graph.global(&payload)?,
+            (2, 0) => self.graph.global(payload)?,
             (2, 1) => {
-                let mut pod = Pod::structure(&payload)?;
+                let mut pod = Pod::structure(payload)?;
                 let id = pod.int()?;
                 pod.end()?;
                 self.graph.remove(id);
             }
             (3, 0) => {
-                let mut pod = Pod::structure(&payload)?;
+                let mut pod = Pod::structure(payload)?;
                 for _ in 0..5 {
                     pod.int()?;
                 }
@@ -552,7 +552,7 @@ mod tests {
     fn directory() -> tempfile::TempDir {
         tempfile::Builder::new()
             .prefix("pw-")
-            .tempdir_in("/tmp")
+            .tempdir()
             .unwrap()
     }
 
@@ -705,6 +705,12 @@ mod tests {
             handshake(server);
             nodes(server);
             ports(server);
+            server
+                .send(0, 1, structure(&[int(0), int(ASYNC | 0x63)]))
+                .unwrap();
+            server
+                .send(0, 1, structure(&[int(2), int(ASYNC | 3)]))
+                .unwrap();
             // Unrelated interface properties need not have the Node/Port schema.
             server
                 .send(
@@ -985,12 +991,75 @@ mod tests {
     }
 
     #[test]
+    fn pod_accepts_standard_footer_but_rejects_malformed_footer() {
+        let footer = structure(&[
+            value(3, &0_u32.to_ne_bytes()),
+            structure(&[value(5, &16_u64.to_ne_bytes())]),
+        ]);
+        let mut bytes = structure(&[int(0), int(ASYNC)]);
+        bytes.extend_from_slice(&footer);
+        let mut pod = Pod::structure(&bytes).unwrap();
+        assert_eq!(pod.int().unwrap(), 0);
+        assert_eq!(pod.int().unwrap(), ASYNC);
+        pod.end().unwrap();
+        for footer in [
+            structure(&[int(0), structure(&[])]),
+            structure(&[value(3, &[0])]),
+            structure(&[value(3, &0_u32.to_ne_bytes()), int(0)]),
+        ] {
+            let mut bytes = structure(&[]);
+            bytes.extend_from_slice(&footer);
+            assert!(Pod::structure(&bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn send_bounds_payload_size_and_blocked_writes() {
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let mut client = server(stream);
+        assert_eq!(
+            client
+                .send(0, 1, vec![0; MAX_FRAME + 1])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let start = Instant::now();
+        client.deadline = start + Duration::from_millis(100);
+        let error = client.send(0, 1, vec![0; MAX_FRAME]).unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ));
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn wire_uses_spa_struct_14_and_native_endian_v3_header() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        server(stream).send(0, 1, structure(&[int(3)])).unwrap();
+        let mut bytes = [0; 40];
+        peer.read_exact(&mut bytes).unwrap();
+        let words: Vec<_> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_ne_bytes(*word))
+            .collect();
+        assert_eq!(words, [0, (1 << 24) | 0x18, 0, 0, 16, 14, 4, 4, 3, 0]);
+    }
+
+    #[test]
     fn framing_rejects_oversize_truncation_and_partial_reads_are_deadline_bounded() {
         for mode in 0..4 {
             let (mut reader, mut writer) = UnixStream::pair().unwrap();
             let handle = thread::spawn(move || match mode {
                 0 | 1 => {
-                    let size = if mode == 0 { MAX_FRAME as u32 + 1 } else { 8 };
+                    let size = if mode == 0 {
+                        u32::try_from(MAX_FRAME).unwrap() + 1
+                    } else {
+                        8
+                    };
                     let fds = if mode == 1 { 1025 } else { 0 };
                     for word in [0_u32, size, 0, fds] {
                         writer.write_all(&word.to_ne_bytes()).unwrap();
@@ -1129,23 +1198,9 @@ mod tests {
         handle.join().unwrap();
     }
 
-    #[test]
-    fn live_video_fallback_delivers_frame_and_wait_removes_link() {
-        let _lock = crate::supervise::CHILD_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !available("pipewire", &["--version"])
-            || !available("pw-dump", &["--version"])
-            || !available("gst-inspect-1.0", &["pipewiresrc"])
-            || !available("gst-inspect-1.0", &["pipewiresink"])
-            || !available("gst-inspect-1.0", &["videotestsrc"])
-        {
-            eprintln!("skip: live video link needs PipeWire and GStreamer PipeWire/base plugins");
-            return;
-        }
-        let dir = directory();
-        let endpoint = dir.path().join("pipewire-0");
-        let config = dir.path().join("pipewire.conf");
+    fn live_server(dir: &std::path::Path) -> (Process, Process, u32) {
+        let endpoint = dir.join("pipewire-0");
+        let config = dir.join("pipewire.conf");
         std::fs::write(
             &config,
             "context.properties = { core.daemon = true core.name = pipewire-0 }\n\
@@ -1159,11 +1214,7 @@ mod tests {
              ]\n",
         )
         .unwrap();
-        let _env = Environment::set(&[
-            ("PIPEWIRE_RUNTIME_DIR", dir.path().as_os_str()),
-            ("PIPEWIRE_REMOTE", endpoint.as_os_str()),
-        ]);
-        let daemon_log = std::fs::File::create(dir.path().join("daemon.log")).unwrap();
+        let daemon_log = std::fs::File::create(dir.join("daemon.log")).unwrap();
         let mut daemon = Process(
             Command::new("pipewire")
                 .arg("-c")
@@ -1179,7 +1230,7 @@ mod tests {
             assert!(Instant::now() < deadline, "PipeWire socket did not appear");
             thread::sleep(Duration::from_millis(20));
         }
-        let producer_log = std::fs::File::create(dir.path().join("producer.log")).unwrap();
+        let producer_log = std::fs::File::create(dir.join("producer.log")).unwrap();
         let mut producer = Process(
             Command::new("gst-launch-1.0")
                 .args([
@@ -1203,7 +1254,7 @@ mod tests {
             assert!(
                 producer.0.try_wait().unwrap().is_none(),
                 "video producer exited: {}",
-                std::fs::read_to_string(dir.path().join("producer.log")).unwrap()
+                std::fs::read_to_string(dir.join("producer.log")).unwrap()
             );
             if let Some(node) = snapshot().as_array().unwrap().iter().find(|object| {
                 object["type"] == NODE
@@ -1218,6 +1269,30 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(20));
         };
+        (daemon, producer, node)
+    }
+
+    #[test]
+    fn live_video_fallback_delivers_frame_and_wait_removes_link() {
+        let _lock = crate::supervise::CHILD_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !available("pipewire", &["--version"])
+            || !available("pw-dump", &["--version"])
+            || !available("gst-inspect-1.0", &["pipewiresrc"])
+            || !available("gst-inspect-1.0", &["pipewiresink"])
+            || !available("gst-inspect-1.0", &["videotestsrc"])
+        {
+            eprintln!("skip: live video link needs PipeWire and GStreamer PipeWire/base plugins");
+            return;
+        }
+        let dir = directory();
+        let endpoint = dir.path().join("pipewire-0");
+        let _env = Environment::set(&[
+            ("PIPEWIRE_RUNTIME_DIR", dir.path().as_os_str()),
+            ("PIPEWIRE_REMOTE", endpoint.as_os_str()),
+        ]);
+        let (_daemon, _producer, node) = live_server(dir.path());
         let tail = [
             "video/x-raw,format=BGRx,width=32,height=24",
             "!",
@@ -1241,7 +1316,7 @@ mod tests {
                 std::fs::read_to_string(dir.path().join("producer.log")).unwrap()
             )
         });
-        assert!(capture._link.is_some());
+        assert!(capture.link.is_some());
         let mut output = capture.child.stdout.take().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let reader = thread::spawn(move || {
@@ -1255,12 +1330,16 @@ mod tests {
         let linked = has_link(&snapshot(), node);
         capture.kill().unwrap();
         capture.wait().unwrap();
-        assert!(capture._link.is_none());
+        assert!(capture.link.is_none());
         reader.join().unwrap();
         let frame = frame.expect("no video frame received").unwrap();
         assert!(linked, "native link was not registered");
         assert!(
-            frame.chunks_exact(4).all(|pixel| pixel[..3] == [0, 0, 255]),
+            frame
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[..3] == [0, 0, 255]),
             "expected a solid red BGRx frame"
         );
         let cleanup_deadline = Instant::now() + TIMEOUT;

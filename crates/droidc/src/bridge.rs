@@ -502,7 +502,7 @@ struct GstCapture {
     child: std::process::Child,
     diagnostics: Option<std::thread::JoinHandle<String>>,
     /// The native client's connection owns the link until this capture ends.
-    _link: Option<pipewire::Link>,
+    link: Option<pipewire::Link>,
 }
 
 impl GstCapture {
@@ -515,7 +515,7 @@ impl GstCapture {
 
     fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
         let status = self.child.wait()?;
-        self._link = None;
+        self.link = None;
         self.finish_diagnostics();
         Ok(status)
     }
@@ -577,7 +577,7 @@ fn spawn_capture_with(
     let mut gst = GstCapture {
         child,
         diagnostics: Some(std::thread::spawn(move || capture_stderr(stderr))),
-        _link: None,
+        link: None,
     };
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -611,7 +611,7 @@ fn spawn_capture_with(
                     deadline.saturating_duration_since(Instant::now()),
                 ) {
                     Ok(link) => {
-                        gst._link = Some(link);
+                        gst.link = Some(link);
                         return Ok(gst);
                     }
                     Err(e) => {
@@ -1864,7 +1864,7 @@ mod tests {
             std::fs::read_to_string(dir.path().join("link-args")).unwrap(),
             format!("42\n{}\n", capture_name())
         );
-        assert!(capture._link.is_none());
+        assert!(capture.link.is_none());
         assert!(capture.diagnostics.is_some());
         assert!(!capture.wait().unwrap().success());
         assert!(capture.diagnostics.is_none());
