@@ -143,20 +143,74 @@ separately. Later integration points add kinds in both directions.
   it is backgrounded, instead of leaving Android's phantom-process killer to pick victims.
 - `/proc/pressure/*` is likely unavailable to apps; `LowMemoryMonitor` fed by `onTrimMemory` replaces
   what `systemd-oomd` and GNOME read there.
-- Unit output no longer vanishes: with `DROIDC_LOGCAT` set, the stdout/stderr of every unit and the
-  manager's own messages reach logcat under the unit's identifier.
+- Unit output is kept in the guest's journal (or the bounded fallback described below).
+  `DROIDC_LOGCAT` additionally forwards it to Android under the unit's identifier.
 
-## Logcat (implemented)
+## User units without kernel support
+
+Under the cgroup shim, the keeper runtime-masks `podman-auto-update.timer` and its service: rootless
+Podman requires kernel cgroups and user namespaces, not the shim's accounting directory. It also
+masks `xdg-document-portal.service` when `/dev/fuse` cannot be opened read/write (including Android
+app uids). GNOME and GTK portal backends are skipped without a graphical display and stopped with
+`graphical-session.target`; a new desktop session clears only their failed state before activation.
+
+Without a document portal, Flatpak apps cannot receive file-chooser picks. With `droidc host-link`
+running, droidc's non-FUSE document store provides Android Open/Save picks for one app per document
+(see the file-chooser row above); it is not a general FUSE document filesystem. Folder picks and
+sharing one document between multiple apps are not supported. The native portal remains available on
+Linux where FUSE can be opened.
+
+## Guest journals and logcat
 
 `droidc log [-p debug|info|warn|error] [-t tag] message...` writes one message from a script, in the
 guest or on the host, whatever `DROIDC_LOGCAT` says. Checked on a Galaxy Tab S10+ (Android 16, SELinux
 enforcing): from the adb shell uid, from Selkie's app uid, and from inside proot, each shows up in
 `adb logcat -v uid` under the right uid with the right priority.
 
+The user-services keeper first tries the image's `systemd-journald`, before either bus or the user
+manager starts. It opens the native journal and stdout sockets itself. Read unit output with:
+
+```sh
+journalctl --user -n 50
+journalctl --user -u xdg-desktop-portal-gtk.service -f
+```
+
+Runtime defaults use `/run/log/journal`, with `Storage=volatile`, `RuntimeMaxUse=16M`,
+`RuntimeMaxFileSize=4M` and `RuntimeMaxFiles=4`; explicit image settings are respected. No privileged
+system daemon or real PID 1 is required. Journald sees a system-style user-slice prefix through cgshim
+so it can identify `_SYSTEMD_USER_UNIT` while the user manager keeps its existing cgroup view.
+Volatile journald stores user messages in system journal files; in this single-user guest, runtime
+`user-UID.journal` aliases let `journalctl --user` open those files, including archived rotations.
+These aliases are not multi-user access isolation. The journald-only `CGSHIM_JOURNAL_UID` setting
+provides `_SYSTEMD_OWNER_UID` attribution; `_UID` remains the sender's socket credentials.
+These runtime logs last only as long as the guest's `/run` does; they are not an audit log.
+`DROIDC_SYSTEMD_STDIO=inherit` is a debugging override that sends unit stdout/stderr to the keeper
+instead of the journal; leave it unset for guest-readable unit output.
+
+If journald is missing or cannot start, the keeper warns and uses droidc's socket stand-in. This is
+**not a journal-file implementation**: `journalctl` cannot read it. Records, including the unit name
+separately from the syslog identifier, are retained in a private, size-capped (1 MiB) NDJSON file at
+`$XDG_RUNTIME_DIR/droidc/journal.log`. Read it without logcat:
+
+```sh
+droidc log --read
+droidc log --read -u xdg-desktop-portal-gtk.service -f
+```
+
+Use the full unit name in fallback filters. The newest records are retained when the cap is reached.
+If native journald exits, new connections use the fallback; restart already-running units to reconnect
+their stdout/stderr streams. `systemctl --user status UNIT` is still useful for exit status, with
+`journalctl --user -u UNIT` (native) or `droidc log --read -u UNIT` (fallback) as its log companion.
+Both implementations accept syslog at `/run/systemd/journal/dev-log`. A launcher with a private,
+writable `/dev` can link `/dev/log` there. When Android's `/dev` is bound read-only, use
+`logger --socket /run/systemd/journal/dev-log MESSAGE`; droidc does not modify the host's `/dev`.
+Native stdout and `journalctl --user -u` retrieval are covered by an unprivileged, isolated proot
+integration test using the host's real systemd binaries; this is not Android device validation.
 
 `DROIDC_LOGCAT=off|auto|debug|info|warn|error` (default off; `auto` means info). `supervise` binds the
-journal's datagram socket (`sd_journal_send`, the manager's log) and, with `--systemd`, its stdout
-stream socket, and forwards what arrives to `/dev/socket/logdw`, which is how `liblog` itself writes.
+journal's datagram and stdout sockets in fallback mode; with native journald it follows journal
+records instead. With forwarding enabled, records reach `/dev/socket/logdw`, which is how `liblog`
+itself writes.
 The identifier is the tag; journal `PRIORITY` (and `<N>` prefixes on unit output) become the Android
 priority; long lines are split. Opt-in because guest logs can hold paths and user names and logcat
 lands in bug reports; logd also throttles floods, so debug level on a busy shell will lose lines.

@@ -41,7 +41,7 @@ re-parented orphans was false under proot). Now:
 | --- | --- |
 | Subreaper | done; `tests/supervise.rs` fails without it |
 | `droidc login1` (logind stand-in, system bus) | done; `login1.rs`, tested against a private `dbus-daemon`, `loginctl` included (`GetAll("")` via `dbus_properties.rs`) |
-| Journal socket stand-in in systemd mode | done |
+| Guest-readable journal | image's journald first; bounded socket stand-in if it cannot start |
 | Image inventory | `tests/inventory-image.sh` + a `measure-bluefin` step (not yet run in CI) |
 | cgroup shim + real `systemd --user` | `crates/cgshim` + `supervise --systemd=on` (off by default) |
 | cgroup accounting helper | `cgroups.rs` |
@@ -54,6 +54,27 @@ with a five-second deadline per unit.
 `droidc-graphical-session.target` pulls in both `graphical-session-pre.target` and
 `graphical-session.target`. Systemd orders the pre-target first, so enabled setup units such as
 `xdg-user-dirs.service` can initialize the XDG folder mappings before graphical session services start.
+Stopping droidc's target propagates to both systemd targets. Runtime drop-ins make the GNOME and GTK
+portal backends part of `graphical-session.target` and condition their activation on a display in the
+user manager's environment. A headless terminal therefore skips them rather than recording a display
+failure; when a desktop starts, droidc supplies its display and resets only those backends' failed state.
+
+On the fake cgroup tree, `podman-auto-update.timer` and its service are runtime-masked: the shim does
+not provide the kernel cgroups or user namespaces rootless Podman needs. When `/dev/fuse` cannot be
+opened read/write, `xdg-document-portal.service` is runtime-masked too. These masks live under
+`$XDG_RUNTIME_DIR/systemd/user`, not in the image or the user's persistent configuration.
+See [Android integration](android-integration.md) for the document-portal replacement and limitations.
+
+The separately tracked fast-oneshot timeout (`systemd-tmpfiles-clean` exiting successfully but remaining
+activating) is the cgroup-empty notification race addressed by [PR #273](https://github.com/droidc-dev/droidc/pull/273),
+not a reason to mask tmpfiles or increase start timeouts.
+
+The keeper starts the image's `systemd-journald` before the buses and user manager, so
+`journalctl --user -u UNIT` can read native records. If it cannot run, the keeper reports the fallback:
+`droidc log --read [-u UNIT] [-f]` reads a private, 1 MiB capped
+`$XDG_RUNTIME_DIR/droidc/journal.log`, not a real journal file. `DROIDC_JOURNAL=stderr` and
+`DROIDC_LOGCAT` remain optional extra destinations, rather than the only way to see unit output.
+See [Android integration](android-integration.md#guest-journals-and-logcat) for retention and commands.
 
 ## Results so far
 

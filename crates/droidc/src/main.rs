@@ -198,14 +198,23 @@ enum Cmd {
         #[arg(long, default_value_t = 2000)]
         poll: u64,
     },
-    /// Write one message to Android's log (logcat), from the guest or the host
+    /// Read the guest's fallback journal, or write one message to Android's log
     Log {
         /// debug, info, warn or error
         #[arg(short, long, default_value = "info")]
         priority: String,
         #[arg(short, long, default_value = "droidc")]
         tag: String,
-        #[arg(required = true, trailing_var_arg = true)]
+        /// Read XDG_RUNTIME_DIR/droidc/journal.log instead of writing to logcat
+        #[arg(long, conflicts_with_all = ["message", "priority", "tag"])]
+        read: bool,
+        /// Only show records belonging to this user unit (not its syslog identifier)
+        #[arg(short, long, requires = "read")]
+        unit: Option<String>,
+        /// Follow new fallback records
+        #[arg(short = 'f', long, requires = "read")]
+        follow: bool,
+        #[arg(required_unless_present = "read", trailing_var_arg = true)]
         message: Vec<String>,
     },
     /// (inside the guest) answer org.freedesktop.login1 on the system bus (stand-in for logind)
@@ -658,10 +667,31 @@ fn main() {
     if let Cmd::Log {
         priority,
         tag,
+        read,
+        unit,
+        follow,
         message,
     } = &cli.cmd
     {
-        std::process::exit(match logcat::write(priority, tag, &message.join(" ")) {
+        let result = if *read {
+            std::env::var_os("XDG_RUNTIME_DIR")
+                .filter(|dir| !dir.is_empty())
+                .ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::NotFound, "XDG_RUNTIME_DIR is not set")
+                })
+                .and_then(|dir| {
+                    droidc::journal::read(
+                        &PathBuf::from(dir),
+                        unit.as_deref(),
+                        *follow,
+                        &mut std::io::stdout().lock(),
+                    )
+                })
+                .map_err(|e| e.to_string())
+        } else {
+            logcat::write(priority, tag, &message.join(" ")).map_err(|e| e.to_string())
+        };
+        std::process::exit(match result {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("droidc log: {e}");

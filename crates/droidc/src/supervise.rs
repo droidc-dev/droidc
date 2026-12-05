@@ -580,13 +580,72 @@ const GRAPHICAL_TARGET: &str = "droidc-graphical-session.target";
 
 fn graphical_target_unit() -> &'static str {
     // The pre-target already orders itself before graphical-session.target.
-    "[Unit]\nDescription=droidc graphical session\nWants=graphical-session-pre.target\nWants=graphical-session.target\nBefore=graphical-session.target\n"
+    "[Unit]\nDescription=droidc graphical session\nWants=graphical-session-pre.target\nWants=graphical-session.target\nBefore=graphical-session.target\nPropagatesStopTo=graphical-session.target graphical-session-pre.target\n"
 }
 
 fn write_graphical_target(runtime: &std::path::Path) -> bool {
     let dest = runtime.join("systemd/user");
     fs::create_dir_all(&dest).is_ok()
         && fs::write(dest.join(GRAPHICAL_TARGET), graphical_target_unit()).is_ok()
+}
+
+const PORTAL_BACKENDS: [&str; 2] = [
+    "xdg-desktop-portal-gnome.service",
+    "xdg-desktop-portal-gtk.service",
+];
+
+/// A keeper also serves headless terminals. D-Bus activation must skip display-dependent backends
+/// until a session supplies its display, and stop them when that session ends.
+fn configure_user_units(
+    runtime: &std::path::Path,
+    fake_cgroup: bool,
+    fuse_available: bool,
+) -> Result<()> {
+    let dest = runtime.join("systemd/user");
+    fs::create_dir_all(&dest).context(dest.display())?;
+    for (name, unsupported) in [
+        ("podman-auto-update.timer", fake_cgroup),
+        ("podman-auto-update.service", fake_cgroup),
+        ("xdg-document-portal.service", !fuse_available),
+    ] {
+        let at = dest.join(name);
+        let marker = runtime.join("droidc/masked-units").join(name);
+        if unsupported {
+            // A user's existing runtime mask or replacement unit is theirs, not ours to undo.
+            if fs::symlink_metadata(&at).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                fs::create_dir_all(marker.parent().expect("mask directory"))
+                    .context(marker.display())?;
+                if !marker.exists() {
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&marker)
+                        .context(marker.display())?;
+                }
+                if mask_units(runtime, &[name.to_string()]) != 1 {
+                    let _ = fs::remove_file(&marker);
+                    return Err(Error::internal(format!("could not mask {}", at.display())));
+                }
+            }
+        } else if marker.is_file() {
+            if fs::read_link(&at).is_ok_and(|p| p == std::path::Path::new("/dev/null")) {
+                fs::remove_file(&at).context(at.display())?;
+            }
+            fs::remove_file(&marker).context(marker.display())?;
+        }
+    }
+    for name in PORTAL_BACKENDS {
+        let dropin = dest.join(format!("{name}.d"));
+        fs::create_dir_all(&dropin).context(dropin.display())?;
+        let at = dropin.join("droidc-graphical-session.conf");
+        fs::write(
+            &at,
+            "[Unit]\nAfter=graphical-session.target\nPartOf=graphical-session.target\n\
+             ConditionEnvironment=|WAYLAND_DISPLAY\nConditionEnvironment=|DISPLAY\n",
+        )
+        .context(at.display())?;
+    }
+    Ok(())
 }
 
 /// Unit files the user manager reads from `$XDG_RUNTIME_DIR/systemd/user`, which outrank the image's own
@@ -783,16 +842,10 @@ fn start_systemd_user(
 ) -> Result<Child> {
     let preload = prepend_preload(shim, std::env::var("LD_PRELOAD").ok().as_deref());
     let mut cmd = Command::new(bin);
-    // Like the log level, the target only sticks as an argument: the stand-in journal socket would
-    // otherwise swallow the manager's own messages.
-    let target = if crate::journal::print_enabled() {
-        "journal"
-    } else {
-        "console"
-    };
-    cmd.args(["--user", &format!("--log-target={target}")]);
-    // Without journald the units' output is discarded; `DROIDC_SYSTEMD_STDIO=inherit` sends it to our
-    // stdout instead (CI logs, debugging).
+    // The argument keeps the manager's own messages in the same journal as unit output.
+    cmd.args(["--user", "--log-target=journal"]);
+    // `DROIDC_SYSTEMD_STDIO=inherit` sends unit output to our stdout instead of the journal
+    // (CI logs, debugging).
     if std::env::var("DROIDC_SYSTEMD_STDIO").as_deref() == Ok("inherit") {
         cmd.args([
             "--default-standard-output=inherit",
@@ -811,8 +864,10 @@ fn start_systemd_user(
     }
     cmd.env("LD_PRELOAD", preload)
         .env("XDG_RUNTIME_DIR", dir)
-        .env("SYSTEMD_LOG_TARGET", target)
+        .env("SYSTEMD_LOG_TARGET", "journal")
         .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DISPLAY")
+        .env_remove("XAUTHORITY")
         .stdin(Stdio::null())
         .spawn()
         .context(bin.display())
@@ -975,6 +1030,8 @@ fn start_system_services() -> Vec<Child> {
 #[derive(Debug)]
 pub(crate) struct UserServices {
     children: Vec<Child>,
+    journal: Option<(u32, PathBuf)>,
+    journal_forwarder: Option<u32>,
     /// Index in `children` of the bus's owner (`dbus-daemon` or `systemd --user`), started again if it goes.
     owner: Option<usize>,
     shim: Option<PathBuf>,
@@ -992,7 +1049,7 @@ impl UserServices {
         // Already reaped by the keeper's wait; nothing left to wait for.
         #[allow(clippy::zombie_processes)]
         drop(self.children.remove(i));
-        match self.owner {
+        let owner_reaped = match self.owner {
             Some(o) if o == i => {
                 self.owner = None;
                 true
@@ -1002,7 +1059,24 @@ impl UserServices {
                 false
             }
             _ => false,
+        };
+        if self.journal_forwarder == Some(pid) {
+            self.journal_forwarder = None;
         }
+        if self.journal.as_ref().is_some_and(|(id, _)| *id == pid) {
+            if let Some((_, runtime)) = self.journal.take() {
+                if let Some(forwarder) = self.journal_forwarder.take() {
+                    stop_all(&[forwarder], Duration::from_secs(1));
+                    self.reaped(forwarder);
+                }
+                eprintln!(
+                    "warn: journald exited; new unit logs use droidc log --read; \
+                     restart active units to reconnect their output"
+                );
+                crate::journal::start_fallback(&runtime, true);
+            }
+        }
+        owner_reaped
     }
 
     /// Start the bus's owner again, on the same socket.
@@ -1031,6 +1105,8 @@ impl UserServices {
         stop_all(&pids, Duration::from_secs(3));
         self.children.clear();
         self.owner = None;
+        self.journal = None;
+        self.journal_forwarder = None;
     }
 }
 
@@ -1065,12 +1141,23 @@ pub(crate) fn start_user_services(
     std::env::remove_var("DBUS_SESSION_BUS_ADDRESS");
     let mut svc = UserServices {
         children: Vec::new(),
+        journal: None,
+        journal_forwarder: None,
         owner: None,
         shim: shim.clone(),
         systemd: false,
         bus: String::new(),
         system_bus: None,
     };
+    // Both buses can activate programs that log, even without a user manager.
+    if let Some(child) = crate::journal::start_services(dir, true) {
+        svc.journal = Some((child.id(), dir.to_path_buf()));
+        svc.children.push(child);
+        if let Some(forwarder) = crate::journal::start_forwarding() {
+            svc.journal_forwarder = Some(forwarder.id());
+            svc.children.push(forwarder);
+        }
+    }
     if shim.is_some() {
         // What the user manager's units expect on the system bus: a bus, and logind answering on it
         // (`systemd --user` itself logs "Failed to connect to system bus" without one).
@@ -1081,7 +1168,6 @@ pub(crate) fn start_user_services(
     // would add them. Reaped with the rest.
     svc.children.extend(crate::boot::start_flatpak_remotes());
     if let Some(shim) = &shim {
-        crate::journal::start(true);
         explain_shim_access(shim);
         probe_preload(shim, "true", &[], 2);
         probe_preload(shim, SYSTEMD, &["--version"], 3);
@@ -1098,6 +1184,15 @@ pub(crate) fn start_user_services(
             std::path::Path::new(CGROUP_ROOT),
         )
         .and_then(|fake| {
+            configure_user_units(
+                dir,
+                fake,
+                fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open("/dev/fuse")
+                    .is_ok(),
+            )?;
             if fake {
                 // Before the manager starts: it consults the tree from its first unit on.
                 let me = std::process::id() as i32;
@@ -1452,12 +1547,21 @@ impl SessionRecord {
         }
     }
 
-    /// Writes `vars` as this session's, unless it has ended.
-    fn write(runtime: &std::path::Path, ended: &std::sync::Mutex<bool>, vars: &[(&str, String)]) {
+    /// Holding the returned guard keeps shutdown after an in-flight display announcement.
+    fn active(ended: &std::sync::Mutex<bool>) -> Option<std::sync::MutexGuard<'_, bool>> {
         let ended = ended.lock().unwrap_or_else(|e| e.into_inner());
         if *ended {
-            return;
+            None
+        } else {
+            Some(ended)
         }
+    }
+
+    /// Writes `vars` as this session's, unless it has ended.
+    fn write(runtime: &std::path::Path, ended: &std::sync::Mutex<bool>, vars: &[(&str, String)]) {
+        let Some(_active) = SessionRecord::active(ended) else {
+            return;
+        };
         if let Err(e) = crate::session_env::write(runtime, std::process::id(), vars) {
             eprintln!("warn: {}: {e}", crate::session_env::path(runtime).display());
         }
@@ -1495,6 +1599,9 @@ fn announce_session_display(
     std::thread::spawn(move || {
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         while std::time::Instant::now() < deadline {
+            if *ended.lock().unwrap_or_else(|e| e.into_inner()) {
+                return;
+            }
             if let Some(name) = wayland_sockets(&dir)
                 .into_iter()
                 .find(|n| *n != host && !existing.contains(n))
@@ -1537,22 +1644,30 @@ fn announce_session_display(
                 });
                 // The bus belongs to the container, not to this session: tell it what a session-started
                 // bus would have inherited (xdg-desktop-portal picks its backend by the desktop's name).
+                // Authentication can block on a broken bus; never hold up session teardown for it.
+                let connection = zbus::blocking::Connection::session();
+                // Serialize with end(): shutdown must clear the environment after this announcement,
+                // never before it. Keep the guard through graphical target activation.
+                let Some(_active) = SessionRecord::active(&ended) else {
+                    return;
+                };
                 let gsd_vars = vars.clone();
                 let env: std::collections::HashMap<&str, String> = vars.into_iter().collect();
-                let r = zbus::blocking::Connection::session().and_then(|c| {
-                    c.call_method(
+                let r = connection.and_then(|c| {
+                    let r = c.call_method(
                         Some("org.freedesktop.DBus"),
                         "/org/freedesktop/DBus",
                         Some("org.freedesktop.DBus"),
                         "UpdateActivationEnvironment",
                         &(env,),
-                    )
+                    );
+                    if user_manager {
+                        activate_graphical_session(&c, name.as_str());
+                    }
+                    r
                 });
                 if let Err(e) = r {
                     eprintln!("warn: activation environment: {e}");
-                }
-                if user_manager {
-                    activate_graphical_session(name.as_str());
                 }
                 if let Some(s) = &gsd {
                     start_gsd(s, false, &gsd_vars);
@@ -1613,7 +1728,7 @@ fn start_gsd(services: &Services, x11: bool, vars: &[(&str, String)]) {
 
 /// Tells the user manager which display the session has (units it activates, the portal among them, are
 /// started with the manager's environment, not the bus's) and starts the graphical session target.
-fn activate_graphical_session(display: &str) {
+fn activate_graphical_session(c: &zbus::blocking::Connection, display: &str) {
     let mut env = vec![
         format!("WAYLAND_DISPLAY={display}"),
         "XDG_SESSION_TYPE=wayland".to_string(),
@@ -1623,7 +1738,7 @@ fn activate_graphical_session(display: &str) {
             env.push(format!("{k}={v}"));
         }
     }
-    let r = zbus::blocking::Connection::session().and_then(|c| {
+    let r = (|| {
         let manager = |method: &str| {
             (
                 Some("org.freedesktop.systemd1"),
@@ -1634,6 +1749,14 @@ fn activate_graphical_session(display: &str) {
         };
         let (dest, path, iface, m) = manager("SetEnvironment");
         c.call_method(dest, path, iface, m.as_str(), &(env,))?;
+        // A backend may have failed in the preceding session. Reset only these units, never other
+        // failures: the next D-Bus activation can retry with the new session's environment.
+        for unit in PORTAL_BACKENDS {
+            let (dest, path, iface, m) = manager("ResetFailedUnit");
+            if let Err(e) = c.call_method(dest, path, iface, m.as_str(), &(unit,)) {
+                eprintln!("warn: resetting {unit}: {e}");
+            }
+        }
         let (dest, path, iface, m) = manager("StartUnit");
         c.call_method(
             dest,
@@ -1643,7 +1766,7 @@ fn activate_graphical_session(display: &str) {
             &(GRAPHICAL_TARGET, "replace"),
         )
         .map(|_| ())
-    });
+    })();
     match r {
         Ok(()) => eprintln!("note: started {GRAPHICAL_TARGET} with WAYLAND_DISPLAY={display}"),
         Err(e) => eprintln!("warn: starting {GRAPHICAL_TARGET}: {e}"),
@@ -2225,6 +2348,153 @@ mod tests {
         assert!(lines.contains(&"Wants=graphical-session-pre.target"));
         assert!(lines.contains(&"Wants=graphical-session.target"));
         assert!(lines.contains(&"Before=graphical-session.target"));
+        assert!(lines
+            .contains(&"PropagatesStopTo=graphical-session.target graphical-session-pre.target"));
+    }
+
+    #[test]
+    fn unsupported_user_units_are_masked_only_without_their_kernel_features() {
+        let d = tempfile::tempdir().unwrap();
+        let units = d.path().join("systemd/user");
+        configure_user_units(d.path(), true, false).unwrap();
+        for name in [
+            "podman-auto-update.timer",
+            "podman-auto-update.service",
+            "xdg-document-portal.service",
+        ] {
+            assert_eq!(
+                fs::read_link(units.join(name)).unwrap(),
+                PathBuf::from("/dev/null")
+            );
+        }
+        configure_user_units(d.path(), false, false).unwrap();
+        assert!(!units.join("podman-auto-update.timer").exists());
+        assert!(!units.join("podman-auto-update.service").exists());
+        assert_eq!(
+            fs::read_link(units.join("xdg-document-portal.service")).unwrap(),
+            PathBuf::from("/dev/null")
+        );
+        configure_user_units(d.path(), true, true).unwrap();
+        assert!(!units.join("xdg-document-portal.service").exists());
+        // A supported image's runtime override is not replaced or removed.
+        let portal = units.join("xdg-document-portal.service");
+        fs::write(&portal, "[Service]\nExecStart=/bin/true\n").unwrap();
+        configure_user_units(d.path(), false, true).unwrap();
+        assert_eq!(
+            fs::read_to_string(portal).unwrap(),
+            "[Service]\nExecStart=/bin/true\n"
+        );
+    }
+
+    #[test]
+    fn portal_backends_are_conditioned_on_a_display_and_follow_the_session() {
+        let d = tempfile::tempdir().unwrap();
+        configure_user_units(d.path(), true, false).unwrap();
+        for name in PORTAL_BACKENDS {
+            let at = d.path().join(format!(
+                "systemd/user/{name}.d/droidc-graphical-session.conf"
+            ));
+            let body = fs::read_to_string(&at).unwrap();
+            let lines: Vec<_> = body.lines().collect();
+            assert!(lines.contains(&"After=graphical-session.target"));
+            assert!(lines.contains(&"PartOf=graphical-session.target"));
+            assert!(lines.contains(&"ConditionEnvironment=|WAYLAND_DISPLAY"));
+            assert!(lines.contains(&"ConditionEnvironment=|DISPLAY"));
+            assert!(
+                !body.contains("Wants="),
+                "headless activation must not start the target"
+            );
+            assert!(
+                !body.contains("Requires="),
+                "headless activation must not fail a dependency"
+            );
+        }
+        configure_user_units(d.path(), true, false).unwrap();
+    }
+
+    #[test]
+    fn compatibility_masks_do_not_claim_or_remove_a_users_runtime_masks() {
+        let d = tempfile::tempdir().unwrap();
+        let units = d.path().join("systemd/user");
+        fs::create_dir_all(&units).unwrap();
+        for name in ["podman-auto-update.timer", "xdg-document-portal.service"] {
+            std::os::unix::fs::symlink("/dev/null", units.join(name)).unwrap();
+        }
+        configure_user_units(d.path(), true, false).unwrap();
+        configure_user_units(d.path(), false, true).unwrap();
+        for name in ["podman-auto-update.timer", "xdg-document-portal.service"] {
+            assert_eq!(
+                fs::read_link(units.join(name)).unwrap(),
+                PathBuf::from("/dev/null")
+            );
+            assert!(!d.path().join("droidc/masked-units").join(name).exists());
+        }
+        assert!(
+            !units.join("podman-auto-update.service").exists(),
+            "only our mask is undone"
+        );
+    }
+
+    #[test]
+    fn graphical_announcement_is_serialized_with_session_end() {
+        let d = tempfile::tempdir().unwrap();
+        let record = SessionRecord::new(d.path());
+        let ended = std::sync::Arc::clone(&record.ended);
+        let announcement = SessionRecord::active(&ended).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            tx.send("starting shutdown").unwrap();
+            record.end();
+            tx.send("ended").unwrap();
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            "starting shutdown"
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(50)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "shutdown must wait until the announcement finishes"
+        );
+        drop(announcement);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), "ended");
+        thread.join().unwrap();
+        assert!(
+            SessionRecord::active(&ended).is_none(),
+            "no announcement after shutdown"
+        );
+    }
+
+    #[test]
+    fn reaping_a_journal_follower_preserves_the_bus_owner() {
+        let _lock = CHILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut follower = Command::new("sleep").arg("60").spawn().unwrap();
+        let follower_pid = follower.id();
+        let owner = Command::new("sleep").arg("60").spawn().unwrap();
+        let owner_pid = owner.id();
+        follower.kill().unwrap();
+        follower.wait().unwrap();
+        let mut svc = UserServices {
+            children: vec![follower, owner],
+            journal: None,
+            journal_forwarder: Some(follower_pid),
+            owner: Some(1),
+            shim: None,
+            systemd: false,
+            bus: String::new(),
+            system_bus: None,
+        };
+        assert!(!svc.reaped(follower_pid));
+        assert_eq!(svc.journal_forwarder, None);
+        assert_eq!(svc.owner, Some(0));
+        assert_eq!(svc.children[0].id(), owner_pid);
+        assert!(
+            !svc.reaped(follower_pid),
+            "a reaped pid must no longer be tracked"
+        );
+        svc.stop();
+        assert!(svc.children.is_empty());
+        assert_eq!(svc.owner, None);
     }
 
     #[test]
@@ -2451,23 +2721,33 @@ mod tests {
             d.path(),
             "systemd",
             &format!(
-                "echo \"$* $LD_PRELOAD $XDG_RUNTIME_DIR ${{WAYLAND_DISPLAY-unset}}\" > {}; exec sleep 5",
+                "echo \"$* $LD_PRELOAD $XDG_RUNTIME_DIR ${{WAYLAND_DISPLAY-unset}} ${{DISPLAY-unset}} ${{XAUTHORITY-unset}}\" > {}; exec sleep 5",
                 out.display()
             ),
         );
-        std::env::set_var("WAYLAND_DISPLAY", "wayland-0");
+        let previous =
+            ["WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY"].map(|name| (name, std::env::var_os(name)));
+        for (name, _) in &previous {
+            std::env::set_var(name, "host-display");
+        }
         let mut child = start_systemd_user(
             std::path::Path::new(&fake),
             std::path::Path::new("/x/cgshim.so"),
             d.path(),
         )
         .unwrap();
+        for (name, value) in previous {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
         std::thread::sleep(Duration::from_millis(300));
         let got = fs::read_to_string(&out).unwrap();
         assert_eq!(
             got.trim(),
             format!(
-                "--user --log-target=console /x/cgshim.so {} unset",
+                "--user --log-target=journal /x/cgshim.so {} unset unset unset",
                 d.path().display()
             )
         );
