@@ -2,32 +2,43 @@
 
 use crate::record::Deployment;
 use crate::status::{Bind, Launcher};
+use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const SYSTEM_GUEST: &str = "/run/droidc/android-fonts";
-const CONFIG_GUEST: &str = "/run/droidc/fontconfig";
-const CONFIG: &str = r#"<?xml version="1.0"?>
+const CONFIG_GUEST: &str = "/run/droidc/fontconfig-";
+
+fn config(guest: &str) -> String {
+    format!(
+        r#"<?xml version="1.0"?>
 <!DOCTYPE fontconfig SYSTEM "fonts.dtd">
 <fontconfig>
   <include ignore_missing="yes">/etc/fonts/fonts.conf</include>
-  <include>/run/droidc/fontconfig/conf.d</include>
+  <include>{guest}/conf.d</include>
 </fontconfig>
-"#;
-const SNIPPET: &str = r#"<?xml version="1.0"?>
+"#
+    )
+}
+
+fn snippet(guest: &str) -> String {
+    format!(
+        r#"<?xml version="1.0"?>
 <!DOCTYPE fontconfig SYSTEM "fonts.dtd">
 <fontconfig>
-  <dir>/run/droidc/fontconfig/fonts</dir>
+  <dir>{guest}/fonts</dir>
   <dir>/run/droidc/android-fonts</dir>
   <alias>
     <family>emoji</family>
     <default><family>Noto Color Emoji</family></default>
   </alias>
 </fontconfig>
-"#;
+"#
+    )
+}
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -51,14 +62,44 @@ fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     result
 }
 
-fn readable_unwritable_file(path: &Path) -> bool {
-    path.is_absolute()
-        && !path.to_string_lossy().contains(':')
-        && fs::metadata(path).is_ok_and(|m| {
-            m.is_file() && m.uid() != rustix::process::geteuid().as_raw() && m.mode() & 0o022 == 0
+fn protected_font(path: &Path) -> Option<PathBuf> {
+    use rustix::fs::{accessat, Access, AtFlags, CWD};
+    use rustix::io::Errno;
+    if !path.is_absolute() {
+        return None;
+    }
+    let path = fs::canonicalize(path).ok()?;
+    let m = fs::metadata(&path).ok()?;
+    if path.to_str()?.contains(':')
+        || !m.is_file()
+        || m.uid() == rustix::process::geteuid().as_raw()
+        || m.mode() & 0o022 != 0
+        || fs::File::open(&path).is_err()
+        || OpenOptions::new().write(true).open(&path).is_ok()
+        || path.parent()?.ancestors().any(|dir| {
+            !matches!(
+                accessat(CWD, dir, Access::WRITE_OK, AtFlags::EACCESS),
+                Err(Errno::ACCESS | Errno::ROFS)
+            )
         })
-        && fs::File::open(path).is_ok()
-        && OpenOptions::new().write(true).open(path).is_err()
+    {
+        return None;
+    }
+    Some(path)
+}
+
+fn selection_key(extra: Option<&Path>) -> io::Result<String> {
+    let mut hash = Sha256::new();
+    if let Some(path) = extra {
+        let m = fs::metadata(path)?;
+        hash.update(path.as_os_str().as_encoded_bytes());
+        hash.update(m.dev().to_le_bytes());
+        hash.update(m.ino().to_le_bytes());
+        hash.update(m.len().to_le_bytes());
+        hash.update(m.mtime().to_le_bytes());
+        hash.update(m.mtime_nsec().to_le_bytes());
+    }
+    Ok(hex::encode(hash.finalize()))
 }
 
 /// Returns the binds and fontconfig environment when the host can expose Android fonts.
@@ -81,12 +122,16 @@ pub(crate) fn prepare(
         return Ok(None);
     }
 
+    let extra = extra_font.and_then(protected_font);
+    let key = selection_key(extra.as_deref())?;
+    let config_dir = config_dir.join(&key);
+    let guest = format!("{CONFIG_GUEST}{key}");
     fs::create_dir_all(config_dir.join("conf.d"))?;
     fs::create_dir_all(config_dir.join("fonts"))?;
-    write_atomic(&config_dir.join("fonts.conf"), CONFIG.as_bytes())?;
+    write_atomic(&config_dir.join("fonts.conf"), config(&guest).as_bytes())?;
     write_atomic(
         &config_dir.join("conf.d/99-droidc-android.conf"),
-        SNIPPET.as_bytes(),
+        snippet(&guest).as_bytes(),
     )?;
     // A real destination is needed for proot's file bind, even when the optional font is absent.
     write_atomic(&config_dir.join("fonts/updated.ttf"), b"")?;
@@ -98,16 +143,16 @@ pub(crate) fn prepare(
         },
         Bind {
             host: config_dir.display().to_string(),
-            guest: CONFIG_GUEST.into(),
+            guest: guest.clone(),
         },
     ];
-    if let Some(extra) = extra_font.filter(|p| readable_unwritable_file(p)) {
+    if let Some(extra) = &extra {
         binds.push(Bind {
             host: extra.display().to_string(),
-            guest: format!("{CONFIG_GUEST}/fonts/updated.ttf"),
+            guest: format!("{guest}/fonts/updated.ttf"),
         });
     }
-    Ok(Some((binds, format!("{CONFIG_GUEST}/fonts.conf"))))
+    Ok(Some((binds, format!("{guest}/fonts.conf"))))
 }
 
 #[cfg(test)]
@@ -173,18 +218,27 @@ mod tests {
         assert_eq!(binds.len(), 2);
         assert_eq!(binds[0].host, system.to_str().unwrap());
         assert_eq!(binds[0].guest, SYSTEM_GUEST);
-        assert_eq!(binds[1].guest, CONFIG_GUEST);
-        assert_eq!(env, "/run/droidc/fontconfig/fonts.conf");
+        let key = selection_key(None).unwrap();
+        let guest = format!("{CONFIG_GUEST}{key}");
+        let selection_dir = config.join(key);
+        assert_eq!(binds[1].guest, guest);
+        assert_eq!(env, format!("{guest}/fonts.conf"));
         assert_eq!(
-            fs::read_to_string(config.join("fonts.conf")).unwrap(),
-            CONFIG
+            fs::read_to_string(selection_dir.join("fonts.conf")).unwrap(),
+            super::config(&guest)
         );
         assert_eq!(
-            fs::read_to_string(config.join("conf.d/99-droidc-android.conf")).unwrap(),
-            SNIPPET
+            fs::read_to_string(selection_dir.join("conf.d/99-droidc-android.conf")).unwrap(),
+            snippet(&guest)
         );
-        assert!(CONFIG.find("/etc/fonts/fonts.conf").unwrap() < CONFIG.find("conf.d").unwrap());
-        assert_eq!(fs::read(config.join("fonts/updated.ttf")).unwrap(), b"");
+        assert!(
+            super::config(&guest).find("/etc/fonts/fonts.conf").unwrap()
+                < super::config(&guest).find("conf.d").unwrap()
+        );
+        assert_eq!(
+            fs::read(selection_dir.join("fonts/updated.ttf")).unwrap(),
+            b""
+        );
 
         let missing = d.path().join("missing.ttf");
         let (binds, _) = prepare(
@@ -222,12 +276,30 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        if readable_unwritable_file(protected) {
+        if protected_font(protected).is_some() {
             assert_eq!(binds.len(), 3);
             assert_eq!(binds[2].host, "/proc/version");
-            assert_eq!(binds[2].guest, "/run/droidc/fontconfig/fonts/updated.ttf");
+            assert_ne!(binds[1].guest, guest);
+            assert_eq!(
+                binds[2].guest,
+                format!("{}/fonts/updated.ttf", binds[1].guest)
+            );
         } else {
             assert_eq!(binds.len(), 2);
         }
+    }
+
+    #[test]
+    fn selections_have_distinct_cache_paths() {
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("a.ttf");
+        let b = d.path().join("b.ttf");
+        fs::write(&a, b"a").unwrap();
+        fs::write(&b, b"a").unwrap();
+        let a_key = selection_key(Some(&a)).unwrap();
+        assert_ne!(a_key, selection_key(None).unwrap());
+        assert_ne!(a_key, selection_key(Some(&b)).unwrap());
+        fs::write(&a, b"different").unwrap();
+        assert_ne!(a_key, selection_key(Some(&a)).unwrap());
     }
 }

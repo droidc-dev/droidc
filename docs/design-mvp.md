@@ -285,15 +285,20 @@ For a non-root proot launch, if `/system/fonts` is readable and the current depl
 `/run/droidc/android-fonts` and sets `FONTCONFIG_FILE` to a generated configuration. It includes
 the image's `/etc/fonts/fonts.conf` first, then a droidc `conf.d` snippet adding Android fonts and
 Noto Color Emoji as a fallback. Fontconfig still chooses fonts according to its normal matching
-rules. The configuration is written atomically under the container's `fontconfig/` state directory
+rules. The returned `rootfs` points to the checked deployment by ID rather than through `current`,
+so a concurrent switch cannot give another image its font binds. The configuration is written
+atomically under the container's `fontconfig/` state directory
 when `shell-spec` runs, including for deployments made before this feature. If it cannot be
 written, the normal shell spec is returned without the bridge.
 
 The host may set `DROIDC_ANDROID_FONT` on the `shell-spec` process to the absolute path of one
 additional font file, for example an updated emoji font obtained by Selkie from Android's
 `SystemFonts.getAvailableFonts()` and `Font.getFile()`. An unset, missing, unreadable, writable,
-app-owned, group-writable or world-writable file is ignored. The accepted file is bound at
-`/run/droidc/fontconfig/fonts/updated.ttf`, ahead of the system font directory. Android does not
+app-owned, group-writable or world-writable file, or one under a directory writable by the app uid,
+is ignored. The accepted file is bound under a
+selection-specific `/run/droidc/fontconfig-<id>/fonts/updated.ttf`, ahead of the system font
+directory; the selection-specific path prevents fontconfig caches from being shared between
+different font files. Android does not
 permit the app uid to enumerate `/data/fonts/files`, so droidc cannot discover updated fonts itself.
 Selkie must provide the variable on each host `shell-spec` invocation; it is not passed to the guest.
 Restart guest processes to pick up a newly selected file.

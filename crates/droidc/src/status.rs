@@ -252,7 +252,7 @@ pub(crate) fn shell_spec_with_fonts(
     // This container's state directory, absolute like `r`.
     let c = abs.join(root.cdir.strip_prefix(&root.path).unwrap_or(Path::new("")));
     let c = c.display().to_string().trim_end_matches('/').to_string();
-    let rootfs = format!("{c}/current/rootfs");
+    let mut rootfs = format!("{c}/current/rootfs");
     let link2symlink = record.stats.link_strategy_used.contains("link2symlink");
     let bind = |host: String, guest: &str| Bind {
         host,
@@ -323,6 +323,7 @@ pub(crate) fn shell_spec_with_fonts(
         real_root,
     ) {
         Ok(Some((font_binds, config))) => {
+            rootfs = format!("{c}/deployments/{cur}/rootfs");
             binds.extend(font_binds);
             env.insert("FONTCONFIG_FILE".into(), config);
         }
