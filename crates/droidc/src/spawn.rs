@@ -51,7 +51,7 @@ use crate::error::{Context, Error, Result};
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::net::{
     AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
-    SendAncillaryMessage, SendFlags, SocketAddrUnix, SocketType,
+    SendAncillaryMessage, SendFlags, SocketAddrUnix, SocketFlags, SocketType,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -807,8 +807,14 @@ pub fn serve_asking(
             "spawn-server needs the launcher command after --",
         ));
     }
-    let sock = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None)
-        .map_err(|e| Error::internal(format!("socket: {e}")))?;
+    // Close-on-exec: the commands it runs must not keep the name bound once the server stops.
+    let sock = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(|e| Error::internal(format!("socket: {e}")))?;
     rustix::net::bind(&sock, &abstract_addr(name)?)
         .map_err(|e| Error::internal(format!("bind @{name}: {e}")))?;
     rustix::net::listen(&sock, 16).map_err(|e| Error::internal(format!("listen: {e}")))?;
@@ -1063,8 +1069,14 @@ pub fn request(
         )));
     };
     let name_str = socket.to_string_lossy().into_owned();
-    let sock = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None)
-        .map_err(|e| Error::internal(format!("socket: {e}")))?;
+    // Close-on-exec: nothing the shim might exec should hold its connection to the server.
+    let sock = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(|e| Error::internal(format!("socket: {e}")))?;
     rustix::net::connect(&sock, &abstract_addr(&name_str)?)
         .map_err(|e| Error::internal(format!("connect @{name_str}: {e}")))?;
     let stream = UnixStream::from(sock);
@@ -1751,6 +1763,74 @@ mod tests {
             failed["error"].as_str().unwrap().contains("bad request"),
             "{failed}"
         );
+    }
+
+    /// A command the server runs must not inherit its listener: once the server stops, a leaked
+    /// listener keeps the name bound with nobody accepting, and the next server can't bind it.
+    #[test]
+    fn a_command_does_not_inherit_the_listener() {
+        let _lock = crate::supervise::CHILD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let name = format!("droidc-spawn-cloexec-test-{}", std::process::id());
+        let launcher: Vec<String> = [
+            "/bin/sh",
+            "-c",
+            "while [ \"$1\" = -w ]; do shift 2; done; exec \"$@\"",
+            "--",
+        ]
+        .map(String::from)
+        .to_vec();
+        {
+            let (name, launcher) = (name.clone(), launcher.clone());
+            std::thread::spawn(move || serve(&name, None, &launcher));
+        }
+        let stream = (0..100)
+            .find_map(|_| {
+                let sock =
+                    rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+                if rustix::net::connect(&sock, &abstract_addr(&name).unwrap()).is_ok() {
+                    return Some(UnixStream::from(sock));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                None
+            })
+            .expect("the server bound its socket");
+        let out = tempfile::NamedTempFile::new().unwrap();
+        let r = Request {
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "for f in /proc/$$/fd/*; do readlink \"$f\"; done".into(),
+            ],
+            cwd: "/tmp".into(),
+            env: BTreeMap::new(),
+            sandbox: None,
+            via: None,
+        };
+        let null = std::fs::File::open("/dev/null").unwrap();
+        send_fds(
+            &stream,
+            &serde_json::to_string(&r).unwrap(),
+            &[null.as_fd(), out.as_file().as_fd(), out.as_file().as_fd()],
+        )
+        .unwrap();
+        assert_eq!(finished(&stream)["status"], 0);
+        let held = std::fs::read_to_string(out.path()).unwrap();
+        // The sockets bound to the name (the listener and its connections), by inode.
+        let bound: Vec<String> = std::fs::read_to_string("/proc/net/unix")
+            .unwrap()
+            .lines()
+            .filter(|l| l.split_whitespace().nth(7) == Some(&format!("@{name}")))
+            .filter_map(|l| l.split_whitespace().nth(6).map(|i| format!("socket:[{i}]")))
+            .collect();
+        assert!(!bound.is_empty(), "the listener shows in /proc/net/unix");
+        for line in held.lines() {
+            assert!(
+                !bound.iter().any(|b| b == line),
+                "the command holds the server's {line}: {held}"
+            );
+        }
     }
 
     /// With an asker, a root command waits for the host: allowed, refused, given up by the caller,
