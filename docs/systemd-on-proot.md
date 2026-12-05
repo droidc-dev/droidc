@@ -7,6 +7,31 @@ not checked against the binary) or **inferred**. Nothing here was run on Android
 
 ## Summary
 
+### Container tools
+
+`droidc platform` reports `{"os":"linux","arch":"arm64","user_namespaces":false}` (architecture
+varies). `user_namespaces` comes from an actual `unshare(CLONE_NEWUSER)` attempt in a disposable
+child, not from the OS name or `/proc` settings. Failure, including a seccomp-killed child, reports
+`false`. This is a host capability, **not** a promise that containers work: proot cannot emulate
+namespaces, and rootless containers also need other kernel features.
+
+When user namespaces are unavailable, deployments add an interactive `/etc/profile.d` notice
+through the live `/etc` merge mechanism, without changing pristine image files. Android's app
+sandbox blocks the namespaces needed by **podman, toolbox and distrobox**. Podman may fail first
+with `Cgroups v1 not supported` on the cgroup shim, or with `cannot clone: Invalid argument` /
+`cannot re-exec process`; neither can be fixed by adjusting a cgroup setting. The keeper already
+masks `podman-auto-update.timer` and `.service` while using the cgroup shim to avoid daily failures.
+
+**skopeo is the supported pull and inspect path**; it does not run containers or need namespaces:
+
+```sh
+skopeo inspect docker://quay.io/fedora/fedora:latest
+skopeo copy docker://quay.io/fedora/fedora:latest oci:./fedora:latest
+```
+
+These commands inspect registry metadata and download an OCI image, respectively. Running nested
+containers/toolboxes under further proot instances is not implemented.
+
 1. **`dbus-broker` images and `dbus-daemon` images behave differently.** dbus-broker forwards
    *every* activation to `org.freedesktop.systemd1` (cited, dbus-broker wiki "Deviations"), so on a
    dbus-broker-only image (CentOS Stream 10 bootc) anything activated through `SystemdService=`

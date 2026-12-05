@@ -283,11 +283,8 @@ impl Entry {
         }
     }
 
-    /// Environment defaults for the session compositor, without overriding its inherited values.
-    pub fn compositor_env(
-        &self,
-        wlr_backends_set: bool,
-    ) -> Vec<(&'static str, Option<&'static str>)> {
+    /// Whether this is a Phosh session nested in a Wayland compositor.
+    pub fn nested_phosh(&self) -> bool {
         let phosh = if self.desktop_names.is_empty() {
             self.name
                 .as_deref()
@@ -297,13 +294,19 @@ impl Entry {
                 .iter()
                 .any(|n| n.eq_ignore_ascii_case("Phosh"))
         };
-        if !wlr_backends_set
-            && phosh
+        phosh
             && self
                 .spec
                 .as_ref()
                 .is_some_and(|s| s.renderer == Renderer::Wayland)
-        {
+    }
+
+    /// Environment defaults for the session compositor, without overriding its inherited values.
+    pub fn compositor_env(
+        &self,
+        wlr_backends_set: bool,
+    ) -> Vec<(&'static str, Option<&'static str>)> {
+        if !wlr_backends_set && self.nested_phosh() {
             vec![("WLR_BACKENDS", Some("wayland"))]
         } else {
             vec![]
@@ -807,6 +810,7 @@ mod tests {
         );
         let es = xdg_entries(&g);
         let phosh = es.iter().find(|e| e.id == "sm.puri.Phosh").unwrap();
+        assert!(phosh.nested_phosh());
         assert!(phosh.runnable(), "{:?}", phosh.problem);
         let spec = phosh.spec.as_ref().unwrap();
         assert_eq!(spec.renderer, Renderer::Wayland);
@@ -839,6 +843,7 @@ mod tests {
 
         let mut phosh_headless = phosh.clone();
         phosh_headless.spec.as_mut().unwrap().renderer = Renderer::Screencast;
+        assert!(!phosh_headless.nested_phosh());
         assert!(phosh_headless.compositor_env(false).is_empty());
     }
 

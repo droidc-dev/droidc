@@ -71,7 +71,7 @@ GC is per container for deployments, but blob GC keeps every blob that any conta
 or `previous` deployment needs. `container rm NAME` deletes `containers/NAME/` and then GCs the
 blobs nothing else uses. `container rm default` deletes only the default container's own entries at the
 top of the root (deployments, `current`, `previous`, `staging/`, `var/`, `home/`, `cgroup/`,
-`session.json`); the blobs, policy and other containers stay.
+`phoc/`, `fontconfig/`, `session.json`); the blobs, policy and other containers stay.
 
 `shell-spec` for a named container binds that container's `var/`, `home/` and `cgroup/`, still binds
 the whole root at `/run/droidc/root`, and sets `DROIDC_CONTAINER` beside `DROIDC_ROOT`, so `droidc`
@@ -157,6 +157,13 @@ Inputs: old pristine (`current/rootfs/usr/etc`), old live (`current/rootfs/etc`)
 For each path: unchanged locally (old live == old pristine) → take new pristine; modified or added
 locally → keep local; deleted locally → stays deleted. First deployment: live = copy of pristine.
 
+After the merge, when the host's real user-namespace probe fails, droidc adds
+`/etc/profile.d/droidc-containers.sh` to the **live** tree only. Interactive shells explain why
+podman, toolbox and distrobox cannot run and point to skopeo for pulling and inspecting images.
+The pristine `usr/etc` is untouched; local replacements and deleted profile directories are
+preserved (symlinked/non-directory `profile.d` is left alone). A subsequent deployment on
+a host with user namespaces removes only the unchanged droidc notice.
+
 ## Signatures and trust policy
 
 `policy.json` (droidc format, inspired by containers-policy.json):
@@ -204,7 +211,7 @@ droidc [--root DIR] [--container NAME] [--json] [--dns IPS] <command>
   doctor                        check the current process's guest preload configuration
   gc
   shell-spec [--launcher proot|chroot]  how to enter the current deployment (rootfs, binds, env, cwd)
-  platform                      detected platform
+  platform                      detected platform and probed host capabilities
   enter [--bind H:G] [--env K=V] [--hostname N] -- <cmd...>   (as root) run cmd in the deployment
   fix-ownership [--undo]        (as root) apply image uid/gid/mode/xattrs; --undo: back to the app uid
   supervise -- <cmd...>         (inside the guest) start session services, dbus first, then cmd
@@ -244,6 +251,11 @@ The last line is always a `result`. Exit status is 0 iff `ok`.
 
 `--version` prints `droidc 0.1.0 (9cf69ff)`: the git revision droidc was built from, with `-dirty` for
 uncommitted changes (`build.rs`; set `DROIDC_GIT_REV` to build without a git checkout).
+
+`platform` data: `{"os":"linux","arch":"arm64","user_namespaces":false}` (architecture varies).
+The capability is probed with `unshare(CLONE_NEWUSER)` in an isolated child. Failure to launch,
+syscall rejection, or a seccomp-killed child returns `false`; `true` does not guarantee that nested
+containers work under proot or that other required kernel features exist.
 
 `version` data: `{"version":"0.1.0 (9cf69ff)", "git_rev":"9cf69ff"|null,
 "host_link_protocol":1}`. The protocol is bumped on breaking changes to CLI output or NDJSON events
@@ -506,8 +518,13 @@ tmpfs mounted `0755`).
 gnome-shell 50 aborts without a connection), the `services`, then by renderer:
 
 - `wayland`: `exec` with `WAYLAND_DISPLAY` = the host socket. For Phosh, droidc also defaults
-  `WLR_BACKENDS` to `wayland` if it is unset, so phoc nests instead of trying DRM. A command given
-  after `--` runs as an extra client.
+  `WLR_BACKENDS` to `wayland` if it is unset, so phoc nests instead of trying DRM. When a nested
+  Phosh session is available, `shell-spec` prepares a container-owned `phoc/phoc.ini` and binds it
+  over `/etc/phosh/phoc.ini`; `supervise` copies the image's `/etc/phosh/phoc.ini` (else
+  `/usr/share/phosh/phoc.ini`, else empty), setting `[output:WL-1]`'s `scale` to the session scale
+  and removing its `mode` before starting Phosh. The bound file is updated in place. Chroot skips
+  the bind with a warning if the destination file is absent, to avoid creating it in the deployment;
+  proot can bind a missing destination. A command given after `--` runs as an extra client.
 - `screencast`: `exec` with `WAYLAND_DISPLAY` unset, then `droidc bridge --width W --height H` (or the
   command given after `--`). The bridge waits for the ScreenCast service, records a monitor with a
   linked RemoteDesktop session: the compositor's first monitor (`Meta-0` from `--virtual-monitor

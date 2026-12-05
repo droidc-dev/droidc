@@ -428,11 +428,12 @@ pub fn install(root: &Root, em: &Emitter, input: InstallInput<'_>) -> Result<Dep
     } else {
         Default::default()
     };
-    let ms = etcmerge::merge_with_modes(
+    let ms = etcmerge::merge_for_deployment(
         op.as_deref(),
         ol.as_deref(),
         &rootfs.join("usr/etc"),
         &rootfs.join("etc"),
+        crate::platform::user_namespaces_available(),
         old_modes,
     )?;
     em.progress(
@@ -969,6 +970,7 @@ fn default_container_entries(root: &Root) -> Vec<PathBuf> {
         root.var(),
         root.home(),
         root.cgroup(),
+        root.cdir.join("phoc"),
         root.cdir.join("fontconfig"),
         crate::session::override_path(root),
     ]
@@ -1098,7 +1100,7 @@ mod tests {
     use super::*;
     use crate::error::ErrorKind;
     use crate::events::testutil::capture;
-    use crate::status::Launcher;
+    use crate::status::{Launcher, LauncherSpec};
     use crate::unpack::tests::Layer;
     use std::io::Write;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -1481,6 +1483,8 @@ mod tests {
         write_manifest(&root, "bbbb", &l2);
         fs::write(root.home().join("root/notes"), "mine").unwrap();
         fs::write(crate::session::override_path(&root), "{}").unwrap();
+        fs::create_dir_all(root.cdir.join("phoc")).unwrap();
+        fs::write(root.cdir.join("phoc/phoc.ini"), "runtime").unwrap();
         let r = remove_container(&root, &em).unwrap();
         assert_eq!(r["removed"], "default");
         for p in default_container_entries(&root) {
@@ -1689,6 +1693,97 @@ mod tests {
         std::os::unix::fs::symlink(&root.path, &alias).unwrap();
         let s2 = crate::status::status(&Root::new(&alias)).unwrap();
         assert_eq!(s2["current"]["id"], "aaaa");
+    }
+
+    #[test]
+    fn shell_spec_binds_phoc_only_for_nested_phosh() {
+        let (_d, root, ld) = setup();
+        do_install(&root, &ld, "aaaa", image("A", "x"), LinkKind::Copy);
+        let spec = crate::status::shell_spec(&root, Launcher::Proot).unwrap();
+        assert!(!spec.binds.iter().any(|b| b.guest == "/etc/phosh/phoc.ini"));
+        let mut layers = image("B", "x");
+        layers.push(
+            Layer::new()
+                .dir("usr/share/", 0o755)
+                .dir("usr/share/wayland-sessions/", 0o755)
+                .file(
+                    "usr/share/wayland-sessions/phosh.desktop",
+                    0o644,
+                    b"[Desktop Entry]\nName=Phone\nDesktopNames=Phosh;GNOME;\nExec=phosh-session\n",
+                )
+                .dir("usr/share/phosh/", 0o755)
+                .file(
+                    "usr/share/phosh/phoc.ini",
+                    0o644,
+                    b"[output:WL-1]\nmode = 360x720\n",
+                )
+                .bytes(),
+        );
+        let mut record = do_install(&root, &ld, "bbbb", layers, LinkKind::Copy);
+        let rootfs = root.cdir.join("current/rootfs");
+        let share = rootfs.join("usr/share/phosh/phoc.ini");
+        let spec = crate::status::shell_spec(&root, Launcher::Proot).unwrap();
+        let config = spec
+            .binds
+            .iter()
+            .find(|b| b.guest == "/etc/phosh/phoc.ini")
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&config.host).unwrap(),
+            "[output:WL-1]\nmode = 360x720\n"
+        );
+        let inode = fs::metadata(&config.host).unwrap().ino();
+        crate::phoc::set_scale(&root, 1.5).unwrap();
+        assert_eq!(fs::metadata(&config.host).unwrap().ino(), inode);
+        assert_eq!(
+            fs::read_to_string(&config.host).unwrap(),
+            "[output:WL-1]\nscale = 1.5\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&share).unwrap(),
+            "[output:WL-1]\nmode = 360x720\n"
+        );
+        let fonts = _d.path().join("android-fonts");
+        fs::create_dir(&fonts).unwrap();
+        record.insecure = false;
+        record.signature.verified = true;
+        write_record(&root.deployment("bbbb").join("deployment.json"), &record).unwrap();
+        let both =
+            crate::status::shell_spec_with_fonts(&root, Launcher::Proot, &fonts, None, false)
+                .unwrap();
+        assert!(both.rootfs.ends_with("/deployments/bbbb/rootfs"));
+        assert!(both
+            .binds
+            .iter()
+            .any(|b| b.guest == config.guest && b.host == config.host));
+        assert!(both
+            .binds
+            .iter()
+            .any(|b| b.guest == "/run/droidc/android-fonts" && b.host == fonts.to_str().unwrap()));
+        assert!(both.env["FONTCONFIG_FILE"].starts_with("/run/droidc/fontconfig-"));
+        let chroot = crate::status::shell_spec(&root, Launcher::Chroot).unwrap();
+        assert!(!chroot.binds.iter().any(|b| b.guest == config.guest));
+        let LauncherSpec::Chroot { warnings, .. } = chroot.launcher else {
+            panic!("expected chroot");
+        };
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("Phosh config bind skipped")));
+        assert!(!rootfs.join("etc/phosh").exists());
+        fs::create_dir_all(rootfs.join("etc/phosh")).unwrap();
+        let chroot = crate::status::shell_spec(&root, Launcher::Chroot).unwrap();
+        assert!(!chroot.binds.iter().any(|b| b.guest == config.guest));
+        assert!(!rootfs.join("etc/phosh/phoc.ini").exists());
+        fs::write(rootfs.join("etc/phosh/phoc.ini"), "[core]\n").unwrap();
+        let chroot =
+            crate::status::shell_spec_with_fonts(&root, Launcher::Chroot, &fonts, None, false)
+                .unwrap();
+        assert!(chroot.binds.iter().any(|b| b.guest == config.guest));
+        assert!(!chroot
+            .binds
+            .iter()
+            .any(|b| b.guest == "/run/droidc/android-fonts"));
+        assert!(!chroot.env.contains_key("FONTCONFIG_FILE"));
     }
 
     #[test]

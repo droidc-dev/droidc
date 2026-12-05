@@ -3,6 +3,33 @@
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::process::Stdio;
+
+/// Probe in a separate process: unshare changes the caller's credentials and namespace, and an
+/// Android seccomp policy may kill the caller rather than return an error.
+pub fn user_namespaces_available() -> bool {
+    #[cfg(test)]
+    let _guard = crate::supervise::CHILD_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    crate::self_exec::command()
+        .and_then(|mut child| {
+            child
+                .arg("__probe-user-namespace")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+        })
+        .is_ok_and(|status| status.success())
+}
+
+/// Only call in the disposable namespace-probe child.
+pub fn probe_user_namespace() -> i32 {
+    // SAFETY: unshare takes only a bitmask; this child exits immediately without using its new
+    // namespace or changing the parent's namespace.
+    i32::from(unsafe { libc::unshare(libc::CLONE_NEWUSER) } != 0)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Platform {
