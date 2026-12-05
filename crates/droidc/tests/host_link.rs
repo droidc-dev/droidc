@@ -615,7 +615,7 @@ fn open_and_save_dialogs_go_to_androids_picker() {
 }
 
 #[test]
-fn flatpak_apps_get_picks_through_the_document_store() {
+fn simulated_flatpak_registration_gets_picks_through_the_document_store() {
     use std::os::fd::AsFd;
     use zbus::zvariant::{Fd, OwnedValue, Value};
     let Some(bus) = Bus::start() else {
@@ -680,7 +680,7 @@ fn flatpak_apps_get_picks_through_the_document_store() {
     assert_eq!(mount, runtime.join("doc"));
     assert!(mount.join("by-app/org.example.Installed").is_dir());
 
-    // An Open dialog for a Flatpak app: the frontend adds the pick for no app, then grants it.
+    // Simulate the frontend registering an Open pick; this does not test its caller identification.
     let opened = call_chooser(
         &bus.address,
         "OpenFile",
