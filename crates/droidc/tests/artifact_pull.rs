@@ -34,6 +34,7 @@ fn registry(
     title: &str,
     artifact_type: &str,
     bad_signature: bool,
+    bad_descriptor: bool,
     root: &std::path::Path,
 ) -> Registry {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -65,10 +66,17 @@ fn registry(
     }))
     .unwrap();
     let manifest_digest = digest(&manifest);
-    let index = serde_json::to_vec(&json!({"manifests": [{
-        "digest": manifest_digest, "size": manifest.len(),
-        "platform": {"os": "android", "architecture": "arm64"}
-    }]}))
+    let descriptor_digest = if bad_descriptor {
+        "sha512:unverified".to_string()
+    } else {
+        manifest_digest.clone()
+    };
+    let index = serde_json::to_vec(&json!({"manifests": [
+        {"digest": descriptor_digest, "size": manifest.len(),
+         "platform": {"os": "android", "architecture": "arm64"}},
+        {"digest": descriptor_digest, "size": manifest.len(),
+         "platform": {"os": "android", "architecture": "amd64"}}
+    ]}))
     .unwrap();
     let index_digest = digest(&index);
     let payload = serde_json::to_vec(&json!({"critical": {
@@ -205,6 +213,7 @@ fn pulls_signed_index_and_resumes_layer() {
         "libdroidc.so",
         "application/vnd.droidc.engine.v1",
         false,
+        false,
         &root,
     );
     let partial = root.join("blobs/tmp");
@@ -231,6 +240,105 @@ fn pulls_signed_index_and_resumes_layer() {
 }
 
 #[test]
+fn default_platform_and_plain_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let server = registry(
+        "libdroidc.so",
+        "application/vnd.droidc.engine.v1",
+        false,
+        false,
+        &root,
+    );
+    let dest = dir.path().join("engine");
+    let output = Command::new(env!("CARGO_BIN_EXE_droidc"))
+        .arg("--root")
+        .arg(&root)
+        .args(["artifact", "pull"])
+        .arg(format!("{}/engine:latest", server.address))
+        .arg("--dest")
+        .arg(&dest)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let annotations: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(annotations["test"], "annotation");
+    assert_eq!(
+        std::fs::read(dest.join("libdroidc.so")).unwrap(),
+        b"engine fixture"
+    );
+}
+
+#[test]
+fn completed_or_corrupt_partials_are_recovered() {
+    for (partial_bytes, expect_download) in [
+        (b"engine fixture".as_slice(), false),
+        (b"wrong contents".as_slice(), true),
+        (b"engine fixture too long".as_slice(), true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let server = registry(
+            "libdroidc.so",
+            "application/vnd.droidc.engine.v1",
+            false,
+            false,
+            &root,
+        );
+        let partial = root.join("blobs/tmp");
+        std::fs::create_dir_all(&partial).unwrap();
+        std::fs::write(
+            partial.join(format!("{}.part", sha256_hex(b"engine fixture"))),
+            partial_bytes,
+        )
+        .unwrap();
+        let dest = dir.path().join("engine");
+        let (output, result) = run(&root, &dest, &server.address);
+        assert!(output.status.success(), "{result}");
+        assert_eq!(
+            std::fs::read(dest.join("libdroidc.so")).unwrap(),
+            b"engine fixture"
+        );
+        assert_eq!(
+            server
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.contains(&digest(b"engine fixture"))),
+            expect_download
+        );
+    }
+}
+
+#[test]
+fn rejects_unverifiable_index_descriptor() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let server = registry(
+        "libdroidc.so",
+        "application/vnd.droidc.engine.v1",
+        false,
+        true,
+        &root,
+    );
+    let dest = dir.path().join("engine");
+    let (output, result) = run(&root, &dest, &server.address);
+    assert!(!output.status.success(), "{result}");
+    assert_eq!(result["error"]["kind"], "invalid");
+    assert!(!dest.exists());
+    assert!(!server
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.contains("sha512:unverified")));
+}
+
+#[test]
 fn rejects_bad_signature_traversal_and_unknown_type() {
     for (title, kind, bad_signature, expected) in [
         (
@@ -250,7 +358,7 @@ fn rejects_bad_signature_traversal_and_unknown_type() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         std::fs::create_dir(&root).unwrap();
-        let server = registry(title, kind, bad_signature, &root);
+        let server = registry(title, kind, bad_signature, false, &root);
         let dest = dir.path().join("engine");
         let (output, result) = run(&root, &dest, &server.address);
         assert!(!output.status.success(), "{result}");

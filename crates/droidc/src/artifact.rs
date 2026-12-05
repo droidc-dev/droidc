@@ -344,7 +344,16 @@ mod tests {
             .unwrap()
             .remove(TITLE);
         assert_invalid(value, TITLE);
-        for title in ["", ".", "..", "../libdroidc.so", "a/b", r"a\b", "a\0b"] {
+        for title in [
+            "",
+            ".",
+            "..",
+            "../libdroidc.so",
+            "a..b",
+            "a/b",
+            r"a\b",
+            "a\0b",
+        ] {
             let mut value = fixture();
             value["layers"][0]["annotations"][TITLE] = json!(title);
             assert_invalid(value, TITLE);
