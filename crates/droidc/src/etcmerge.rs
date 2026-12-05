@@ -9,9 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 const CONTAINER_NOTICE: &str = "\
 case $- in
@@ -68,7 +67,7 @@ pub fn merge_for_deployment(
     new_pristine: &Path,
     out: &Path,
     user_namespaces: bool,
-    old_modes: BTreeMap<PathBuf, u32>,
+    old_modes: &PristineModes,
 ) -> Result<MergeStats> {
     let stats = merge_with_modes(old_pristine, old_live, new_pristine, out, old_modes)?;
     let profile_deleted = old_pristine
@@ -108,93 +107,6 @@ fn is_l2s_target(t: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn l2s_mode(usr: &Path, path: &Path) -> Option<u32> {
-    use rustix::fs::{fstat, open, openat, readlinkat, FileType, Mode, OFlags};
-
-    let root = open(
-        usr,
-        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .ok()?;
-    let mut rel = path.strip_prefix(usr).ok()?.to_path_buf();
-    for _ in 0..40 {
-        let mut components = rel.components().peekable();
-        let mut parent = None;
-        while let Some(component) = components.next() {
-            let Component::Normal(name) = component else {
-                return None;
-            };
-            let flags = OFlags::PATH
-                | OFlags::NOFOLLOW
-                | OFlags::CLOEXEC
-                | if components.peek().is_some() {
-                    OFlags::DIRECTORY
-                } else {
-                    OFlags::empty()
-                };
-            let fd = openat(parent.as_ref().unwrap_or(&root), name, flags, Mode::empty()).ok()?;
-            parent = Some(fd);
-        }
-        let fd = parent?;
-        let st = fstat(&fd).ok()?;
-        match FileType::from_raw_mode(st.st_mode) {
-            FileType::RegularFile => return Some(st.st_mode & 0o777),
-            FileType::Symlink => {
-                let target = readlinkat(&fd, "", Vec::new()).ok()?;
-                let target = Path::new(std::ffi::OsStr::from_bytes(target.as_bytes()));
-                if !target.is_absolute() || !is_l2s_target(target) {
-                    return None;
-                }
-                rel = target.strip_prefix(usr).ok()?.to_path_buf();
-                if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
-                    return None;
-                }
-            }
-            _ => return None,
-        }
-    }
-    None
-}
-
-/// Record the effective modes before /usr is sealed, including modes of hard-linked files.
-pub(crate) fn pristine_modes(usr: &Path) -> Result<BTreeMap<PathBuf, u32>> {
-    fn walk(
-        usr: &Path,
-        base: &Path,
-        path: &Path,
-        modes: &mut BTreeMap<PathBuf, u32>,
-    ) -> Result<()> {
-        let md = fs::symlink_metadata(path).context(path.display())?;
-        if md.is_dir() {
-            modes.insert(
-                path.strip_prefix(base).unwrap().to_path_buf(),
-                md.mode() & 0o777,
-            );
-            for entry in fs::read_dir(path).context(path.display())? {
-                walk(usr, base, &entry?.path(), modes)?;
-            }
-        } else if md.is_file() {
-            modes.insert(
-                path.strip_prefix(base).unwrap().to_path_buf(),
-                md.mode() & 0o777,
-            );
-        } else if md.is_symlink() {
-            if let Some(mode) = l2s_mode(usr, path) {
-                modes.insert(path.strip_prefix(base).unwrap().to_path_buf(), mode);
-            }
-        }
-        Ok(())
-    }
-
-    let base = usr.join("etc");
-    let mut modes = BTreeMap::new();
-    if base.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-        walk(usr, &base, &base, &mut modes)?;
-    }
-    Ok(modes)
-}
-
 fn stat(p: Option<PathBuf>) -> Ent {
     let Some(p) = p else { return Ent::None };
     let Ok(md) = fs::symlink_metadata(&p) else {
@@ -218,6 +130,44 @@ fn stat(p: Option<PathBuf>) -> Ent {
     } else {
         Ent::Other
     }
+}
+
+/// The modes of an old pristine tree whose write bits droidc may have cleared (`/usr` is sealed
+/// after each switch). The merge needs the modes as unpack left them, or every file would look
+/// locally changed: `recorded` holds them, keyed by path inside the tree (see [`pristine_modes`]),
+/// and an entry it lacks gets back the owner write bit that unpack always sets. The default reads
+/// modes as they are on disk (image-owned trees, which are never sealed, and plain merges).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct PristineModes {
+    pub sealed: bool,
+    pub recorded: BTreeMap<PathBuf, u32>,
+}
+
+/// The modes the merge sees in a pristine tree before it is sealed, by path inside `tree`: what
+/// [`stat`] reports for directories and regular files (a link2symlink chain counts as the file it
+/// ends at). Symlinked directories are not entered.
+#[must_use]
+pub fn pristine_modes(tree: &Path) -> BTreeMap<PathBuf, u32> {
+    fn walk(tree: &Path, dir: &Path, modes: &mut BTreeMap<PathBuf, u32>) {
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            let rel = p.strip_prefix(tree).unwrap_or(&p).to_path_buf();
+            match stat(Some(p.clone())) {
+                Ent::Dir(m) => {
+                    modes.insert(rel, m);
+                    walk(tree, &p, modes);
+                }
+                Ent::File(_, m) => {
+                    modes.insert(rel, m);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut modes = BTreeMap::new();
+    walk(tree, tree, &mut modes);
+    modes
 }
 
 fn same_content(a: &Path, b: &Path) -> bool {
@@ -327,41 +277,49 @@ fn names(dirs: &[Option<&Path>]) -> BTreeSet<OsString> {
     s
 }
 
-struct Merger {
+struct Merger<'a> {
     st: MergeStats,
-    old_modes: BTreeMap<PathBuf, u32>,
+    /// The old pristine tree and how to read its modes.
+    op_root: Option<&'a Path>,
+    old_modes: &'a PristineModes,
 }
 
-impl Merger {
-    fn old_stat(&self, path: Option<PathBuf>) -> Ent {
-        let mode = path.as_ref().and_then(|p| self.old_modes.get(p)).copied();
-        let mut ent = stat(path);
-        if let Some(mode) = mode {
-            match &mut ent {
-                Ent::Dir(m) | Ent::File(_, m) => *m = mode,
-                _ => {}
-            }
+impl Merger<'_> {
+    /// `stat` of an entry in the old pristine tree, with its mode from before the tree was sealed.
+    fn old_stat(&self, p: Option<PathBuf>) -> Ent {
+        let unseal = match (&p, self.op_root) {
+            (Some(p), Some(root)) if self.old_modes.sealed => p
+                .strip_prefix(root)
+                .ok()
+                .map(|r| self.old_modes.recorded.get(r).copied()),
+            _ => None,
+        };
+        let mut e = stat(p);
+        if let (Some(recorded), Ent::Dir(m) | Ent::File(_, m)) = (unseal, &mut e) {
+            *m = recorded.unwrap_or(*m | 0o200);
         }
-        ent
+        e
     }
 
+    /// Whether the old pristine subtree `a` equals the old live subtree `b`.
     fn trees_equal(&self, a: &Path, b: &Path) -> bool {
-        match (
+        let (ea, eb) = (
             self.old_stat(Some(a.to_path_buf())),
             stat(Some(b.to_path_buf())),
-        ) {
+        );
+        match (&ea, &eb) {
             (Ent::Dir(ma), Ent::Dir(mb)) => {
-                ma == mb
-                    && names(&[Some(a), Some(b)])
-                        .iter()
-                        .all(|n| self.trees_equal(&a.join(n), &b.join(n)))
+                if ma != mb {
+                    return false;
+                }
+                names(&[Some(a), Some(b)])
+                    .iter()
+                    .all(|n| self.trees_equal(&a.join(n), &b.join(n)))
             }
-            (a, b) => same(&a, &b),
+            _ => same(&ea, &eb),
         }
     }
-}
 
-impl Merger {
     fn dir(&mut self, op: Option<&Path>, ol: &Path, np: Option<&Path>, out: &Path) -> Result<()> {
         for n in names(&[op, Some(ol), np]) {
             let (cop, col, cnp) = (op.map(|p| p.join(&n)), ol.join(&n), np.map(|p| p.join(&n)));
@@ -436,24 +394,36 @@ pub fn merge(
     new_pristine: &Path,
     out: &Path,
 ) -> Result<MergeStats> {
-    merge_with_modes(old_pristine, old_live, new_pristine, out, BTreeMap::new())
+    merge_with_modes(
+        old_pristine,
+        old_live,
+        new_pristine,
+        out,
+        &PristineModes::default(),
+    )
 }
 
-pub(crate) fn merge_with_modes(
+/// [`merge`], reading the old pristine tree's modes as `old_modes` says.
+///
+/// # Errors
+///
+/// When `out` or an entry in it cannot be created.
+pub fn merge_with_modes(
     old_pristine: Option<&Path>,
     old_live: Option<&Path>,
     new_pristine: &Path,
     out: &Path,
-    old_modes: BTreeMap<PathBuf, u32>,
+    old_modes: &PristineModes,
 ) -> Result<MergeStats> {
+    let op = old_pristine.filter(|p| p.is_dir());
     let mut m = Merger {
         st: MergeStats::default(),
+        op_root: op,
         old_modes,
     };
     match old_live {
         Some(ol) if ol.is_dir() => {
             fs::create_dir(out).context(out.display())?;
-            let op = old_pristine.filter(|p| p.is_dir());
             let np = if new_pristine.is_dir() {
                 Some(new_pristine)
             } else {
@@ -486,7 +456,15 @@ mod tests {
         let pristine = d.path().join("pristine");
         fs::create_dir(&pristine).unwrap();
         let live = d.path().join("live");
-        merge_for_deployment(None, None, &pristine, &live, false, BTreeMap::new()).unwrap();
+        merge_for_deployment(
+            None,
+            None,
+            &pristine,
+            &live,
+            false,
+            &PristineModes::default(),
+        )
+        .unwrap();
         container_notice(&live, false).unwrap();
         let notice = "profile.d/droidc-containers.sh";
         assert_eq!(
@@ -501,7 +479,7 @@ mod tests {
             &pristine,
             &next,
             false,
-            BTreeMap::new(),
+            &PristineModes::default(),
         )
         .unwrap();
         assert_eq!(
@@ -563,7 +541,7 @@ mod tests {
             &pristine,
             &next,
             false,
-            BTreeMap::new(),
+            &PristineModes::default(),
         )
         .unwrap();
         assert!(!next.join("profile.d").exists());
@@ -601,25 +579,71 @@ mod tests {
     }
 
     #[test]
-    fn pristine_modes_resolves_only_confined_l2s_chains() {
+    fn sealed_old_pristine_uses_recorded_modes() {
+        let t = t();
+        for (tree, c) in [(&t.op, "x"), (&t.ol, "x"), (&t.np, "new")] {
+            w(tree, "group", c, 0o664);
+            w(tree, "plain", c, 0o644);
+            w(tree, "d/f", c, 0o644);
+            fs::set_permissions(tree.join("d"), fs::Permissions::from_mode(0o775)).unwrap();
+        }
+        let recorded = pristine_modes(&t.op);
+        assert_eq!(recorded.get(Path::new("group")), Some(&0o664));
+        assert_eq!(recorded.get(Path::new("d")), Some(&0o775));
+        assert_eq!(recorded.get(Path::new("d/f")), Some(&0o644));
+        // seal the old pristine tree, as deploy does
+        for (p, m) in [
+            ("group", 0o444),
+            ("plain", 0o444),
+            ("d/f", 0o444),
+            ("d", 0o555),
+        ] {
+            fs::set_permissions(t.op.join(p), fs::Permissions::from_mode(m)).unwrap();
+        }
+        let run = |modes: &PristineModes| {
+            let _ = fs::remove_dir_all(&t.out);
+            merge_with_modes(Some(&t.op), Some(&t.ol), &t.np, &t.out, modes).unwrap();
+            ["group", "plain", "d/f"].map(|p| rd(&t.out, p).unwrap())
+        };
+        // modes on disk: every sealed entry looks locally changed
+        assert_eq!(run(&PristineModes::default()), ["x", "x", "x"]);
+        // recorded modes: all unchanged locally, so all taken from the new image
+        let sealed = PristineModes {
+            sealed: true,
+            recorded,
+        };
+        assert_eq!(run(&sealed), ["new", "new", "new"]);
+        assert_eq!(fs::metadata(t.out.join("d")).unwrap().mode() & 0o777, 0o775);
+        // no record: only the owner write bit comes back, so a group-writable file stays local
+        let lost = PristineModes {
+            sealed: true,
+            recorded: BTreeMap::new(),
+        };
+        assert_eq!(run(&lost), ["x", "new", "new"]);
+        for p in ["d", "d/f", "group", "plain"] {
+            let mode = if p == "d" { 0o755 } else { 0o644 };
+            fs::set_permissions(t.op.join(p), fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+
+    #[test]
+    fn pristine_modes_follow_l2s_chains_only() {
         let d = tempfile::tempdir().unwrap();
-        let usr = d.path().join("usr");
-        let etc = usr.join("etc");
-        fs::create_dir_all(&etc).unwrap();
-        w(&etc, ".l2s.target0001.0002", "x", 0o664);
-        symlink(
-            etc.join(".l2s.target0001.0002"),
-            etc.join(".l2s.target0001"),
-        )
-        .unwrap();
-        symlink(etc.join(".l2s.target0001"), etc.join("link")).unwrap();
-        let outside = d.path().join(".l2s.outside");
-        fs::write(&outside, "outside").unwrap();
-        symlink(&outside, etc.join("escape")).unwrap();
-        let modes = pristine_modes(&usr).unwrap();
-        assert_eq!(modes.get(Path::new("link")), Some(&0o664));
-        assert!(!modes.contains_key(Path::new("escape")));
-        assert_eq!(fs::read_to_string(outside).unwrap(), "outside");
+        let etc = d.path().join("etc");
+        w(&etc, ".l2s.f0001.0002", "x", 0o640);
+        symlink(etc.join(".l2s.f0001.0002"), etc.join(".l2s.f0001")).unwrap();
+        symlink(etc.join(".l2s.f0001"), etc.join("f")).unwrap();
+        // a symlinked directory is not entered, an ordinary symlink is no file
+        let outside = d.path().join("outside");
+        w(&outside, "inner", "x", 0o600);
+        symlink(&outside, etc.join("dir-link")).unwrap();
+        symlink(outside.join("inner"), etc.join("file-link")).unwrap();
+        let modes = pristine_modes(&etc);
+        assert_eq!(modes.get(Path::new("f")), Some(&0o640));
+        assert!(!modes.contains_key(Path::new("dir-link")));
+        assert!(!modes.contains_key(Path::new("dir-link/inner")));
+        assert!(!modes.contains_key(Path::new("file-link")));
+        assert!(pristine_modes(&d.path().join("missing")).is_empty());
     }
 
     #[test]

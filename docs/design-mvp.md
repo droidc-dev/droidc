@@ -35,6 +35,7 @@ image on an x86_64 host for measurement only).
   deployments/<id>/           id = first 16 hex chars of the image manifest digest
     deployment.json           metadata, see "Deployment record"
     metadata.jsonl.zst        per-path uid, gid, mode, setuid/setgid/sticky, xattrs, link info
+    usr-etc-modes.json        /usr/etc modes as unpacked, recorded before /usr is sealed
     rootfs/                   the guest root; never written after it is deployed
       usr/etc/                pristine /etc from the image (ostree style)
       etc/                    merged /etc (3-way merge result)
@@ -104,16 +105,25 @@ avoids ending up with `previous == current` after a crash between the two symlin
   Judgment call: regular files additionally get owner read+write (`mode | 0o600`) because the app uid
   must be able to read/replace everything (e.g. a `000` `/etc/shadow`); the true mode is in the
   metadata. Mtimes of regular files are kept; special files (devices, fifos) are skipped.
-- `/usr` is read-only, as on a bootc host: every switch (after the `/etc` merge and `/var` seed)
-  clears the write bits throughout the deployment's `/usr`, including `/usr/etc`. The pre-seal
-  effective modes of `/usr/etc` are recorded in `usr-etc-modes.json` beside the deployment record,
-  so the next `/etc` merge can still distinguish local mode changes. Legacy deployments without
-  this file use their existing pristine modes until they are next activated. The original image
-  modes remain in `metadata.jsonl.zst`.
-  This stops accidental writes by the non-root app uid, including proot's fake root; it is not a
-  security boundary, since the owner can chmod the files. Real root ignores the bits, and
-  image-owned deployments retain their image modes. GC and replacement make directories writable
-  as they delete the tree, without following symlinks; rollback seals an app-owned deployment again.
+- `/usr` is read-only, as on a bootc host: every switch and rollback (after the `/etc` merge and
+  `/var` seed), and `fix-ownership --undo`, clear the write bits throughout the deployment's `/usr`,
+  `/usr/etc` included; directories keep their read and search bits. Permission bits are all a
+  non-root app uid has, so a guest `pip install`, `npm -g` or `make install` into `/usr` fails with
+  EACCES instead of changing a verified image it would lose on the next upgrade. It is not a
+  security boundary: the app uid owns the files and can chmod them back. Real root ignores the bits
+  (the chroot launcher), and image-owned deployments (`fix-ownership`) keep their image modes and
+  are not sealed. Symlinks are never followed. Files hard-linked from outside `/usr` (found through
+  the `h` rows of `metadata.jsonl.zst`, such as a seeded `/var` file) keep their write bits, so the
+  other name stays writable. Sealing is best effort: an entry that cannot be changed is a warning,
+  not a failed switch. gc and re-deploying an id delete the tree with `rmtree`, which makes each
+  directory writable again first; apart from `fix-ownership` (root), no other droidc step writes
+  into a deployed `rootfs/usr`.
+  - Before sealing, droidc records `/usr/etc`'s modes (as the merge reads them, owner write bit
+    included) in `usr-etc-modes.json`, unless it is already there. The next `/etc` merge reads the
+    old pristine modes from it, so sealed files do not look locally changed. A deployment unpacked
+    by an older droidc is recorded when it is next sealed. Without a readable record, the merge
+    restores only the owner write bit, so a group- or other-writable `/etc` file is then kept as
+    a local change. The image's modes stay in `metadata.jsonl.zst`.
 - `metadata.jsonl.zst`: one JSON object per final path (sorted), `{"p","t","u","g","m","x","l"}`:
   type `f|d|l|h`, uid, gid, full mode incl. setuid/setgid/sticky, xattrs (name -> base64 value, from
   PAX `SCHILY.xattr.*`), symlink/hard-link target. Paths are as in the final rootfs (image `etc/`
@@ -156,6 +166,8 @@ intermediate and final at zero. Names too long for the suffixes (ENAMETOOLONG) o
 Inputs: old pristine (`current/rootfs/usr/etc`), old live (`current/rootfs/etc`), new pristine.
 For each path: unchanged locally (old live == old pristine) → take new pristine; modified or added
 locally → keep local; deleted locally → stays deleted. First deployment: live = copy of pristine.
+The old pristine tree is sealed (see Unpacking), so its modes come from the old deployment's
+`usr-etc-modes.json`.
 
 After the merge, when the host's real user-namespace probe fails, droidc adds
 `/etc/profile.d/droidc-containers.sh` to the **live** tree only. Interactive shells explain why

@@ -302,16 +302,13 @@ pub fn undo(target: &Root) -> Result<Value> {
         if let Ok(mut rec) = root.read_record(&id) {
             if rec.ownership.take().is_some() {
                 write_record(&root.deployment(&id).join("deployment.json"), &rec)?;
-                ids.push(id);
+                ids.push(id.clone());
             }
-            let snapshot = e.path().join("usr-etc-modes.json");
-            if let Err(e) = fs::remove_file(&snapshot) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    return Err(e.into());
-                }
-            }
-            crate::deploy::seal_usr(&root, &e.file_name().to_string_lossy())?;
         }
+        // walk_undo made everything owner-writable: read-only /usr again, as after a switch. A
+        // deployment sealed before keeps its recorded /usr/etc modes; walk_undo cannot restore
+        // the group and other write bits sealing cleared.
+        crate::deploy::seal_usr(&root, &id);
     }
     Ok(json!({"entries": entries, "deployments": ids, "uid": md.uid(), "gid": md.gid()}))
 }

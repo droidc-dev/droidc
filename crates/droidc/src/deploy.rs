@@ -262,64 +262,123 @@ fn seed_var(root: &Root, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Beside `deployment.json`: `/usr/etc`'s modes as unpack left them, recorded before `/usr/etc` is
+/// sealed, for the next `/etc` merge (see [`etcmerge::PristineModes`]).
+const USR_ETC_MODES: &str = "usr-etc-modes.json";
+
+fn is_image_owned(root: &Root, id: &str) -> bool {
+    root.read_record(id)
+        .is_ok_and(|r| r.ownership.as_deref() == Some(crate::record::OWNERSHIP_IMAGE))
+}
+
 /// `/usr` is read-only on a bootc host. Here only the write bits can say so: clearing them makes
 /// `pip install`, `make install` and the like fail with EACCES instead of silently changing a
 /// verified deployment (the true modes are in `metadata.jsonl.zst`). Not a security boundary: the
-/// app uid owns the tree. `rmtree` puts the bits back when gc deletes it.
-pub(crate) fn seal_usr(root: &Root, id: &str) -> Result<()> {
+/// app uid owns the tree. `rmtree` puts the bits back when gc deletes it. Done on every switch,
+/// rollback and `fix-ownership --undo`, so a deployment unpacked before this is sealed the next time
+/// it becomes current. Image-owned deployments keep their image modes. Best effort: a deployment
+/// that cannot be sealed still switches, with a warning.
+pub(crate) fn seal_usr(root: &Root, id: &str) {
+    if is_image_owned(root, id) {
+        return;
+    }
     let dep = root.deployment(id);
-    if root.read_record(id)?.ownership.as_deref() == Some(crate::record::OWNERSHIP_IMAGE) {
+    let usr = dep.join("rootfs/usr");
+    let etc = usr.join("etc");
+    // Without its modes on record, the next merge could not tell sealed files from local changes:
+    // leave `/usr/etc` writable then.
+    let skip = match record_usr_etc_modes(&dep, &etc) {
+        Ok(()) => Vec::new(),
+        Err(e) => {
+            eprintln!("warn: /usr/etc of {id} stays writable: {e}");
+            vec![etc.as_path()]
+        }
+    };
+    let (_, failed) = fsutil::clear_write_bits(&usr, &skip, &shared_inodes(root, id));
+    if failed > 0 && !rustix::process::getuid().is_root() {
+        eprintln!("warn: {failed} entries under /usr of {id} stay writable");
+    }
+}
+
+/// Write [`USR_ETC_MODES`] unless a readable one is there already: once `/usr/etc` is sealed, its
+/// modes on disk are no longer the ones to record.
+fn record_usr_etc_modes(dep: &Path, etc: &Path) -> Result<()> {
+    let path = dep.join(USR_ETC_MODES);
+    if read_usr_etc_modes(dep).is_some() {
         return Ok(());
     }
-    let usr = root.deployment(id).join("rootfs/usr");
-    match fs::symlink_metadata(&usr) {
-        Ok(md) if !md.is_dir() => {
-            return Err(Error::invalid(format!(
-                "{} is not a directory",
-                usr.display()
-            )));
-        }
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-        _ => {}
+    let tmp = path.with_extension("json.tmp");
+    // Unpack always makes entries owner-writable; a tree sealed without a (readable) record still
+    // gets that bit right.
+    let mut modes = etcmerge::pristine_modes(etc);
+    for m in modes.values_mut() {
+        *m |= 0o200;
     }
-    let modes = dep.join("usr-etc-modes.json");
-    if let Ok(md) = fs::symlink_metadata(&modes) {
-        if !md.is_file() {
-            return Err(Error::invalid(format!("{} is not a file", modes.display())));
+    let json = serde_json::to_vec(&modes)?;
+    fs::write(&tmp, json).context(tmp.display())?;
+    fs::File::open(&tmp)?.sync_all()?;
+    fs::rename(&tmp, &path).context(path.display())?;
+    Ok(())
+}
+
+fn read_usr_etc_modes(dep: &Path) -> Option<std::collections::BTreeMap<PathBuf, u32>> {
+    serde_json::from_slice(&fs::read(dep.join(USR_ETC_MODES)).ok()?).ok()
+}
+
+/// How the `/etc` merge reads the modes of deployment `id`'s `/usr/etc`. Image-owned deployments
+/// are never sealed, so their modes on disk are right; a missing or unreadable record falls back to
+/// restoring the owner write bit.
+fn old_pristine_modes(root: &Root, id: &str) -> etcmerge::PristineModes {
+    if is_image_owned(root, id) {
+        return etcmerge::PristineModes::default();
+    }
+    etcmerge::PristineModes {
+        sealed: true,
+        recorded: read_usr_etc_modes(&root.deployment(id)).unwrap_or_default(),
+    }
+}
+
+/// Inodes of the deployment's `/usr` that are hard-linked from outside it (say from `/var`, which
+/// moved to `<root>/var`): sealing them would make those other names read-only too. Found through
+/// the hard-link rows of `metadata.jsonl.zst`, resolving each outside name (also through a
+/// link2symlink chain, which only reads metadata). Empty when the metadata cannot be read.
+fn shared_inodes(root: &Root, id: &str) -> HashSet<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let dep = root.deployment(id);
+    let mut keep = HashSet::new();
+    let Ok(rows) = crate::unpack::read_metadata(&dep.join("metadata.jsonl.zst")) else {
+        return keep;
+    };
+    let in_usr = |p: &str| p == "usr" || p.starts_with("usr/");
+    let mut groups: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
+    for row in &rows {
+        if let (Some("h"), Some(p), Some(l)) =
+            (row["t"].as_str(), row["p"].as_str(), row["l"].as_str())
+        {
+            groups.entry(l).or_insert_with(|| vec![l]).push(p);
         }
-        let _: std::collections::BTreeMap<PathBuf, u32> =
-            serde_json::from_slice(&fs::read(&modes)?)?;
-    } else {
-        let snapshot = etcmerge::pristine_modes(&usr)?;
-        let temp = dep.join("usr-etc-modes.json.tmp");
-        if let Err(e) = fs::remove_file(&temp) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                return Err(e.into());
+    }
+    for names in groups.values().filter(|n| n.iter().any(|p| in_usr(p))) {
+        for p in names.iter().filter(|p| !in_usr(p)) {
+            for (tree, rel) in crate::ownership::row_targets(p) {
+                let host = if tree == "var" {
+                    root.var().join(rel)
+                } else {
+                    dep.join("rootfs").join(rel)
+                };
+                if let Ok(md) = fs::metadata(&host) {
+                    keep.insert((md.dev(), md.ino()));
+                }
             }
         }
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-            .context(temp.display())?;
-        serde_json::to_writer(&mut file, &snapshot)?;
-        file.sync_all()?;
-        fs::rename(&temp, &modes).context(modes.display())?;
-        fsync_dir(&dep);
     }
-    let (_, failed) = fsutil::clear_write_bits(&usr, &[]);
-    if failed > 0 {
-        return Err(Error::internal(format!(
-            "could not seal {failed} entries under /usr of {id}"
-        )));
-    }
-    Ok(())
+    keep
 }
 
 /// Commit: seed var, `previous` := old current, `current` := new, drop PENDING.
 fn finish_switch(root: &Root, p: &Pending) -> Result<()> {
     seed_var(root, &p.id)?;
-    seal_usr(root, &p.id)?;
+    seal_usr(root, &p.id);
     if let Some(prev) = &p.prev {
         if prev != &p.id && root.deployment(prev).join("deployment.json").is_file() {
             root.set_link("previous", prev)?;
@@ -407,26 +466,9 @@ pub fn install(root: &Root, em: &Emitter, input: InstallInput<'_>) -> Result<Dep
     } else {
         (None, None)
     };
-    let old_modes = if let Some(id) = prev.as_deref() {
-        let dep = root.deployment(id);
-        if root.read_record(id)?.ownership.as_deref() == Some(crate::record::OWNERSHIP_IMAGE) {
-            Default::default()
-        } else {
-            match fs::read(dep.join("usr-etc-modes.json")) {
-                Ok(data) => {
-                    let modes: std::collections::BTreeMap<PathBuf, u32> =
-                        serde_json::from_slice(&data)?;
-                    modes
-                        .into_iter()
-                        .map(|(p, m)| (cur_rootfs.join("usr/etc").join(p), m))
-                        .collect()
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
-                Err(e) => return Err(Error::from(e)),
-            }
-        }
-    } else {
-        Default::default()
+    let old_modes = match prev.as_deref() {
+        Some(id) if have_cur => old_pristine_modes(root, id),
+        _ => etcmerge::PristineModes::default(),
     };
     let ms = etcmerge::merge_for_deployment(
         op.as_deref(),
@@ -434,7 +476,7 @@ pub fn install(root: &Root, em: &Emitter, input: InstallInput<'_>) -> Result<Dep
         &rootfs.join("usr/etc"),
         &rootfs.join("etc"),
         crate::platform::user_namespaces_available(),
-        old_modes,
+        &old_modes,
     )?;
     em.progress(
         "etc-merge",
@@ -1194,73 +1236,123 @@ mod tests {
     }
 
     #[test]
-    fn sealed_usr_survives_redeploy_merge_and_gc() {
-        let (_d, root, ld) = setup();
-        let (em, _) = capture();
-        let layer = |version: &str| {
-            vec![Layer::new()
-                .dir("etc/", 0o755)
-                .file("etc/unchanged", 0o664, version.as_bytes())
-                .file("etc/mode-change", 0o664, version.as_bytes())
-                .dir("etc/removed/", 0o775)
-                .file("etc/removed/file", 0o664, b"same")
-                .dir("usr/", 0o755)
-                .dir("usr/bin/", 0o755)
-                .file("usr/bin/tool", 0o755, b"tool")
-                .hardlink("usr/bin/other", "usr/bin/tool")
-                .bytes()]
-        };
+    fn usr_is_sealed_and_survives_merge_redeploy_rollback_and_gc() {
         for kind in [LinkKind::Hardlink, LinkKind::Link2Symlink] {
-            let first = format!("a{}", kind.as_str());
-            let second = format!("b{}", kind.as_str());
-            do_install(&root, &ld, &first, layer("old"), kind);
-            let rf = root.deployment(&first).join("rootfs");
-            for path in [
-                "usr",
-                "usr/bin",
-                "usr/bin/tool",
-                "usr/bin/other",
-                "usr/etc",
-                "usr/etc/unchanged",
-            ] {
-                assert_eq!(
-                    fs::metadata(rf.join(path)).unwrap().mode() & 0o222,
-                    0,
-                    "{path}"
-                );
-            }
-            if !rustix::process::geteuid().is_root() {
-                for path in ["usr/probe", "usr/etc/probe", "usr/bin/tool"] {
-                    let err = fs::write(rf.join(path), b"no").unwrap_err();
-                    assert_eq!(err.raw_os_error(), Some(libc::EACCES), "{path}: {err}");
+            let (_d, root, ld) = setup();
+            let (em, _) = capture();
+            let layer = |v: &str, removed: bool| {
+                let mut l = Layer::new()
+                    .dir("etc/", 0o755)
+                    .file("etc/unchanged", 0o664, v.as_bytes())
+                    .file("etc/plain", 0o644, v.as_bytes())
+                    .file("etc/mode-change", 0o664, v.as_bytes());
+                if removed {
+                    l = l
+                        .dir("etc/removed/", 0o775)
+                        .file("etc/removed/file", 0o664, b"same");
                 }
+                vec![l
+                    .dir("usr/", 0o755)
+                    .dir("usr/bin/", 0o755)
+                    .file("usr/bin/tool", 0o755, v.as_bytes())
+                    .hardlink("usr/bin/other", "usr/bin/tool")
+                    .dir("usr/lib/", 0o755)
+                    .file("usr/lib/data", 0o644, b"data")
+                    .dir("var/", 0o755)
+                    .dir("var/lib/", 0o755)
+                    .hardlink("var/lib/shared", "usr/lib/data")
+                    .bytes()]
+            };
+            let mode = |id: &str, p: &str| {
+                let rf = root.deployment(id).join("rootfs");
+                fs::metadata(rf.join(p)).unwrap().mode() & 0o7777
+            };
+            let sealed = |id: &str| {
+                for p in [
+                    "usr",
+                    "usr/bin",
+                    "usr/bin/tool",
+                    "usr/bin/other",
+                    "usr/etc",
+                    "usr/etc/unchanged",
+                ] {
+                    assert_eq!(mode(id, p) & 0o222, 0, "{id} {p} ({kind:?})");
+                }
+            };
+            do_install(&root, &ld, "aaaa", layer("old", true), kind);
+            sealed("aaaa");
+            assert_eq!(mode("aaaa", "usr/bin/tool"), 0o555);
+            // a file hard-linked from /var keeps its write bits, under either name
+            assert_eq!(mode("aaaa", "usr/lib/data") & 0o200, 0o200, "{kind:?}");
+            let shared = root.var().join("lib/shared");
+            assert_eq!(fs::metadata(&shared).unwrap().mode() & 0o200, 0o200);
+            // the live /etc stays writable
+            assert_eq!(mode("aaaa", "etc/unchanged"), 0o664);
+            let rf = root.deployment("aaaa").join("rootfs");
+            if !rustix::process::geteuid().is_root() {
+                for p in [
+                    "usr/probe",
+                    "usr/bin/probe",
+                    "usr/etc/probe",
+                    "usr/bin/tool",
+                ] {
+                    let err = fs::write(rf.join(p), b"no").unwrap_err();
+                    assert_eq!(err.raw_os_error(), Some(libc::EACCES), "{p}: {err}");
+                }
+                fs::write(rf.join("etc/probe"), b"yes").unwrap();
+                fs::remove_file(rf.join("etc/probe")).unwrap();
             }
+            let recorded = read_usr_etc_modes(&root.deployment("aaaa")).unwrap();
+            assert_eq!(recorded.get(Path::new("unchanged")), Some(&0o664));
+
+            // re-deploy over the same id: the merge still sees the sealed files as unchanged
             fs::set_permissions(
                 rf.join("etc/mode-change"),
                 fs::Permissions::from_mode(0o644),
             )
             .unwrap();
-            let next = vec![Layer::new()
-                .dir("etc/", 0o755)
-                .file("etc/unchanged", 0o664, b"new")
-                .file("etc/mode-change", 0o664, b"new")
-                .dir("usr/", 0o755)
-                .dir("usr/bin/", 0o755)
-                .file("usr/bin/tool", 0o755, b"new")
-                .bytes()];
-            do_install(&root, &ld, &first, next.clone(), kind);
-            let rf = root.deployment(&first).join("rootfs");
-            assert_eq!(fs::read(rf.join("etc/unchanged")).unwrap(), b"new");
-            assert_eq!(fs::read(rf.join("etc/mode-change")).unwrap(), b"old");
+            do_install(&root, &ld, "aaaa", layer("new", false), kind);
+            let etc = |p: &str| fs::read_to_string(rf.join("etc").join(p)).unwrap();
+            assert_eq!(etc("unchanged"), "new");
+            assert_eq!(etc("plain"), "new");
+            assert_eq!(etc("mode-change"), "old", "local mode change kept");
             assert!(!rf.join("etc/removed").exists());
+            assert_eq!(fs::read(rf.join("usr/bin/tool")).unwrap(), b"new");
+            sealed("aaaa");
+
+            // rollback seals a deployment that an older droidc left writable
+            do_install(&root, &ld, "bbbb", layer("newer", false), kind);
+            for p in ["usr/bin", "usr/etc", "usr/etc/unchanged"] {
+                let p = rf.join(p);
+                let m = fs::metadata(&p).unwrap().mode() | 0o200;
+                fs::set_permissions(&p, fs::Permissions::from_mode(m)).unwrap();
+            }
+            fs::remove_file(root.deployment("aaaa").join(USR_ETC_MODES)).unwrap();
+            rollback(&root, &em).unwrap();
+            assert_eq!(root.current_id().as_deref(), Some("aaaa"));
+            sealed("aaaa");
+            assert!(read_usr_etc_modes(&root.deployment("aaaa")).is_some());
+
+            // an unreadable record does not stop the next switch
+            fs::write(root.deployment("aaaa").join(USR_ETC_MODES), "garbage").unwrap();
+            do_install(&root, &ld, "cccc", layer("newest", false), kind);
+            let rf = root.deployment("cccc").join("rootfs");
+            let etc = |p: &str| fs::read_to_string(rf.join("etc").join(p)).unwrap();
+            assert_eq!(etc("plain"), "newest");
             assert_eq!(
-                fs::metadata(rf.join("usr/etc/unchanged")).unwrap().mode() & 0o222,
-                0
+                etc("unchanged"),
+                "new",
+                "group-writable: looks changed without a record"
             );
-            do_install(&root, &ld, &second, next.clone(), kind);
-            do_install(&root, &ld, &format!("c{}", kind.as_str()), next, kind);
+            sealed("cccc");
+
+            // gc deletes sealed deployments
             gc(&root, &em).unwrap();
-            assert!(!root.deployment(&first).exists());
+            assert!(!root.deployment("bbbb").exists());
+            do_install(&root, &ld, "dddd", layer("newest", false), kind);
+            gc(&root, &em).unwrap();
+            assert!(!root.deployment("aaaa").exists());
+            assert!(root.deployment("cccc").exists());
         }
     }
 
