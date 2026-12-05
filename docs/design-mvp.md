@@ -524,6 +524,10 @@ image for `screencast`: `gst-launch-1.0` with the PipeWire plugin, `pw-link`, an
 (e.g. `services=[["pipewire"],["wireplumber"]]`). On Android, PipeWire's Flatpak check
 (`/proc/<pid>/root`) fails for every client and restricts it to nothing, so Selkie sets
 `PIPEWIRE_REMOTE=pipewire-0-manager` (the default configuration's unrestricted socket) for the session.
+Before starting the built-in bridge or its compositor, droidc checks for `gst-launch-1.0`,
+`pipewiresrc`, and `pw-link` in the guest and reports a missing prerequisite by name. A custom
+command replacing the bridge does not need these checks. GStreamer's diagnostics remain on stderr
+and early pipeline failures include their recent stderr in the bridge error.
 
 Software rendering and heavy extensions (#67): with `LIBGL_ALWAYS_SOFTWARE` set (or `GALLIUM_DRIVER` a
 software rasteriser), a `gnome-shell` session adds `blur-my-shell@aunetx` to `org.gnome.shell

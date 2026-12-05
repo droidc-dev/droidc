@@ -1308,6 +1308,14 @@ pub fn supervise_with(cmd: &[String], opts: &Opts) -> Result<i32> {
     if spec.is_none() && cmd.is_empty() {
         return Err(Error::invalid("supervise needs a command after --"));
     }
+    if spec
+        .as_ref()
+        .is_some_and(|s| s.renderer == Renderer::Screencast)
+        && cmd.is_empty()
+        && std::env::var_os("DROIDC_BRIDGE").is_none()
+    {
+        crate::bridge::check_capture_tools()?;
+    }
     become_subreaper();
     let dir = runtime_dir()?;
     std::env::set_var("XDG_RUNTIME_DIR", &dir);

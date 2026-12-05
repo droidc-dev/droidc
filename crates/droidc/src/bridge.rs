@@ -42,7 +42,7 @@ mod text_input;
 
 use crate::error::{Error, Result};
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -432,6 +432,68 @@ fn gst_argv(src: &[&str], tail: &[String]) -> Vec<String> {
     argv
 }
 
+/// Check the image's capture tools before starting a compositor or ScreenCast session.
+pub(crate) fn check_capture_tools() -> Result<()> {
+    check_capture_tools_with("gst-launch-1.0", "pw-link")
+}
+
+fn check_capture_tools_with(gst: &str, link: &str) -> Result<()> {
+    // The deliberately invalid property makes gst parse the element without connecting to
+    // PipeWire or waiting for a frame. It distinguishes a missing plugin from a missing tool.
+    let output = Command::new(gst)
+        .env("LC_ALL", "C")
+        .args([
+            "-q",
+            "pipewiresrc",
+            "droidc-probe-invalid=true",
+            "!",
+            "fakesink",
+        ])
+        .output()
+        .map_err(|e| Error::not_found(format!("gst-launch-1.0: {e}")))?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.success() || !stderr.contains("no property \"droidc-probe-invalid\"") {
+        if stderr.contains("no element \"pipewiresrc\"") {
+            return Err(Error::not_found(
+                "gst-launch-1.0: missing pipewiresrc plugin",
+            ));
+        }
+        return Err(Error::internal(format!(
+            "gst-launch-1.0 pipewiresrc check failed: {}",
+            stderr.trim()
+        )));
+    }
+    let output = Command::new(link)
+        .arg("--version")
+        .output()
+        .map_err(|e| Error::not_found(format!("pw-link: {e}")))?;
+    if !output.status.success() {
+        return Err(Error::internal(format!(
+            "pw-link --version failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Forward diagnostics while retaining a bounded tail for errors during linking.
+fn capture_stderr(mut stderr: impl Read) -> String {
+    const LIMIT: usize = 8192;
+    let mut tail = Vec::new();
+    let mut buf = [0; 4096];
+    while let Ok(n) = stderr.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        let _ = std::io::stderr().write_all(&buf[..n]);
+        tail.extend_from_slice(&buf[..n]);
+        if tail.len() > LIMIT {
+            tail.drain(..tail.len() - LIMIT);
+        }
+    }
+    String::from_utf8_lossy(&tail).trim().to_string()
+}
+
 /// Whether `pw-link -l` lists a link into our capture stream.
 fn capture_linked() -> bool {
     Command::new("pw-link")
@@ -466,12 +528,26 @@ fn spawn_capture(
     tail: &[String],
     stdout: Stdio,
 ) -> Result<std::process::Child> {
+    spawn_capture_with(node, src, tail, stdout, "gst-launch-1.0", "pw-link")
+}
+
+fn spawn_capture_with(
+    node: u32,
+    src: &[&str],
+    tail: &[String],
+    stdout: Stdio,
+    gst_program: &str,
+    link_program: &str,
+) -> Result<std::process::Child> {
     let argv = gst_argv(src, tail);
-    let mut gst = Command::new(&argv[0])
+    let mut gst = Command::new(gst_program)
         .args(&argv[1..])
         .stdout(stdout)
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| Error::not_found(format!("{}: {e}", argv[0])))?;
+    let stderr = gst.stderr.take().expect("piped stderr");
+    let diagnostics = std::thread::spawn(move || capture_stderr(stderr));
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Ok(Some(st)) = gst.try_wait() {
@@ -480,16 +556,29 @@ fn spawn_capture(
             if st.success() {
                 return Ok(gst);
             }
+            let detail = diagnostics.join().unwrap_or_default();
             return Err(Error::internal(format!(
-                "gst-launch-1.0 exited with {st} before it was linked"
+                "gst-launch-1.0 exited with {st} before it was linked{}",
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
+                }
             )));
         }
-        let out = Command::new("pw-link")
+        let out = match Command::new(link_program)
             .arg(node.to_string())
             .arg(capture_name())
             .stdout(Stdio::null())
             .output()
-            .map_err(|e| Error::not_found(format!("pw-link: {e}")))?;
+        {
+            Ok(out) => out,
+            Err(e) => {
+                let _ = gst.kill();
+                let _ = gst.wait();
+                return Err(Error::not_found(format!("pw-link: {e}")));
+            }
+        };
         // For a virtual monitor, Mutter makes the monitor while the link negotiates and pw-link
         // can report a failure for the link it made, then fail every retry: check the link itself.
         if out.status.success() || capture_linked() {
@@ -627,6 +716,7 @@ pub fn run(opts: &Opts) -> Result<i32> {
             "bridge needs a non-zero --width and --height",
         ));
     }
+    check_capture_tools()?;
     if opts.scale > 0.0 {
         let conn = zbus::blocking::Connection::session().map_err(dbus_err)?;
         wait_for_screen_cast(&conn, opts.timeout)?;
@@ -1614,6 +1704,75 @@ mod tests {
     }
 
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn executable(dir: &std::path::Path, name: &str, body: &str) -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn capture_preflight_names_missing_tools_and_plugin() {
+        let _lock = crate::supervise::CHILD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing").display().to_string();
+        let gst = executable(
+            dir.path(),
+            "gst",
+            "echo 'WARNING: erroneous pipeline: no property \"droidc-probe-invalid\" in element \"pipewiresrc\"' >&2; exit 1",
+        );
+        let link = executable(dir.path(), "link", "exit 0");
+        assert!(check_capture_tools_with(&gst, &link).is_ok());
+        let err = check_capture_tools_with(&missing, &link).unwrap_err();
+        assert_eq!(err.kind, crate::error::ErrorKind::NotFound);
+        assert!(err.message.contains("gst-launch-1.0"));
+        let err = check_capture_tools_with(&gst, &missing).unwrap_err();
+        assert_eq!(err.kind, crate::error::ErrorKind::NotFound);
+        assert!(err.message.contains("pw-link"));
+        let no_plugin = executable(
+            dir.path(),
+            "no-plugin",
+            "echo 'ERROR: pipeline could not be constructed: no element \"pipewiresrc\".' >&2; exit 1",
+        );
+        let err = check_capture_tools_with(&no_plugin, &link).unwrap_err();
+        assert_eq!(err.kind, crate::error::ErrorKind::NotFound);
+        assert!(err.message.contains("pipewiresrc"));
+        let broken = executable(dir.path(), "broken", "echo 'registry failed' >&2; exit 1");
+        let err = check_capture_tools_with(&broken, &link).unwrap_err();
+        assert_eq!(err.kind, crate::error::ErrorKind::Internal);
+        assert!(err.message.contains("registry failed"));
+        let bad_link = executable(dir.path(), "bad-link", "echo 'link failed' >&2; exit 1");
+        let err = check_capture_tools_with(&gst, &bad_link).unwrap_err();
+        assert_eq!(err.kind, crate::error::ErrorKind::Internal);
+        assert!(err.message.contains("link failed"));
+        let misleading = executable(
+            dir.path(),
+            "misleading",
+            "echo 'no property \"droidc-probe-invalid\"' >&2; exit 0",
+        );
+        assert!(check_capture_tools_with(&misleading, &link).is_err());
+    }
+
+    #[test]
+    fn capture_reports_pipeline_stderr() {
+        let _lock = crate::supervise::CHILD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let gst = executable(
+            dir.path(),
+            "gst",
+            "echo 'pipeline failed to negotiate' >&2; exit 1",
+        );
+        let link = executable(dir.path(), "link", "sleep 0.1; exit 1");
+        let err = spawn_capture_with(42, &[], &[], Stdio::null(), &gst, &link).unwrap_err();
+        assert!(err.message.contains("before it was linked"));
+        assert!(err.message.contains("pipeline failed to negotiate"));
+    }
 
     #[test]
     fn keyboard_priming_presses_and_releases_shift() {
