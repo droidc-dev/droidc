@@ -274,7 +274,10 @@ pub(crate) fn seal_usr(root: &Root, id: &str) -> Result<()> {
     let usr = root.deployment(id).join("rootfs/usr");
     match fs::symlink_metadata(&usr) {
         Ok(md) if !md.is_dir() => {
-            return Err(Error::invalid(format!("{} is not a directory", usr.display())));
+            return Err(Error::invalid(format!(
+                "{} is not a directory",
+                usr.display()
+            )));
         }
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
