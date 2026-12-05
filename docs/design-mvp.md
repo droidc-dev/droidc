@@ -190,6 +190,7 @@ droidc [--root DIR] [--container NAME] [--json] [--dns IPS] <command>
   upgrade                       re-pull current ref; no-op if digest unchanged
   rollback                      swap current and previous
   status                        current, previous, staged
+  doctor                        check the current process's guest preload configuration
   gc
   shell-spec [--launcher proot|chroot]  how to enter the current deployment (rootfs, binds, env, cwd)
   platform                      detected platform
@@ -624,9 +625,15 @@ Static binaries and direct netlink callers still need the separate netlink work 
 
 If `hostname -I`, Node's `os.networkInterfaces()` or glibc interface enumeration fails with
 `Permission denied` in a process on Android, network interfaces may be unavailable because that
-process did not load ifshim. Check the process's mapped libraries (`/proc/<pid>/maps`), the guest
-preload file and shim bind; `LD_PRELOAD` alone does not show file-based preloads. A missing shim is
-not the only possible cause, and direct netlink and static programs cannot use this shim.
+process did not load ifshim. Run `droidc doctor` from that environment inside the guest: it reports
+whether `LD_PRELOAD` or `/etc/ld.so.preload` contains `ifshim.so` or the path named by
+`DROIDC_IFSHIM`, with a hint when neither does. `--json` returns `network_shim` with `state`
+(`configured`, `missing`, or `unknown` if the file cannot be read), `ld_preload` (boolean),
+`ld_so_preload` (boolean or null if unreadable), and `hint`. This checks configuration, not actual
+loading: droidc itself may be static, loader errors can prevent loading, and a file may have changed
+since another process started. Check the affected process's mapped libraries (`/proc/<pid>/maps`),
+the guest preload file and shim bind; `LD_PRELOAD` alone does not show file-based preloads. A missing
+shim is not the only possible cause, and direct netlink and static programs cannot use this shim.
 
 ### USB devices (`usbshim`)
 

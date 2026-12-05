@@ -23,6 +23,7 @@ pub mod cgroups;
 pub mod dbus_properties;
 pub mod deploy;
 pub mod displays;
+pub mod doctor;
 pub mod documents;
 pub mod enter;
 pub mod error;
