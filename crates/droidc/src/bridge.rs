@@ -8,7 +8,7 @@
 //!    and waits for its PipeWire node, then presses and releases Shift so the seat has a
 //!    keyboard before the first key (see [`keyboard_priming`]);
 //! 2. reads BGRx frames from `gst-launch-1.0 pipewiresrc` (the image's own PipeWire client: a
-//!    static binary can't load libpipewire), linked to the stream with `pw-link`;
+//!    static binary can't load libpipewire), linked with `pw-link` or droidc's native PipeWire client;
 //! 3. presents them as one fullscreen `xdg_toplevel` through `wl_shm` on the host compositor
 //!    (`$WAYLAND_DISPLAY`), and sends the toplevel's pointer, touch and keyboard input back
 //!    through RemoteDesktop.
@@ -38,6 +38,7 @@
 //! the monitor again in the same window, so changing the scale does not end the session.
 
 mod clipboard;
+mod pipewire;
 mod text_input;
 
 use crate::error::{Error, Result};
@@ -463,10 +464,12 @@ fn check_capture_tools_with(gst: &str, link: &str) -> Result<()> {
             stderr.trim()
         )));
     }
-    let output = Command::new(link)
-        .arg("--version")
-        .output()
-        .map_err(|e| Error::not_found(format!("pw-link: {e}")))?;
+    let output = match Command::new(link).arg("--version").output() {
+        Ok(output) => output,
+        // Linking does not require the image's tools: the bridge can create the link itself.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::not_found(format!("pw-link: {e}"))),
+    };
     if !output.status.success() {
         return Err(Error::internal(format!(
             "pw-link --version failed: {}",
@@ -498,6 +501,8 @@ fn capture_stderr(mut stderr: impl Read) -> String {
 struct GstCapture {
     child: std::process::Child,
     diagnostics: Option<std::thread::JoinHandle<String>>,
+    /// The native client's connection owns the link until this capture ends.
+    link: Option<pipewire::Link>,
 }
 
 impl GstCapture {
@@ -510,6 +515,7 @@ impl GstCapture {
 
     fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
         let status = self.child.wait()?;
+        self.link = None;
         self.finish_diagnostics();
         Ok(status)
     }
@@ -520,8 +526,8 @@ impl GstCapture {
 }
 
 /// Whether `pw-link -l` lists a link into our capture stream.
-fn capture_linked() -> bool {
-    Command::new("pw-link")
+fn capture_linked(program: &str) -> bool {
+    Command::new(program)
         .arg("-l")
         .stderr(Stdio::null())
         .output()
@@ -544,7 +550,8 @@ fn has_input_link(listing: &str, node: &str) -> bool {
     false
 }
 
-/// Starts gst and links the session compositor's stream node to it with `pw-link`. Linking by
+/// Starts gst and links the session compositor's stream node with `pw-link`, or directly over
+/// PipeWire's native protocol when the image has no `pw-link`. Linking by
 /// `target-object` would go through WirePlumber's policy, which does not link a stream to another
 /// stream (Mutter's ScreenCast node is `Stream/Output/Video`), so the link is made directly.
 fn spawn_capture(node: u32, src: &[&str], tail: &[String], stdout: Stdio) -> Result<GstCapture> {
@@ -570,6 +577,7 @@ fn spawn_capture_with(
     let mut gst = GstCapture {
         child,
         diagnostics: Some(std::thread::spawn(move || capture_stderr(stderr))),
+        link: None,
     };
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -596,6 +604,40 @@ fn spawn_capture_with(
             .output()
         {
             Ok(out) => out,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match pipewire::Link::connect(
+                    node,
+                    &capture_name(),
+                    deadline.saturating_duration_since(Instant::now()),
+                ) {
+                    Ok(link) => {
+                        gst.link = Some(link);
+                        return Ok(gst);
+                    }
+                    Err(e) => {
+                        // Even a failed link may have delivered the last frame of a short capture.
+                        if gst
+                            .child
+                            .try_wait()
+                            .is_ok_and(|st| st.is_some_and(|s| s.success()))
+                        {
+                            return Ok(gst);
+                        }
+                        let _ = gst.kill();
+                        let _ = gst.child.wait();
+                        let detail = gst.finish_diagnostics();
+                        return Err(Error::internal(format!(
+                            "PipeWire link {node} {}: {e}{}",
+                            capture_name(),
+                            if detail.is_empty() {
+                                String::new()
+                            } else {
+                                format!(": {detail}")
+                            }
+                        )));
+                    }
+                }
+            }
             Err(e) => {
                 let _ = gst.kill();
                 let _ = gst.wait();
@@ -604,7 +646,7 @@ fn spawn_capture_with(
         };
         // For a virtual monitor, Mutter makes the monitor while the link negotiates and pw-link
         // can report a failure for the link it made, then fail every retry: check the link itself.
-        if out.status.success() || capture_linked() {
+        if out.status.success() || capture_linked(link_program) {
             return Ok(gst);
         }
         if Instant::now() > deadline {
@@ -1753,9 +1795,7 @@ mod tests {
         let err = check_capture_tools_with(&missing, &link).unwrap_err();
         assert_eq!(err.kind, crate::error::ErrorKind::NotFound);
         assert!(err.message.contains("gst-launch-1.0"));
-        let err = check_capture_tools_with(&gst, &missing).unwrap_err();
-        assert_eq!(err.kind, crate::error::ErrorKind::NotFound);
-        assert!(err.message.contains("pw-link"));
+        assert!(check_capture_tools_with(&gst, &missing).is_ok());
         let no_plugin = executable(
             dir.path(),
             "no-plugin",
@@ -1772,6 +1812,9 @@ mod tests {
         let err = check_capture_tools_with(&gst, &bad_link).unwrap_err();
         assert_eq!(err.kind, crate::error::ErrorKind::Internal);
         assert!(err.message.contains("link failed"));
+        std::fs::set_permissions(&link, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let err = check_capture_tools_with(&gst, &link).unwrap_err();
+        assert!(err.message.contains("pw-link"));
         let misleading = executable(
             dir.path(),
             "misleading",
@@ -1808,11 +1851,38 @@ mod tests {
             "gst",
             "sleep 0.1; echo 'late pipeline failure' >&2; exit 1",
         );
-        let link = executable(dir.path(), "link", "exit 0");
+        let link = executable(
+            dir.path(),
+            "link",
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'; exit 0",
+                dir.path().join("link-args").display()
+            ),
+        );
         let mut capture = spawn_capture_with(42, &[], &[], Stdio::null(), &gst, &link).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("link-args")).unwrap(),
+            format!("42\n{}\n", capture_name())
+        );
+        assert!(capture.link.is_none());
         assert!(capture.diagnostics.is_some());
         assert!(!capture.wait().unwrap().success());
         assert!(capture.diagnostics.is_none());
+    }
+
+    #[test]
+    fn an_unexecutable_link_tool_does_not_trigger_the_native_fallback() {
+        let _lock = crate::supervise::CHILD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let gst = executable(dir.path(), "gst", "exec sleep 10");
+        let link = executable(dir.path(), "link", "exit 0");
+        std::fs::set_permissions(&link, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let err = spawn_capture_with(42, &[], &[], Stdio::null(), &gst, &link).unwrap_err();
+        assert_eq!(err.kind, crate::error::ErrorKind::NotFound);
+        assert!(err.message.contains("pw-link"));
+        assert!(err.message.contains("Permission denied"));
     }
 
     #[test]

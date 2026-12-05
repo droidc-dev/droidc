@@ -27,7 +27,8 @@ jobs:
       # proot for the bwrap sandbox round trip (spawn::tests::a_sandbox_request_runs_under_proot);
       # PipeWire, WirePlumber and their tools for tests/audio_out.rs; dbus-broker for
       # broker::tests::a_bus_with_activation
-      - run: sudo apt-get update && sudo apt-get install -y proot pipewire pipewire-bin wireplumber dbus-daemon dbus-broker
+      # GStreamer for the bridge's native stream-to-stream linking regression.
+      - run: sudo apt-get update && sudo apt-get install -y proot pipewire pipewire-bin wireplumber dbus-daemon dbus-broker gstreamer1.0-tools gstreamer1.0-pipewire gstreamer1.0-plugins-base
       - run: cargo test --workspace
         # includes tests/net.rs: real keyless verification of ghcr.io/projectbluefin/bluefin-lts
         # from manifests + .sig only (no layers)

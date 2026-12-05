@@ -483,7 +483,8 @@ gnome-shell 50 aborts without a connection), the `services`, then by renderer:
   takes the size its consumer asks for, so the bridge restarts its capture at the window's new size
   and Mutter resizes that monitor in place, keeping its scale and the session. It reads frames from
   `gst-launch-1.0 pipewiresrc autoconnect=false` (the image's own PipeWire client: the static droidc
-  can't load libpipewire), linked to Mutter's node with `pw-link` because WirePlumber's policy won't
+  can't load libpipewire), linked to Mutter's node with `pw-link` (or droidc's native PipeWire client
+  when the image lacks `pw-link`) because WirePlumber's policy won't
   link a stream to a stream (`target-object` fails with "target not found"), presents them as one fullscreen `xdg_toplevel` over `wl_shm`, and sends the toplevel's
   pointer, touch and key events (evdev codes) back through RemoteDesktop. It also joins the session's
   clipboard (RemoteDesktop `EnableClipboard`, `SelectionRead`, `SetSelection`, `SelectionWrite`) to
@@ -524,12 +525,15 @@ Verified on Bluefin LTS (gnome-shell 50.0, x86_64, no GPU, unprivileged bwrap sa
 ScreenCast → PipeWire → gst, and `NotifyKeyboardKeycode` input toggles the overview. Through Selkie's
 compositor (headless build on Linux) the chain runs at about 50 fps for cursor motion at 1280x800;
 heavy GNOME animations (overview with blur) render at a few fps on llvmpipe. Requirements on the
-image for `screencast`: `gst-launch-1.0` with the PipeWire plugin, `pw-link`, and a PipeWire session
+image for `screencast`: `gst-launch-1.0` with the PipeWire plugin and a PipeWire session
 (e.g. `services=[["pipewire"],["wireplumber"]]`). On Android, PipeWire's Flatpak check
 (`/proc/<pid>/root`) fails for every client and restricts it to nothing, so Selkie sets
 `PIPEWIRE_REMOTE=pipewire-0-manager` (the default configuration's unrestricted socket) for the session.
 Before starting the built-in bridge or its compositor, droidc checks for `gst-launch-1.0`,
-`pipewiresrc`, and `pw-link` in the guest and reports a missing prerequisite by name. A custom
+`pipewiresrc` in the guest and reports a missing prerequisite by name. If `pw-link` is present,
+its version check must also succeed. Without it, the bridge discovers the video ports and creates
+the link directly through PipeWire's native socket protocol, keeping the connection open for the
+capture's lifetime so the link is removed on teardown. A custom
 command replacing the bridge does not need these checks. GStreamer's diagnostics remain on stderr
 and early pipeline failures include their recent stderr in the bridge error.
 
