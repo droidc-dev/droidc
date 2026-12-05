@@ -550,10 +550,7 @@ mod tests {
     const TIMEOUT: Duration = Duration::from_secs(5);
 
     fn directory() -> tempfile::TempDir {
-        tempfile::Builder::new()
-            .prefix("pw-")
-            .tempdir()
-            .unwrap()
+        tempfile::Builder::new().prefix("pw-").tempdir().unwrap()
     }
 
     fn server(stream: UnixStream) -> Client {
