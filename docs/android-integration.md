@@ -60,6 +60,17 @@ Value for effort, cheapest first. "Code" names where it would attach in the curr
 
 Items 2 to 4 are what makes a session feel native and most are read-only or one-way, so start there.
 
+`droidc apps` reports `available` and `unavailable_reason` for each displayed application;
+`--available` filters out unavailable entries without changing `hidden`. The static checks require
+an executable `Exec` program and, when set, `TryExec`, using the image config's `PATH` (or the
+shell-spec default if absent). For `flatpak run`, an active app deployment must exist in the system
+or a guest user's installation, respecting explicit `--user`, `--system`, `--arch` and `--branch`.
+Reasons are `exec-not-found`, `try-exec-not-found`, and `flatpak-not-installed`; available entries
+have a null reason. The check does not start programs, verify service dependencies, or guarantee a
+successful launch. In particular, actual session environment, Flatpak runtime and permissions may
+differ, and user installations are checked across the guest homes because the inventory is not
+scoped to one user.
+
 ## The host link
 
 `droidc host-link` is the one channel for everything above that is neither sound (`audio-out`) nor

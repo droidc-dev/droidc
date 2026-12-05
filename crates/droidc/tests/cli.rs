@@ -1,6 +1,82 @@
 //! Small CLI behaviours (droidc #9).
 use std::process::Command;
 
+#[test]
+fn apps_reports_and_filters_availability_using_image_path() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let deployment = root.join("deployments/test");
+    let rootfs = deployment.join("rootfs");
+    std::fs::create_dir_all(rootfs.join("usr/share/applications")).unwrap();
+    std::fs::create_dir_all(rootfs.join("opt/bin")).unwrap();
+    std::fs::create_dir_all(root.join("blobs/sha256")).unwrap();
+    symlink("deployments/test", root.join("current")).unwrap();
+    let record = droidc::record::Deployment {
+        id: "test".into(),
+        image_ref: "test".into(),
+        manifest_digest: "sha256:manifest".into(),
+        index_digest: None,
+        config_digest: "sha256:config".into(),
+        platform: "linux/amd64".into(),
+        created: None,
+        deployed_at: "test".into(),
+        session_label: None,
+        labels: Default::default(),
+        signature: droidc::record::SignatureInfo::none(),
+        insecure: true,
+        stats: Default::default(),
+        ownership: None,
+    };
+    std::fs::write(
+        deployment.join("deployment.json"),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("blobs/sha256/config"),
+        r#"{"config":{"Env":["PATH=/opt/bin"]}}"#,
+    )
+    .unwrap();
+    let program = rootfs.join("opt/bin/example");
+    std::fs::write(&program, "binary").unwrap();
+    std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for (name, exec) in [("Present", "example"), ("Missing", "/absent")] {
+        std::fs::write(
+            rootfs.join(format!("usr/share/applications/{name}.desktop")),
+            format!("[Desktop Entry]\nType=Application\nName={name}\nExec={exec}\n"),
+        )
+        .unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = droidc()
+            .arg("--root")
+            .arg(root)
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["data"].clone()
+    };
+    let all = run(&["apps"]);
+    assert_eq!(all["apps"].as_array().unwrap().len(), 2);
+    assert_eq!(all["apps"][0]["unavailable_reason"], "exec-not-found");
+    assert_eq!(all["apps"][1]["available"], true);
+    assert_eq!(
+        all["apps"][1]["unavailable_reason"],
+        serde_json::Value::Null
+    );
+    let filtered = run(&["apps", "--available"]);
+    assert_eq!(filtered["apps"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["apps"][0]["name"], "Present");
+    assert_eq!(filtered["hidden"], all["hidden"]);
+}
+
 fn droidc() -> Command {
     Command::new(env!("CARGO_BIN_EXE_droidc"))
 }
