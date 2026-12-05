@@ -105,10 +105,15 @@ avoids ending up with `previous == current` after a crash between the two symlin
   must be able to read/replace everything (e.g. a `000` `/etc/shadow`); the true mode is in the
   metadata. Mtimes of regular files are kept; special files (devices, fifos) are skipped.
 - `/usr` is read-only, as on a bootc host: every switch (after the `/etc` merge and `/var` seed)
-  clears the write bits under the deployment's `/usr`, except `/usr/etc`, which the next merge reads.
-  Permission bits are all a non-root app uid has, so this stops a guest `dnf install` or `npm -g`
-  from changing an image it would lose on the next upgrade. root ignores the bits (fix-ownership
-  owns `/usr` as root anyway); gc and rollback remove the tree as before.
+  clears the write bits throughout the deployment's `/usr`, including `/usr/etc`. The pre-seal
+  effective modes of `/usr/etc` are recorded in `usr-etc-modes.json` beside the deployment record,
+  so the next `/etc` merge can still distinguish local mode changes. Legacy deployments without
+  this file use their existing pristine modes until they are next activated. The original image
+  modes remain in `metadata.jsonl.zst`.
+  This stops accidental writes by the non-root app uid, including proot's fake root; it is not a
+  security boundary, since the owner can chmod the files. Real root ignores the bits, and
+  image-owned deployments retain their image modes. GC and replacement make directories writable
+  as they delete the tree, without following symlinks; rollback seals an app-owned deployment again.
 - `metadata.jsonl.zst`: one JSON object per final path (sorted), `{"p","t","u","g","m","x","l"}`:
   type `f|d|l|h`, uid, gid, full mode incl. setuid/setgid/sticky, xattrs (name -> base64 value, from
   PAX `SCHILY.xattr.*`), symlink/hard-link target. Paths are as in the final rootfs (image `etc/`

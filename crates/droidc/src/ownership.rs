@@ -296,11 +296,6 @@ pub fn undo(target: &Root) -> Result<Value> {
     let mut entries = 0u64;
     let label = crate::fsutil::selinux_label(&root.path, false);
     walk_undo(&root.path, uid, gid, label.as_deref(), &mut entries)?;
-    // walk_undo made everything owner-writable: read-only /usr again, as after a switch.
-    for e in fs::read_dir(root.deployments())?.flatten() {
-        let usr = e.path().join("rootfs/usr");
-        crate::fsutil::clear_write_bits(&usr, &[&usr.join("etc")]);
-    }
     let mut ids = Vec::new();
     for e in fs::read_dir(root.deployments())?.flatten() {
         let id = e.file_name().to_string_lossy().into_owned();
@@ -309,6 +304,13 @@ pub fn undo(target: &Root) -> Result<Value> {
                 write_record(&root.deployment(&id).join("deployment.json"), &rec)?;
                 ids.push(id);
             }
+            let snapshot = e.path().join("usr-etc-modes.json");
+            if let Err(e) = fs::remove_file(&snapshot) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(e.into());
+                }
+            }
+            crate::deploy::seal_usr(&root, &e.file_name().to_string_lossy())?;
         }
     }
     Ok(json!({"entries": entries, "deployments": ids, "uid": md.uid(), "gid": md.gid()}))

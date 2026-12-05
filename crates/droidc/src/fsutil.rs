@@ -32,8 +32,12 @@ pub fn clear_write_bits(p: &Path, skip: &[&Path]) -> (u64, u64) {
         if skip.contains(&p) {
             return;
         }
-        let Ok(md) = fs::symlink_metadata(p) else {
-            return;
+        let md = match fs::symlink_metadata(p) {
+            Ok(md) => md,
+            Err(_) => {
+                n.1 += 1;
+                return;
+            }
         };
         if md.file_type().is_symlink() {
             return;
@@ -46,14 +50,23 @@ pub fn clear_write_bits(p: &Path, skip: &[&Path]) -> (u64, u64) {
             }
         }
         if md.is_dir() {
-            if let Ok(rd) = fs::read_dir(p) {
-                for e in rd.flatten() {
-                    walk(&e.path(), skip, n);
+            match fs::read_dir(p) {
+                Ok(rd) => {
+                    for e in rd {
+                        match e {
+                            Ok(e) => walk(&e.path(), skip, n),
+                            Err(_) => n.1 += 1,
+                        }
+                    }
                 }
+                Err(_) => n.1 += 1,
             }
         }
     }
     let mut n = (0, 0);
+    if matches!(fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return n;
+    }
     walk(p, skip, &mut n);
     n
 }
@@ -164,6 +177,10 @@ mod tests {
         fs::set_permissions(usr.join("data"), fs::Permissions::from_mode(0o644)).unwrap();
         fs::set_permissions(usr.join("bin"), fs::Permissions::from_mode(0o1777)).unwrap();
         std::os::unix::fs::symlink("/nonexistent", usr.join("link")).unwrap();
+        let outside = d.path().join("outside");
+        fs::write(&outside, b"x").unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o666)).unwrap();
+        std::os::unix::fs::symlink(&outside, usr.join("outside-link")).unwrap();
         fs::create_dir(usr.join("etc")).unwrap();
         fs::write(usr.join("etc/conf"), b"x").unwrap();
         let (changed, failed) = clear_write_bits(&usr, &[&usr.join("etc")]);
@@ -173,6 +190,7 @@ mod tests {
         assert_eq!(mode("bin"), 0o1555);
         assert_eq!(mode("bin/tool"), 0o555);
         assert_eq!(mode("data"), 0o444);
+        assert_eq!(mode_of(&outside), 0o666);
         assert_eq!(
             clear_write_bits(&usr, &[&usr.join("etc")]),
             (0, 0),

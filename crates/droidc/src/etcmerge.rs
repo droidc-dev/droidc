@@ -5,12 +5,13 @@
 //! -> keep local; deleted locally -> stays deleted. Files compare by mode + bytes, symlinks by target.
 
 use crate::error::{Context, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct MergeStats {
@@ -35,6 +36,93 @@ fn is_l2s_target(t: &Path) -> bool {
                 || n.to_string_lossy().starts_with(".proot.l2s.")
         })
         .unwrap_or(false)
+}
+
+fn l2s_mode(usr: &Path, path: &Path) -> Option<u32> {
+    use rustix::fs::{fstat, open, openat, readlinkat, FileType, Mode, OFlags};
+
+    let root = open(
+        usr,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let mut rel = path.strip_prefix(usr).ok()?.to_path_buf();
+    for _ in 0..40 {
+        let mut components = rel.components().peekable();
+        let mut parent = None;
+        while let Some(component) = components.next() {
+            let Component::Normal(name) = component else {
+                return None;
+            };
+            let flags = OFlags::PATH
+                | OFlags::NOFOLLOW
+                | OFlags::CLOEXEC
+                | if components.peek().is_some() {
+                    OFlags::DIRECTORY
+                } else {
+                    OFlags::empty()
+                };
+            let fd = openat(parent.as_ref().unwrap_or(&root), name, flags, Mode::empty()).ok()?;
+            parent = Some(fd);
+        }
+        let fd = parent?;
+        let st = fstat(&fd).ok()?;
+        match FileType::from_raw_mode(st.st_mode) {
+            FileType::RegularFile => return Some(st.st_mode & 0o777),
+            FileType::Symlink => {
+                let target = readlinkat(&fd, "", Vec::new()).ok()?;
+                let target = Path::new(std::ffi::OsStr::from_bytes(target.as_bytes()));
+                if !target.is_absolute() || !is_l2s_target(target) {
+                    return None;
+                }
+                rel = target.strip_prefix(usr).ok()?.to_path_buf();
+                if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Record the effective modes before /usr is sealed, including modes of hard-linked files.
+pub(crate) fn pristine_modes(usr: &Path) -> Result<BTreeMap<PathBuf, u32>> {
+    fn walk(
+        usr: &Path,
+        base: &Path,
+        path: &Path,
+        modes: &mut BTreeMap<PathBuf, u32>,
+    ) -> Result<()> {
+        let md = fs::symlink_metadata(path).context(path.display())?;
+        if md.is_dir() {
+            modes.insert(
+                path.strip_prefix(base).unwrap().to_path_buf(),
+                md.mode() & 0o777,
+            );
+            for entry in fs::read_dir(path).context(path.display())? {
+                walk(usr, base, &entry?.path(), modes)?;
+            }
+        } else if md.is_file() {
+            modes.insert(
+                path.strip_prefix(base).unwrap().to_path_buf(),
+                md.mode() & 0o777,
+            );
+        } else if md.is_symlink() {
+            if let Some(mode) = l2s_mode(usr, path) {
+                modes.insert(path.strip_prefix(base).unwrap().to_path_buf(), mode);
+            }
+        }
+        Ok(())
+    }
+
+    let base = usr.join("etc");
+    let mut modes = BTreeMap::new();
+    if base.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        walk(usr, &base, &base, &mut modes)?;
+    }
+    Ok(modes)
 }
 
 fn stat(p: Option<PathBuf>) -> Ent {
@@ -169,30 +257,45 @@ fn names(dirs: &[Option<&Path>]) -> BTreeSet<OsString> {
     s
 }
 
-fn trees_equal(a: &Path, b: &Path) -> bool {
-    let (ea, eb) = (stat(Some(a.to_path_buf())), stat(Some(b.to_path_buf())));
-    match (&ea, &eb) {
-        (Ent::Dir(ma), Ent::Dir(mb)) => {
-            if ma != mb {
-                return false;
-            }
-            names(&[Some(a), Some(b)])
-                .iter()
-                .all(|n| trees_equal(&a.join(n), &b.join(n)))
-        }
-        _ => same(&ea, &eb),
-    }
-}
-
 struct Merger {
     st: MergeStats,
+    old_modes: BTreeMap<PathBuf, u32>,
+}
+
+impl Merger {
+    fn old_stat(&self, path: Option<PathBuf>) -> Ent {
+        let mode = path.as_ref().and_then(|p| self.old_modes.get(p)).copied();
+        let mut ent = stat(path);
+        if let Some(mode) = mode {
+            match &mut ent {
+                Ent::Dir(m) | Ent::File(_, m) => *m = mode,
+                _ => {}
+            }
+        }
+        ent
+    }
+
+    fn trees_equal(&self, a: &Path, b: &Path) -> bool {
+        match (
+            self.old_stat(Some(a.to_path_buf())),
+            stat(Some(b.to_path_buf())),
+        ) {
+            (Ent::Dir(ma), Ent::Dir(mb)) => {
+                ma == mb
+                    && names(&[Some(a), Some(b)])
+                        .iter()
+                        .all(|n| self.trees_equal(&a.join(n), &b.join(n)))
+            }
+            (a, b) => same(&a, &b),
+        }
+    }
 }
 
 impl Merger {
     fn dir(&mut self, op: Option<&Path>, ol: &Path, np: Option<&Path>, out: &Path) -> Result<()> {
         for n in names(&[op, Some(ol), np]) {
             let (cop, col, cnp) = (op.map(|p| p.join(&n)), ol.join(&n), np.map(|p| p.join(&n)));
-            let eop = stat(cop.clone());
+            let eop = self.old_stat(cop.clone());
             let eol = stat(Some(col.clone()));
             // A file the image never had that is empty with mode 000 is proot's placeholder for a bind
             // target (Selkie binds its own /etc/hostname): it is no local change, and unreadable anyway.
@@ -222,7 +325,7 @@ impl Merger {
                     let unchanged = matches!(eop, Ent::Dir(_))
                         && cop
                             .as_deref()
-                            .map(|p| trees_equal(p, &col))
+                            .map(|p| self.trees_equal(p, &col))
                             .unwrap_or(false);
                     if unchanged {
                         copy_ent(&enp, cnp.as_deref().unwrap_or(Path::new("")), &dst)?;
@@ -263,8 +366,19 @@ pub fn merge(
     new_pristine: &Path,
     out: &Path,
 ) -> Result<MergeStats> {
+    merge_with_modes(old_pristine, old_live, new_pristine, out, BTreeMap::new())
+}
+
+pub(crate) fn merge_with_modes(
+    old_pristine: Option<&Path>,
+    old_live: Option<&Path>,
+    new_pristine: &Path,
+    out: &Path,
+    old_modes: BTreeMap<PathBuf, u32>,
+) -> Result<MergeStats> {
     let mut m = Merger {
         st: MergeStats::default(),
+        old_modes,
     };
     match old_live {
         Some(ol) if ol.is_dir() => {
@@ -325,6 +439,28 @@ mod tests {
     }
     fn rd(root: &Path, p: &str) -> Option<String> {
         fs::read_to_string(root.join(p)).ok()
+    }
+
+    #[test]
+    fn pristine_modes_resolves_only_confined_l2s_chains() {
+        let d = tempfile::tempdir().unwrap();
+        let usr = d.path().join("usr");
+        let etc = usr.join("etc");
+        fs::create_dir_all(&etc).unwrap();
+        w(&etc, ".l2s.target0001.0002", "x", 0o664);
+        symlink(
+            etc.join(".l2s.target0001.0002"),
+            etc.join(".l2s.target0001"),
+        )
+        .unwrap();
+        symlink(etc.join(".l2s.target0001"), etc.join("link")).unwrap();
+        let outside = d.path().join(".l2s.outside");
+        fs::write(&outside, "outside").unwrap();
+        symlink(&outside, etc.join("escape")).unwrap();
+        let modes = pristine_modes(&usr).unwrap();
+        assert_eq!(modes.get(Path::new("link")), Some(&0o664));
+        assert!(!modes.contains_key(Path::new("escape")));
+        assert_eq!(fs::read_to_string(outside).unwrap(), "outside");
     }
 
     #[test]
