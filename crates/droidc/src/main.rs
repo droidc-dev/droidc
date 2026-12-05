@@ -481,7 +481,7 @@ fn run(cli: &Cli, em: &Emitter) -> Result<(&'static str, Value)> {
         Cmd::Upgrade => Ok(("upgrade", deploy::upgrade(&root, em, http, &l2s)?)),
         Cmd::Rollback => Ok(("rollback", deploy::rollback(&root, em)?)),
         Cmd::Status => Ok(("status", status::status(&root)?)),
-        Cmd::Apps { available } => Ok(("apps", apps::list(&root, available)?)),
+        Cmd::Apps { available } => Ok(("apps", apps::list(&root, *available)?)),
         Cmd::Gc => Ok(("gc", deploy::gc(&root, em)?)),
         Cmd::ShellSpec { launcher } => {
             let l = status::Launcher::parse(launcher)

@@ -596,7 +596,15 @@ fn executable(g: &GuestFs, program: &str, path: &str) -> bool {
     })
 }
 
-fn flatpak_ref(argv: &[String]) -> Option<(&str, Option<&str>, Option<&str>, bool, bool)> {
+struct FlatpakRef<'a> {
+    id: &'a str,
+    arch: Option<&'a str>,
+    branch: Option<&'a str>,
+    user: bool,
+    system: bool,
+}
+
+fn flatpak_ref(argv: &[String]) -> Option<FlatpakRef<'_>> {
     if Path::new(argv.first()?).file_name()? != "flatpak" || argv.get(1)? != "run" {
         return None;
     }
@@ -608,18 +616,42 @@ fn flatpak_ref(argv: &[String]) -> Option<(&str, Option<&str>, Option<&str>, boo
             "--system" => system = true,
             "--arch" => arch = Some(args.next()?.as_str()),
             "--branch" => branch = Some(args.next()?.as_str()),
-            "--command" | "--runtime" | "--runtime-version" | "--cwd" => {
+            "--command" | "--runtime" | "--runtime-version" | "--cwd" | "--env" | "--unset-env"
+            | "--env-fd" | "--filesystem" | "--nofilesystem" | "--socket" | "--nosocket"
+            | "--device" | "--nodevice" | "--share" | "--unshare" | "--talk-name"
+            | "--own-name" | "--system-talk-name" | "--system-own-name" | "--add-policy"
+            | "--remove-policy" | "--persist" | "--allow" | "--disallow" | "--ld-path"
+            | "--ld-preload" | "--instance-id-fd" | "--app-path" | "--usr-path" => {
                 args.next()?;
             }
             "--" => {
-                return args
-                    .next()
-                    .map(|id| (id.as_str(), arch, branch, user, system))
+                return args.next().map(|id| FlatpakRef {
+                    id,
+                    arch,
+                    branch,
+                    user,
+                    system,
+                })
             }
             _ if arg.starts_with("--arch=") => arch = arg.strip_prefix("--arch="),
             _ if arg.starts_with("--branch=") => branch = arg.strip_prefix("--branch="),
-            _ if arg.starts_with('-') => {}
-            _ => return Some((arg, arch, branch, user, system)),
+            "--file-forwarding"
+            | "--devel"
+            | "--sandbox"
+            | "--nosession-helper"
+            | "--no-a11y-bus"
+            | "--no-documents-portal" => {}
+            _ if arg.starts_with("--") && arg.contains('=') => {}
+            _ if arg.starts_with('-') => return None,
+            _ => {
+                return Some(FlatpakRef {
+                    id: arg,
+                    arch,
+                    branch,
+                    user,
+                    system,
+                })
+            }
         }
     }
     None
@@ -690,9 +722,9 @@ fn read_entry(
         Some(UnavailableReason::TryExecNotFound)
     } else if !executable(g, &argv[0], search_path) {
         Some(UnavailableReason::ExecNotFound)
-    } else if flatpak_ref(&argv).is_some_and(|(id, arch, branch, user, system)| {
-        !flatpak_installed(g, id, arch, branch, user, system)
-    }) {
+    } else if flatpak_ref(&argv)
+        .is_some_and(|r| !flatpak_installed(g, r.id, r.arch, r.branch, r.user, r.system))
+    {
         Some(UnavailableReason::FlatpakNotInstalled)
     } else {
         None
@@ -789,7 +821,7 @@ pub fn list(root: &Root, available: bool) -> Result<Value> {
             env.iter()
                 .filter_map(Value::as_str)
                 .filter_map(|s| s.strip_prefix("PATH="))
-                .last()
+                .next_back()
                 .map(str::to_owned)
         })
         .unwrap_or_else(|| crate::status::DEFAULT_PATH.to_string());
@@ -864,7 +896,7 @@ mod tests {
         let (_t, g) = guest();
         let host = |p: &str| g.host(Path::new(p)).unwrap();
         write(&host("/opt/bin/editor"), "binary");
-        fs::set_permissions(&host("/opt/bin/editor"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(host("/opt/bin/editor"), fs::Permissions::from_mode(0o755)).unwrap();
         write(&host("/usr/bin/not-executable"), "binary");
         for (id, exec, try_exec) in [
             ("ok", "editor", ""),
@@ -907,7 +939,7 @@ mod tests {
         let (_t, g) = guest();
         let host = |p: &str| g.host(Path::new(p)).unwrap();
         write(&host("/usr/bin/flatpak"), "binary");
-        fs::set_permissions(&host("/usr/bin/flatpak"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(host("/usr/bin/flatpak"), fs::Permissions::from_mode(0o755)).unwrap();
         for dir in [
             "/var/lib/flatpak/app/org.example.System/x86_64/stable",
             "/home/kepler/.local/share/flatpak/app/org.example.User/x86_64/beta",
@@ -918,6 +950,7 @@ mod tests {
         for (name, args) in [
             ("system", "--arch=x86_64 --branch stable org.example.System"),
             ("user", "--user --command=viewer org.example.User"),
+            ("env", "--env FOO=bar org.example.System"),
             ("missing", "org.example.Missing"),
             ("wrong-branch", "--branch=beta org.example.System"),
             ("wrong-scope", "--system org.example.User"),
@@ -932,7 +965,7 @@ mod tests {
         for app in l.apps {
             assert_eq!(
                 app.unavailable_reason,
-                if app.name == "system" || app.name == "user" {
+                if app.name == "system" || app.name == "user" || app.name == "env" {
                     None
                 } else {
                     Some(UnavailableReason::FlatpakNotInstalled)
