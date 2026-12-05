@@ -152,6 +152,13 @@ Inputs: old pristine (`current/rootfs/usr/etc`), old live (`current/rootfs/etc`)
 For each path: unchanged locally (old live == old pristine) → take new pristine; modified or added
 locally → keep local; deleted locally → stays deleted. First deployment: live = copy of pristine.
 
+After the merge, when the host's real user-namespace probe fails, droidc adds
+`/etc/profile.d/droidc-containers.sh` to the **live** tree only. Interactive shells explain why
+podman, toolbox and distrobox cannot run and point to skopeo for pulling and inspecting images.
+The pristine `usr/etc` is untouched; local replacements and deleted profile directories are
+preserved (symlinked/non-directory `profile.d` is left alone). A subsequent deployment on
+a host with user namespaces removes only the unchanged droidc notice.
+
 ## Signatures and trust policy
 
 `policy.json` (droidc format, inspired by containers-policy.json):
@@ -199,7 +206,7 @@ droidc [--root DIR] [--container NAME] [--json] [--dns IPS] <command>
   doctor                        check the current process's guest preload configuration
   gc
   shell-spec [--launcher proot|chroot]  how to enter the current deployment (rootfs, binds, env, cwd)
-  platform                      detected platform
+  platform                      detected platform and probed host capabilities
   enter [--bind H:G] [--env K=V] [--hostname N] -- <cmd...>   (as root) run cmd in the deployment
   fix-ownership [--undo]        (as root) apply image uid/gid/mode/xattrs; --undo: back to the app uid
   supervise -- <cmd...>         (inside the guest) start session services, dbus first, then cmd
@@ -239,6 +246,11 @@ The last line is always a `result`. Exit status is 0 iff `ok`.
 
 `--version` prints `droidc 0.1.0 (9cf69ff)`: the git revision droidc was built from, with `-dirty` for
 uncommitted changes (`build.rs`; set `DROIDC_GIT_REV` to build without a git checkout).
+
+`platform` data: `{"os":"linux","arch":"arm64","user_namespaces":false}` (architecture varies).
+The capability is probed with `unshare(CLONE_NEWUSER)` in an isolated child. Failure to launch,
+syscall rejection, or a seccomp-killed child returns `false`; `true` does not guarantee that nested
+containers work under proot or that other required kernel features exist.
 
 `version` data: `{"version":"0.1.0 (9cf69ff)", "git_rev":"9cf69ff"|null,
 "host_link_protocol":1}`. The protocol is bumped on breaking changes to CLI output or NDJSON events
