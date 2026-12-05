@@ -1,4 +1,4 @@
-//! Offline validation of engine artifact manifests.
+//! Fetch and validate engine artifacts.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -10,7 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Context, Error, Result};
-use crate::registry::Manifest;
+use crate::events::Emitter;
+use crate::layout::Root;
+use crate::platform::{arch_from_machine, Platform};
+use crate::registry::{HttpConfig, ImageRef, Manifest, Registry};
 
 pub const ENGINE_ARTIFACT_TYPE: &str = "application/vnd.droidc.engine.v1";
 const TITLE: &str = "org.opencontainers.image.title";
@@ -58,7 +61,11 @@ pub fn engine_files(m: &Manifest) -> Result<EngineManifest> {
             .annotations
             .get(TITLE)
             .ok_or_else(|| Error::invalid(format!("missing {TITLE} for layer {}", layer.digest)))?;
-        if title.is_empty() || title == "." || title == ".." || title.contains(['/', '\\', '\0']) {
+        if title.is_empty()
+            || title == "."
+            || title.contains("..")
+            || title.contains(['/', '\\', '\0'])
+        {
             return Err(Error::invalid(format!("bad {TITLE}: {title:?}")));
         }
         if !titles.insert(title) {
@@ -88,6 +95,61 @@ pub fn engine_files(m: &Manifest) -> Result<EngineManifest> {
         annotations: m.annotations.clone(),
         host_link_protocol,
     })
+}
+
+pub fn pull(
+    target: &Root,
+    reference: &str,
+    dest: &Path,
+    platform: Option<&str>,
+    http: &HttpConfig,
+    em: &Emitter,
+) -> Result<BTreeMap<String, String>> {
+    let platform = match platform {
+        Some(value) => {
+            let (os, arch) = value.split_once('/').ok_or_else(|| {
+                Error::invalid(format!("platform '{value}' must look like os/arch"))
+            })?;
+            if os != "android" {
+                return Err(Error::invalid(format!("unsupported artifact os '{os}'")));
+            }
+            Platform {
+                os: os.into(),
+                arch: arch_from_machine(arch)?.into(),
+            }
+        }
+        None => Platform {
+            os: "android".into(),
+            arch: Platform::detect()?.arch,
+        },
+    };
+    let (root, _lock) = crate::deploy::open_root(target)?;
+    let reg = Registry::new(http)?;
+    let image = ImageRef::parse(reference)?;
+    em.progress("resolve", 0, 1, "layers", &format!("resolving {reference}"));
+    let res = reg.resolve(&image, &platform)?;
+    em.progress("verify", 0, 1, "layers", "checking cosign signature");
+    let policy = crate::deploy::load_policy(&root)?;
+    crate::deploy::verify_image(&reg, &policy, &res, em)?;
+    let engine = engine_files(&res.manifest)?;
+    for (i, layer) in res.manifest.layers.iter().enumerate() {
+        em.progress(
+            "download",
+            i as u64,
+            engine.files.len() as u64,
+            "layers",
+            &engine.files[i].title,
+        );
+        reg.fetch_blob(
+            &image,
+            layer,
+            &root.blob(&layer.digest),
+            &root.blob_tmp(),
+            &|_| {},
+        )?;
+    }
+    place_files(&engine, &root.blobs(), dest)?;
+    Ok(engine.annotations)
 }
 
 /// Place previously downloaded blobs from a validated engine manifest.
@@ -282,7 +344,16 @@ mod tests {
             .unwrap()
             .remove(TITLE);
         assert_invalid(value, TITLE);
-        for title in ["", ".", "..", "../libdroidc.so", "a/b", r"a\b", "a\0b"] {
+        for title in [
+            "",
+            ".",
+            "..",
+            "../libdroidc.so",
+            "a..b",
+            "a/b",
+            r"a\b",
+            "a\0b",
+        ] {
             let mut value = fixture();
             value["layers"][0]["annotations"][TITLE] = json!(title);
             assert_invalid(value, TITLE);

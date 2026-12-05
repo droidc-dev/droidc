@@ -597,6 +597,17 @@ impl Registry {
                         r.original
                     ))
                 })?;
+            if !pick.digest.strip_prefix("sha256:").is_some_and(|hex| {
+                hex.len() == 64
+                    && hex
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            }) {
+                return Err(Error::invalid(format!(
+                    "unsupported platform manifest digest {}",
+                    pick.digest
+                )));
+            }
             let (mb, md) = self.get_manifest_bytes(r, &pick.digest)?.ok_or_else(|| {
                 Error::not_found(format!("platform manifest {} missing", pick.digest))
             })?;
@@ -689,6 +700,18 @@ impl Registry {
                 hasher.update(&buf[..n]);
                 have += n as u64;
             }
+        }
+        if desc.size > 0 && have >= desc.size {
+            if have == desc.size && hex::encode(hasher.clone().finalize()) == hexpart {
+                if let Some(p) = blob_path.parent() {
+                    fs::create_dir_all(p)?;
+                }
+                fs::rename(&part, blob_path).context(blob_path.display())?;
+                return Ok(0);
+            }
+            fs::remove_file(&part).context(part.display())?;
+            hasher = Sha256::new();
+            have = 0;
         }
         let url = Self::blob_url(r, &desc.digest);
         let mut out = fs::OpenOptions::new()

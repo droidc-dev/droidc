@@ -8,7 +8,7 @@ use droidc::platform::Platform;
 use droidc::registry::HttpConfig;
 use droidc::session::{self, Renderer, SessionSpec};
 use droidc::{
-    apps, bridge, doctor, enter, logcat, login1, ownership, polkit, status, supervise,
+    apps, artifact, bridge, doctor, enter, logcat, login1, ownership, polkit, status, supervise,
     system_settings,
 };
 use serde_json::Value;
@@ -42,6 +42,11 @@ struct Cli {
 enum Cmd {
     /// Show the engine and host-link protocol versions
     Version,
+    /// Fetch and verify an engine artifact
+    Artifact {
+        #[command(subcommand)]
+        action: ArtifactCmd,
+    },
     /// Pull, verify, unpack and activate an image
     Switch {
         reference: String,
@@ -277,6 +282,18 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+enum ArtifactCmd {
+    /// Pull an engine artifact into a new directory
+    Pull {
+        reference: String,
+        #[arg(long)]
+        dest: PathBuf,
+        #[arg(long)]
+        platform: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum ContainerCmd {
     /// Every container under the root, with its current and previous deployment
     List,
@@ -420,6 +437,24 @@ fn run(cli: &Cli, em: &Emitter) -> Result<(&'static str, Value)> {
     let http = HttpConfig::from_env(cli.dns.clone());
     let l2s = std::env::var("DROIDC_L2S_PREFIX").unwrap_or_else(|_| DEFAULT_L2S_PREFIX.to_string());
     match &cli.cmd {
+        Cmd::Artifact {
+            action:
+                ArtifactCmd::Pull {
+                    reference,
+                    dest,
+                    platform,
+                },
+        } => Ok((
+            "artifact pull",
+            serde_json::to_value(artifact::pull(
+                &root,
+                reference,
+                dest,
+                platform.as_deref(),
+                &http,
+                em,
+            )?)?,
+        )),
         Cmd::Switch {
             reference,
             insecure_allow_unsigned,

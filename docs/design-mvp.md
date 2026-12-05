@@ -185,6 +185,7 @@ locally → keep local; deleted locally → stays deleted. First deployment: liv
 ```
 droidc [--root DIR] [--container NAME] [--json] [--dns IPS] <command>
   version                       engine version and host-link protocol version
+  artifact pull <ref> --dest DIR [--platform android/arch]  fetch and verify an engine artifact
   switch <ref> [--insecure-allow-unsigned] [--platform os/arch] [--links auto|hardlink|link2symlink|copy]
          [--apply-ownership]    (root) fix-ownership the deployment it activates
   upgrade                       re-pull current ref; no-op if digest unchanged
@@ -237,6 +238,11 @@ uncommitted changes (`build.rs`; set `DROIDC_GIT_REV` to build without a git che
 `version` data: `{"version":"0.1.0 (9cf69ff)", "git_rev":"9cf69ff"|null,
 "host_link_protocol":1}`. The protocol is bumped on breaking changes to CLI output or NDJSON events
 that Selkie parses. Plain `version` prints the same data as a JSON object.
+
+`artifact pull` result data is the selected manifest's annotations as a JSON object mapping names
+to strings; plain output prints the same object. The default platform is `android/<host arch>`.
+`--dest` must not exist; the verified files are installed there atomically. Downloads are cached
+and resumable under the shared root.
 
 `host-link` writes `{"kind":"ready","version":"0.1.0 (9cf69ff)","protocol":1}` as its first
 guest-to-host line; `protocol` is the same host-link protocol version.

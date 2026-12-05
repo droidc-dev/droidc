@@ -566,6 +566,7 @@ dependencies = [
  "hex",
  "hickory-resolver",
  "libc",
+ "p256",
  "reqwest",
  "rookery",
  "rustix",
