@@ -120,9 +120,13 @@ the host already owns the process, so there is no peer to check and nothing to l
   with `name`, `patterns` and `mime_types`, `current_name` to save, and `dir`, a new directory under
   `/run/droidc-files`, or `DROIDC_FILES_DIR`) for each Open or Save dialog. The host answers with one
   `file-chooser-result` (`id`, then `files`, paths directly in `dir`, or `cancelled: true`, or `error`).
-  For a save, the host may leave the empty file to droidc; `file-saved` (`id`, `path`) follows each
-  finished write to it, for the host to copy back to the document the user created. Picks older than a
-  week are removed when the link starts.
+  Picks must be regular files, not symlinks. For a save, the host may leave the empty file to droidc's
+  chooser; the document portal only registers that existing file. `file-saved` (`id`, `path`) follows
+  each finished write to it, for the host to copy back to the document the user created. Picks older
+  than a week are removed when the link starts.
+- The runtime config for older frontend versions selects `FileChooser=droidc;` alone when using
+  droidc's default. Older frontends can otherwise select a different backend from the fallback list
+  even though droidc is listed first. Other chooser preferences are copied unchanged.
 - Host to guest also: `storage` (`volumes`, each with `label`, guest `path`, `primary` and `removable`;
   `user_dirs`, an XDG user dir name such as `DOWNLOAD` or `VIDEOS` to a guest path) after the host has
   bound Android's shared storage into the guest. host-link writes those dirs to
@@ -169,7 +173,9 @@ Without a document portal, Flatpak apps cannot receive file-chooser picks. With 
 running, droidc's non-FUSE document store provides Android Open/Save picks for one app per document
 (see the file-chooser row above); it is not a general FUSE document filesystem. Folder picks and
 sharing one document between multiple apps are not supported. The native portal remains available on
-Linux where FUSE can be opened.
+Linux where FUSE can be opened. The frontend must recognize the caller as a Flatpak app to register
+the pick for that app. A frontend that looks for `/.flatpak-info` through `/proc/PID/root` may not see
+the proot sandbox's view of that file (see the bwrap shim in [the engine design](design-mvp.md)).
 
 ## Guest journals and logcat
 

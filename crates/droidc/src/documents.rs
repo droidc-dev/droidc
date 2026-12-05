@@ -563,7 +563,8 @@ impl Portal {
     }
 }
 
-/// `filename` in the directory `parent` names, created empty when missing (a save).
+/// `filename` in the directory `parent` names. The chooser creates the save placeholder before
+/// returning its URI; document registration must not create files at caller-supplied paths.
 fn named(parent: &OwnedFd, filename: &[u8]) -> Result<PathBuf> {
     let dir = fd_path(parent)?;
     let name = from_bytes(filename);
@@ -572,11 +573,9 @@ fn named(parent: &OwnedFd, filename: &[u8]) -> Result<PathBuf> {
         .and_then(plain)
         .ok_or_else(|| Error::invalid(format!("{} isn't a file name", name.display())))?;
     let path = dir.join(name);
-    if std::fs::symlink_metadata(&path).is_err() {
-        std::fs::File::create(&path)
-            .map_err(|e| Error::internal(format!("{}: {e}", path.display())))?;
-    }
-    Ok(std::fs::canonicalize(&path).unwrap_or(path))
+    // Resolve the alias left at an already registered pick so the store can reuse its id.
+    std::fs::canonicalize(&path)
+        .map_err(|e| Error::invalid(format!("{} isn't an existing pick: {e}", path.display())))
 }
 
 /// Serves the store as `org.freedesktop.portal.Documents`. When another document portal holds the name,
