@@ -1,7 +1,23 @@
 #!/bin/sh
 # Runs inside the guest under `droidc supervise --systemd=on -- sh tests/systemd-probe.sh`: how far
 # does the image's own `systemd --user` get on the cgroup shim? Prints "key: value" lines (and a few
-# lists) for the CI summary; never exits non-zero for a failed probe, only reports it.
+# lists) for the CI summary. Pass --check-oneshots to run just the strict oneshot regression.
+check_oneshots() {
+  for i in $(seq 20); do
+    timeout 5 systemd-run --user --wait --collect -q -p Type=oneshot true || {
+      status=$?
+      echo "fast oneshots: FAILED on run $i/20 (exit $status)"
+      return "$status"
+    }
+  done
+  echo "fast oneshots: 20/20 passed"
+}
+
+if [ "${1:-}" = --check-oneshots ]; then
+  check_oneshots
+  exit $?
+fi
+
 now() { date +%s.%N; }
 elapsed() { awk -v a="$1" -v b="$(now)" 'BEGIN { printf "%.1fs", b - a }'; }
 t0=$(now)
@@ -16,6 +32,8 @@ systemctl --user --failed --no-legend --plain 2>&1 | head -20
 systemd-run --user --unit=probe-sleep -p Type=simple sleep 1 >/dev/null 2>&1
 sleep 3
 echo "transient unit after exit: $(systemctl --user is-active probe-sleep 2>&1)"
+
+check_oneshots || :
 
 # a double-forked daemon is found and killed with its unit (KillMode=control-group); allow a few
 # seconds, the accounting polls (and ptrace makes everything slower)
