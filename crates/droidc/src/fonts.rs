@@ -65,7 +65,10 @@ fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
 fn protected_font(path: &Path) -> Option<PathBuf> {
     use rustix::fs::{accessat, Access, AtFlags, CWD};
     use rustix::io::Errno;
-    if !path.is_absolute() {
+    if !path.is_absolute()
+        || rustix::process::getuid() != rustix::process::geteuid()
+        || rustix::process::getgid() != rustix::process::getegid()
+    {
         return None;
     }
     let path = fs::canonicalize(path).ok()?;
@@ -78,7 +81,7 @@ fn protected_font(path: &Path) -> Option<PathBuf> {
         || OpenOptions::new().write(true).open(&path).is_ok()
         || path.parent()?.ancestors().any(|dir| {
             !matches!(
-                accessat(CWD, dir, Access::WRITE_OK, AtFlags::EACCESS),
+                accessat(CWD, dir, Access::WRITE_OK, AtFlags::empty()),
                 Err(Errno::ACCESS | Errno::ROFS)
             )
         })
