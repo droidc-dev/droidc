@@ -12,6 +12,75 @@ use std::io::Read;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+const CONTAINER_NOTICE: &str = "\
+case $- in
+    *i*) printf '%s\\n' 'droidc: user namespaces are unavailable in this sandbox. Android app sandboxing blocks the namespaces needed by podman, toolbox and distrobox; proot cannot emulate them. These tools cannot run here, even if podman reports \"Cgroups v1 not supported\" or \"cannot clone\". Use skopeo to pull and inspect images instead.' >&2 ;;
+esac
+";
+
+/// Add compatibility text only to the merged live /etc, never to pristine image files. Preserve
+/// local replacements, and remove our unchanged notice if the host now supports user namespaces.
+pub fn container_notice(etc: &Path, user_namespaces: bool) -> Result<()> {
+    let dir = etc.join("profile.d");
+    match fs::symlink_metadata(&dir) {
+        Ok(md) if md.is_dir() => {}
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if user_namespaces {
+                return Ok(());
+            }
+
+            fs::create_dir(&dir).context(dir.display())?;
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let path = dir.join("droidc-containers.sh");
+    if user_namespaces {
+        if fs::symlink_metadata(&path).is_ok_and(|md| md.is_file())
+            && fs::read_to_string(&path).is_ok_and(|text| text == CONTAINER_NOTICE)
+        {
+            fs::remove_file(&path).context(path.display())?;
+        }
+    } else {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                use std::io::Write;
+                file.write_all(CONTAINER_NOTICE.as_bytes())
+                    .context(path.display())?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Deployment merge with a host compatibility notice. A locally deleted profile directory stays
+/// deleted, just like other image configuration.
+pub fn merge_for_deployment(
+    old_pristine: Option<&Path>,
+    old_live: Option<&Path>,
+    new_pristine: &Path,
+    out: &Path,
+    user_namespaces: bool,
+) -> Result<MergeStats> {
+    let stats = merge(old_pristine, old_live, new_pristine, out)?;
+    let profile_deleted = old_pristine
+        .is_some_and(|p| fs::symlink_metadata(p.join("profile.d")).is_ok())
+        && old_live.is_some_and(|p| {
+            fs::symlink_metadata(p.join("profile.d"))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        });
+    if !profile_deleted {
+        container_notice(out, user_namespaces)?;
+    }
+    Ok(stats)
+}
+
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct MergeStats {
     pub taken_new: u64,
@@ -295,6 +364,79 @@ pub fn merge(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn container_notice_survives_merge_without_changing_pristine() {
+        let d = tempfile::tempdir().unwrap();
+        let pristine = d.path().join("pristine");
+        fs::create_dir(&pristine).unwrap();
+        let live = d.path().join("live");
+        merge_for_deployment(None, None, &pristine, &live, false).unwrap();
+        container_notice(&live, false).unwrap();
+        let notice = "profile.d/droidc-containers.sh";
+        assert_eq!(
+            fs::read_to_string(live.join(notice)).unwrap(),
+            CONTAINER_NOTICE
+        );
+        assert!(!pristine.join("profile.d").exists());
+        let next = d.path().join("next");
+        merge_for_deployment(Some(&pristine), Some(&live), &pristine, &next, false).unwrap();
+        assert_eq!(
+            fs::read_to_string(next.join(notice)).unwrap(),
+            CONTAINER_NOTICE
+        );
+        container_notice(&next, true).unwrap();
+        assert!(!next.join(notice).exists());
+        fs::write(next.join(notice), "local replacement").unwrap();
+        for available in [false, true] {
+            container_notice(&next, available).unwrap();
+            assert_eq!(
+                fs::read_to_string(next.join(notice)).unwrap(),
+                "local replacement"
+            );
+        }
+    }
+
+    #[test]
+    fn container_notice_does_not_follow_symlinks() {
+        let d = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let dir = d.path().join("profile.d");
+        symlink(outside.path(), &dir).unwrap();
+        container_notice(d.path(), false).unwrap();
+        container_notice(d.path(), true).unwrap();
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+        fs::remove_file(&dir).unwrap();
+        fs::create_dir(&dir).unwrap();
+        let target = outside.path().join("notice");
+        fs::write(&target, CONTAINER_NOTICE).unwrap();
+        let path = dir.join("droidc-containers.sh");
+        symlink(&target, &path).unwrap();
+        for available in [false, true] {
+            container_notice(d.path(), available).unwrap();
+            assert_eq!(fs::read_link(&path).unwrap(), target);
+            assert_eq!(fs::read_to_string(&target).unwrap(), CONTAINER_NOTICE);
+        }
+    }
+
+    #[test]
+    fn available_user_namespaces_need_no_notice() {
+        let d = tempfile::tempdir().unwrap();
+        container_notice(d.path(), true).unwrap();
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn deployment_notice_preserves_local_profile_directory_deletion() {
+        let d = tempfile::tempdir().unwrap();
+        let pristine = d.path().join("pristine");
+        fs::create_dir_all(pristine.join("profile.d")).unwrap();
+        let live = d.path().join("live");
+        fs::create_dir(&live).unwrap();
+        let next = d.path().join("next");
+        merge_for_deployment(Some(&pristine), Some(&live), &pristine, &next, false).unwrap();
+        assert!(!next.join("profile.d").exists());
+    }
 
     struct T {
         _d: tempfile::TempDir,

@@ -88,8 +88,10 @@ enum Cmd {
         #[arg(long, default_value = "proot")]
         launcher: String,
     },
-    /// Detected platform
+    /// Detected platform and probed host capabilities
     Platform,
+    #[command(name = "__probe-user-namespace", hide = true)]
+    ProbeUserNamespace,
     /// (as root) apply the image's uid/gid/mode/xattrs to the current deployment, or with --undo
     /// give the whole root back to the app uid
     FixOwnership {
@@ -491,7 +493,12 @@ fn run(cli: &Cli, em: &Emitter) -> Result<(&'static str, Value)> {
                 serde_json::to_value(status::shell_spec(&root, l)?)?,
             ))
         }
-        Cmd::Platform => Ok(("platform", serde_json::to_value(Platform::detect()?)?)),
+        Cmd::Platform => {
+            let mut data = serde_json::to_value(Platform::detect()?)?;
+            data["user_namespaces"] =
+                serde_json::json!(droidc::platform::user_namespaces_available());
+            Ok(("platform", data))
+        }
         Cmd::Session { action } => Ok((
             "session",
             session_cmd(&root, action.as_ref().unwrap_or(&SessionCmd::Show))?,
@@ -509,6 +516,7 @@ fn run(cli: &Cli, em: &Emitter) -> Result<(&'static str, Value)> {
         )),
         Cmd::Doctor
         | Cmd::Version
+        | Cmd::ProbeUserNamespace
         | Cmd::Supervise { .. }
         | Cmd::UserServices { .. }
         | Cmd::SpawnServer { .. }
@@ -580,6 +588,9 @@ fn main() {
     let cli = Cli::parse();
     // These own stdio (it belongs to the command they run): no NDJSON, errors on stderr, exit 127.
     let direct = match &cli.cmd {
+        Cmd::ProbeUserNamespace => {
+            std::process::exit(droidc::platform::probe_user_namespace());
+        }
         Cmd::Supervise {
             session,
             session_id,

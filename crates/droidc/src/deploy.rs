@@ -368,11 +368,12 @@ pub fn install(root: &Root, em: &Emitter, input: InstallInput<'_>) -> Result<Dep
     } else {
         (None, None)
     };
-    let ms = etcmerge::merge(
+    let ms = etcmerge::merge_for_deployment(
         op.as_deref(),
         ol.as_deref(),
         &rootfs.join("usr/etc"),
         &rootfs.join("etc"),
+        crate::platform::user_namespaces_available(),
     )?;
     em.progress(
         "etc-merge",

@@ -2,6 +2,120 @@
 use std::process::Command;
 
 #[test]
+fn platform_reports_real_probe_result_without_changing_parent_namespace() {
+    let before = std::fs::read_link("/proc/self/ns/user").unwrap();
+    let probe = droidc().arg("__probe-user-namespace").status().unwrap();
+    let out = droidc().args(["--json", "platform"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["data"]["os"], "linux");
+    assert!(result["data"]["arch"].is_string());
+    assert_eq!(result["data"]["user_namespaces"], probe.success());
+    assert_eq!(std::fs::read_link("/proc/self/ns/user").unwrap(), before);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn platform_handles_success_denial_and_seccomp_kill() {
+    use std::os::unix::process::CommandExt;
+    for (action, available) in [
+        (libc::SECCOMP_RET_ERRNO, true),
+        (libc::SECCOMP_RET_ERRNO | libc::EPERM as u32, false),
+        (libc::SECCOMP_RET_KILL_PROCESS, false),
+    ] {
+        let mut command = droidc();
+        command.args(["--json", "platform"]);
+        // SAFETY: the child installs a valid, local filter before exec. A zero errno simulates
+        // success so the test also covers hosts whose outer sandbox prohibits user namespaces.
+        unsafe {
+            command.pre_exec(move || {
+                let mut filter = [
+                    libc::sock_filter {
+                        code: 0x20,
+                        jt: 0,
+                        jf: 0,
+                        k: 0,
+                    },
+                    libc::sock_filter {
+                        code: 0x15,
+                        jt: 0,
+                        jf: 3,
+                        k: libc::SYS_unshare as u32,
+                    },
+                    libc::sock_filter {
+                        code: 0x20,
+                        jt: 0,
+                        jf: 0,
+                        k: 16,
+                    },
+                    libc::sock_filter {
+                        code: 0x15,
+                        jt: 0,
+                        jf: 1,
+                        k: libc::CLONE_NEWUSER as u32,
+                    },
+                    libc::sock_filter {
+                        code: 0x06,
+                        jt: 0,
+                        jf: 0,
+                        k: action,
+                    },
+                    libc::sock_filter {
+                        code: 0x06,
+                        jt: 0,
+                        jf: 0,
+                        k: libc::SECCOMP_RET_ALLOW,
+                    },
+                ];
+                let program = libc::sock_fprog {
+                    len: filter.len() as u16,
+                    filter: filter.as_mut_ptr(),
+                };
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                    || libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(result["data"]["user_namespaces"], available);
+    }
+}
+
+#[test]
+fn container_notice_is_only_printed_for_interactive_shells() {
+    let d = tempfile::tempdir().unwrap();
+    droidc::etcmerge::container_notice(d.path(), false).unwrap();
+    let notice = d.path().join("profile.d/droidc-containers.sh");
+    for (flag, interactive) in [("-c", false), ("-ic", true)] {
+        let out = Command::new("sh")
+            .args([flag, ". \"$1\"", "sh"])
+            .arg(&notice)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        for text in [
+            "user namespaces",
+            "Android",
+            "proot",
+            "podman",
+            "toolbox",
+            "distrobox",
+            "skopeo",
+            "Cgroups v1 not supported",
+        ] {
+            assert_eq!(stderr.contains(text), interactive, "{stderr}");
+        }
+    }
+}
+
+#[test]
 fn apps_reports_and_filters_availability_using_image_path() {
     use std::os::unix::fs::{symlink, PermissionsExt};
     let d = tempfile::tempdir().unwrap();
