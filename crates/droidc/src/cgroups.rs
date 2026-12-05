@@ -155,12 +155,16 @@ impl Cgroups {
     }
 
     fn tick_inner(&mut self) {
+        let dirs = cgroup_dirs(&self.root);
+        self.claim_written_pids(&dirs);
+        // Sample /proc after reading the attachments: a live PID written during a
+        // poll must not be discarded just because it missed an earlier snapshot.
         let procs: HashMap<i32, Proc> = all_pids()
             .into_iter()
             .filter_map(|p| read_proc(p).map(|i| (p, i)))
             .collect();
-        let dirs = cgroup_dirs(&self.root);
-        self.claim_written_pids(&dirs, &procs);
+        self.owner
+            .retain(|p, _| procs.get(p).is_some_and(|i| i.live));
         self.kill_requested(&dirs);
         let members = self.assign(&procs);
         self.write_procs(&dirs, &members);
@@ -187,35 +191,34 @@ impl Cgroups {
     }
 
     /// pids newly appended to some `cgroup.procs` move into that directory.
-    fn claim_written_pids(&mut self, dirs: &[PathBuf], procs: &HashMap<i32, Proc>) {
+    fn claim_written_pids(&mut self, dirs: &[PathBuf]) {
         for d in dirs {
             let Ok(text) = fs::read_to_string(d.join("cgroup.procs")) else {
                 continue;
             };
             let now: HashSet<i32> = listed_pids(&text).collect();
-            if !now.is_empty() && !self.seen_attachment.contains(d) {
-                // A fast process can be gone before the first poll. Its write still arms
-                // empty notifications here and in the parent slices.
-                self.seen_attachment.extend(
-                    d.ancestors()
-                        .take_while(|p| *p != self.root)
-                        .map(Path::to_path_buf),
-                );
-            }
             let seen = self.seen.entry(d.clone()).or_default();
-            for &pid in now.difference(&seen.clone()) {
-                let known = procs.contains_key(&pid);
+            let mut attached = false;
+            for &pid in now.difference(seen) {
+                attached = true;
                 if std::env::var_os("DROIDC_CG_DEBUG").is_some() {
-                    eprintln!("cg: {} lists pid {pid} (in /proc: {known})", d.display());
+                    eprintln!("cg: {} lists pid {pid}", d.display());
                 }
-                if known {
-                    self.owner.insert(pid, d.clone());
-                }
+                self.owner.insert(pid, d.clone());
             }
             *seen = now;
+            if attached {
+                for dir in d.ancestors().take_while(|p| *p != self.root) {
+                    // Even an already-dead attachment arms empty notifications. A unit
+                    // recreated between polls may also have reset its events file to 1.
+                    self.seen_attachment.insert(dir.to_path_buf());
+                    if self.populated.get(dir) == Some(&false) {
+                        self.populated.remove(dir);
+                    }
+                }
+            }
         }
-        self.owner
-            .retain(|p, _| procs.get(p).is_some_and(|i| i.live));
+        self.seen.retain(|d, _| dirs.contains(d));
     }
 
     fn kill_requested(&mut self, dirs: &[PathBuf]) {
@@ -437,10 +440,10 @@ mod tests {
         let r = tempfile::tempdir().unwrap();
         let slice = cgroup(r.path(), "app.slice");
         let mut cg = Cgroups::new(r.path(), Scope::Any);
-        for i in 0..3 {
-            let unit = cgroup(&slice, &format!("run-{i}.service"));
+        for _ in 0..3 {
+            let unit = cgroup(&slice, "quick.service");
             let dirs = cgroup_dirs(r.path());
-            cg.claim_written_pids(&dirs, &HashMap::new());
+            cg.claim_written_pids(&dirs);
             let mut c = Command::new("true").spawn().unwrap();
             append(&unit, c.id());
             assert!(c.wait().unwrap().success());
@@ -456,6 +459,7 @@ mod tests {
             cg.tick();
             assert!(!populated(&unit), "exited PID left unit populated");
             assert!(!populated(&slice), "exited PID left slice populated");
+            fs::remove_dir_all(&unit).unwrap();
         }
     }
 
