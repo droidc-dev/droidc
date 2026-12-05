@@ -494,6 +494,31 @@ fn capture_stderr(mut stderr: impl Read) -> String {
     String::from_utf8_lossy(&tail).trim().to_string()
 }
 
+#[derive(Debug)]
+struct GstCapture {
+    child: std::process::Child,
+    diagnostics: Option<std::thread::JoinHandle<String>>,
+}
+
+impl GstCapture {
+    fn finish_diagnostics(&mut self) -> String {
+        self.diagnostics
+            .take()
+            .and_then(|thread| thread.join().ok())
+            .unwrap_or_default()
+    }
+
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = self.child.wait()?;
+        self.finish_diagnostics();
+        Ok(status)
+    }
+
+    fn kill(&mut self) -> std::io::Result<()> {
+        self.child.kill()
+    }
+}
+
 /// Whether `pw-link -l` lists a link into our capture stream.
 fn capture_linked() -> bool {
     Command::new("pw-link")
@@ -522,12 +547,7 @@ fn has_input_link(listing: &str, node: &str) -> bool {
 /// Starts gst and links the session compositor's stream node to it with `pw-link`. Linking by
 /// `target-object` would go through WirePlumber's policy, which does not link a stream to another
 /// stream (Mutter's ScreenCast node is `Stream/Output/Video`), so the link is made directly.
-fn spawn_capture(
-    node: u32,
-    src: &[&str],
-    tail: &[String],
-    stdout: Stdio,
-) -> Result<std::process::Child> {
+fn spawn_capture(node: u32, src: &[&str], tail: &[String], stdout: Stdio) -> Result<GstCapture> {
     spawn_capture_with(node, src, tail, stdout, "gst-launch-1.0", "pw-link")
 }
 
@@ -538,25 +558,28 @@ fn spawn_capture_with(
     stdout: Stdio,
     gst_program: &str,
     link_program: &str,
-) -> Result<std::process::Child> {
+) -> Result<GstCapture> {
     let argv = gst_argv(src, tail);
-    let mut gst = Command::new(gst_program)
+    let mut child = Command::new(gst_program)
         .args(&argv[1..])
         .stdout(stdout)
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| Error::not_found(format!("{}: {e}", argv[0])))?;
-    let stderr = gst.stderr.take().expect("piped stderr");
-    let diagnostics = std::thread::spawn(move || capture_stderr(stderr));
+    let stderr = child.stderr.take().expect("piped stderr");
+    let mut gst = GstCapture {
+        child,
+        diagnostics: Some(std::thread::spawn(move || capture_stderr(stderr))),
+    };
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if let Ok(Some(st)) = gst.try_wait() {
+        if let Ok(Some(st)) = gst.child.try_wait() {
             // pw-link can report a failure for a link it did make; a short pipeline
             // (`--dump-frame`) may then be done before the next try.
             if st.success() {
                 return Ok(gst);
             }
-            let detail = diagnostics.join().unwrap_or_default();
+            let detail = gst.finish_diagnostics();
             return Err(Error::internal(format!(
                 "gst-launch-1.0 exited with {st} before it was linked{}",
                 if detail.is_empty() {
@@ -840,7 +863,7 @@ fn summarize_dump(dump: &str, node: u32, capture: &str) -> String {
 
 /// One gst capture of the recorded monitor, at the window size.
 struct Capture {
-    gst: std::process::Child,
+    gst: GstCapture,
     frames: Arc<Mutex<Frames>>,
 }
 
@@ -862,7 +885,7 @@ impl Capture {
         let frame_len = (w * h * 4) as usize;
         let tail = capture_tail(w, h, remote.is_virtual());
         let mut gst = spawn_capture(remote.node, &[], &tail, Stdio::piped())?;
-        let mut stdout = gst.stdout.take().unwrap();
+        let mut stdout = gst.child.stdout.take().unwrap();
         let frames = Arc::new(Mutex::new(Frames::default()));
         {
             let frames = frames.clone();
@@ -1772,6 +1795,24 @@ mod tests {
         let err = spawn_capture_with(42, &[], &[], Stdio::null(), &gst, &link).unwrap_err();
         assert!(err.message.contains("before it was linked"));
         assert!(err.message.contains("pipeline failed to negotiate"));
+    }
+
+    #[test]
+    fn linked_capture_drains_stderr_before_wait_returns() {
+        let _lock = crate::supervise::CHILD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let gst = executable(
+            dir.path(),
+            "gst",
+            "sleep 0.1; echo 'late pipeline failure' >&2; exit 1",
+        );
+        let link = executable(dir.path(), "link", "exit 0");
+        let mut capture = spawn_capture_with(42, &[], &[], Stdio::null(), &gst, &link).unwrap();
+        assert!(capture.diagnostics.is_some());
+        assert!(!capture.wait().unwrap().success());
+        assert!(capture.diagnostics.is_none());
     }
 
     #[test]
