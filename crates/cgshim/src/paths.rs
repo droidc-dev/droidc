@@ -80,7 +80,22 @@ pub fn wants_append(root: &Path, p: &Path, flags: i32) -> bool {
 /// The body of `/proc/<pid>/cgroup`: the cgroup directory (relative to the root, `/` for the root
 /// itself) in the tree whose `cgroup.procs` lists the pid.
 pub fn cgroup_file_body(relative: Option<&str>) -> String {
-    format!("0::{}\n", relative.filter(|r| !r.is_empty()).unwrap_or("/"))
+    let uid = std::env::var("CGSHIM_JOURNAL_UID").ok();
+    journal_cgroup_file_body(relative, uid.as_deref())
+}
+
+/// Only journald needs the system-manager prefix: leave the user manager's own tree unchanged.
+pub fn journal_cgroup_file_body(relative: Option<&str>, uid: Option<&str>) -> String {
+    let relative = relative.filter(|r| !r.is_empty()).unwrap_or("/");
+    let uid = uid
+        .filter(|uid| !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|uid| uid.parse::<u32>().ok());
+    match (uid, relative) {
+        (Some(uid), path) if path != "/" => {
+            format!("0::/user.slice/user-{uid}.slice/user@{uid}.service{path}\n")
+        }
+        _ => format!("0::{relative}\n"),
+    }
 }
 
 /// `Some(dir)` when `p` is a `cgroup.*` file whose directory could be repaired.
@@ -95,6 +110,30 @@ pub fn cgroup_file_dir(p: &Path) -> Option<&Path> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn journald_sees_user_units_without_changing_the_manager_view() {
+        let path = Some("/app.slice/example.service");
+        assert_eq!(
+            journal_cgroup_file_body(path, None),
+            "0::/app.slice/example.service\n"
+        );
+        assert_eq!(
+            journal_cgroup_file_body(path, Some("1001")),
+            "0::/user.slice/user-1001.slice/user@1001.service/app.slice/example.service\n"
+        );
+        assert_eq!(journal_cgroup_file_body(None, Some("1001")), "0::/\n");
+        for uid in ["", "+1", "-1", "1/../../", " 1", "4294967296"] {
+            assert_eq!(
+                journal_cgroup_file_body(path, Some(uid)),
+                "0::/app.slice/example.service\n",
+                "{uid}"
+            );
+        }
+        assert!(
+            journal_cgroup_file_body(path, Some("4294967295")).contains("user@4294967295.service")
+        );
+    }
 
     #[test]
     fn under_is_by_component() {

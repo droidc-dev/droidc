@@ -632,7 +632,8 @@ with the system bus and `droidc login1` its units expect:
   bind it after `/sys`) look like cgroup2 (statfs magic, `/proc/<pid>/cgroup`, the `cgroup.*` files on
   `mkdir`, `rmdir`, append-mode `cgroup.procs`) and makes systemd 257's `posix_spawn(SETCGROUP)` a
   plain spawn followed by a `cgroup.procs` write.
-- the keeper creates `/run/systemd/system` (systemd's `sd_booted()` test), a journal socket stand-in,
+- the keeper creates `/run/systemd/system` (systemd's `sd_booted()` test), starts the image's journald
+  (a bounded, readable socket stand-in is the fallback),
   and runs `cgroups.rs`: a poller that does what the kernel would, keeping `cgroup.procs` and
   `cgroup.events` (`populated`) current and honouring `cgroup.kill`. Membership comes from the pids
   systemd appends, forks, and `INVOCATION_ID` for orphans. Without it a finished unit never ends.
@@ -646,12 +647,21 @@ with the system bus and `droidc login1` its units expect:
   10 that ship only the broker), rather than leave a socket that accepts clients and never replies.
   An image with neither has nothing to fall back to, so `auto` keeps `systemd --user` and its socket
   and warns (droidc#194).
+- Runtime masks disable Podman auto-update on the fake cgroup tree and the native document portal
+  when FUSE cannot be opened. GNOME and GTK portal backends are conditioned on the user manager's
+  display environment and stop with `graphical-session.target`; the next graphical session resets
+  only those backends' failed state. See [`android-integration.md`](android-integration.md) for
+  non-FUSE file-chooser support and limitations.
 - `auto` uses it when the image has systemd and the shim exists; `off` (default) keeps
   `dbus-daemon` and the session's own services. Not verified on Android yet: see
   [`systemd-on-proot.md`](systemd-on-proot.md).
 
-`DROIDC_JOURNAL=stderr` prints what reaches the stand-in journal sockets; `DROIDC_LOGCAT=auto|debug|info|warn|error`
-forwards it to Android's log ([`android-integration.md`](android-integration.md)).
+`journalctl --user [-u UNIT] [-f]` reads the native guest journal. If journald cannot run,
+`droidc log --read [-u UNIT] [-f]` reads the bounded fallback at
+`$XDG_RUNTIME_DIR/droidc/journal.log` (use full unit names). The fallback is not readable by
+`journalctl`. `DROIDC_JOURNAL=stderr` additionally prints records;
+`DROIDC_LOGCAT=auto|debug|info|warn|error` additionally forwards them to Android's log
+([`android-integration.md`](android-integration.md)).
 
 ## Root in the guest (`spawn`, the sudo/su/pkexec shims)
 
