@@ -3,7 +3,8 @@
 use crate::apps::GuestFs;
 use crate::error::{Context, Error, Result};
 use crate::layout::Root;
-use rustix::fs::{open, openat, Mode, OFlags};
+use rustix::fs::{fchown, open, openat, Mode, OFlags};
+use rustix::process::{Gid, Uid};
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
@@ -21,6 +22,10 @@ fn image_config(guest: &GuestFs) -> Result<String> {
         let host = guest
             .host(Path::new(name))
             .ok_or_else(|| Error::invalid(format!("cannot resolve {name}")))?;
+        if fs::metadata(&host).is_ok_and(|m| m.is_file() && m.len() == 0 && m.mode() & 0o7777 == 0)
+        {
+            continue;
+        }
         match fs::read_to_string(&host) {
             Ok(contents) => return Ok(contents),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -28,6 +33,22 @@ fn image_config(guest: &GuestFs) -> Result<String> {
         }
     }
     Ok(String::new())
+}
+
+fn hand_back(root: &Root, file: &impl std::os::fd::AsFd) -> Result<()> {
+    if rustix::process::geteuid().is_root() {
+        let owner = fs::metadata(&root.path).context(root.path.display())?;
+        if owner.uid() != 0 {
+            fchown(
+                file,
+                Some(Uid::from_raw(owner.uid())),
+                Some(Gid::from_raw(owner.gid())),
+            )
+            .map_err(std::io::Error::from)
+            .context("hand back Phosh runtime config")?;
+        }
+    }
+    Ok(())
 }
 
 fn open_config(root: &Root, flags: OFlags) -> Result<File> {
@@ -64,16 +85,31 @@ pub fn prepare(root: &Root, guest: &GuestFs) -> Result<PathBuf> {
     let path = path(root);
     let dir = path.parent().expect("phoc directory");
     fs::create_dir_all(dir).context(dir.display())?;
+    let dir_fd = open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(std::io::Error::from)
+    .context(dir.display())?;
+    if dir_fd.metadata().context(dir.display())?.uid() == 0 {
+        hand_back(root, &dir_fd)?;
+    }
     let input = image_config(guest)?;
     let mut file = match open_config(root, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL) {
         Ok(file) => file,
         Err(_) if fs::symlink_metadata(&path).is_ok() => {
-            open_config(root, OFlags::RDONLY)?;
+            let file = open_config(root, OFlags::RDONLY)?;
+            if file.metadata().context(path.display())?.uid() == 0 {
+                hand_back(root, &file)?;
+            }
             return Ok(path);
         }
         Err(e) => return Err(e),
     };
     file.write_all(input.as_bytes()).context(path.display())?;
+    hand_back(root, &file)?;
     Ok(path)
 }
 
@@ -179,6 +215,11 @@ mod tests {
             fs::read_to_string(&path).unwrap(),
             "[core]\nxwayland=true\n"
         );
+        fs::remove_file(&etc).unwrap();
+        fs::write(&etc, "").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&etc, fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(image_config(&guest).unwrap(), "[core]\nxwayland=true\n");
         fs::remove_file(etc).unwrap();
         fs::remove_file(share).unwrap();
         assert_eq!(image_config(&guest).unwrap(), "");
@@ -200,5 +241,28 @@ mod tests {
         fs::hard_link(&outside, &config).unwrap();
         assert!(prepare(&root, &guest).is_err());
         assert_eq!(fs::read_to_string(outside).unwrap(), "unchanged");
+    }
+
+    #[test]
+    fn root_preparation_hands_runtime_files_to_root_owner() {
+        if !rustix::process::geteuid().is_root() {
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let root = Root::new(t.path().join("root"));
+        fs::create_dir(&root.path).unwrap();
+        let cwd = rustix::fs::CWD;
+        rustix::fs::chownat(
+            cwd,
+            &root.path,
+            Some(Uid::from_raw(12345)),
+            Some(Gid::from_raw(12345)),
+            rustix::fs::AtFlags::empty(),
+        )
+        .unwrap();
+        let guest = GuestFs::new(t.path().join("image"), vec![]);
+        let config = prepare(&root, &guest).unwrap();
+        assert_eq!(fs::metadata(config.parent().unwrap()).unwrap().uid(), 12345);
+        assert_eq!(fs::metadata(config).unwrap().uid(), 12345);
     }
 }
