@@ -75,7 +75,11 @@ enum Cmd {
     /// Check the current process's guest preload configuration
     Doctor,
     /// Applications in the current deployment, from its desktop entries
-    Apps,
+    Apps {
+        /// Only include entries that pass the static availability checks
+        #[arg(long)]
+        available: bool,
+    },
     /// Remove unreferenced deployments and blobs
     Gc,
     /// How to enter the current deployment
@@ -477,7 +481,7 @@ fn run(cli: &Cli, em: &Emitter) -> Result<(&'static str, Value)> {
         Cmd::Upgrade => Ok(("upgrade", deploy::upgrade(&root, em, http, &l2s)?)),
         Cmd::Rollback => Ok(("rollback", deploy::rollback(&root, em)?)),
         Cmd::Status => Ok(("status", status::status(&root)?)),
-        Cmd::Apps => Ok(("apps", apps::list(&root)?)),
+        Cmd::Apps { available } => Ok(("apps", apps::list(&root, *available)?)),
         Cmd::Gc => Ok(("gc", deploy::gc(&root, em)?)),
         Cmd::ShellSpec { launcher } => {
             let l = status::Launcher::parse(launcher)

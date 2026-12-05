@@ -15,6 +15,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
 /// Where an entry came from, which is also how Selkie groups them.
@@ -62,6 +63,9 @@ pub struct App {
     pub exec: String,
     /// `Exec` split into arguments, with field codes for files and URLs dropped (nothing is opened).
     pub argv: Vec<String>,
+    /// Static launch preflight; this does not guarantee that the application will run.
+    pub available: bool,
+    pub unavailable_reason: Option<UnavailableReason>,
     pub terminal: bool,
     /// `OnlyShowIn` names desktops: the app expects to run inside one of them.
     pub only_show_in: Vec<String>,
@@ -83,10 +87,16 @@ pub enum HiddenReason {
     NoDisplay,
     /// `Hidden=true`: deleted, as far as the desktop is concerned.
     Hidden,
-    /// `TryExec` names a program that isn't there.
-    NotInstalled,
     /// Not `Type=Application`, no `Name` or no `Exec`.
     Invalid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UnavailableReason {
+    ExecNotFound,
+    TryExecNotFound,
+    FlatpakNotInstalled,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -558,12 +568,133 @@ fn find_icon(g: &GuestFs, name: &str) -> Icon {
     }
 }
 
+fn executable(g: &GuestFs, program: &str, path: &str) -> bool {
+    let runnable = |p: &Path| {
+        g.host(p)
+            .and_then(|h| fs::metadata(h).ok())
+            .is_some_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    if program.is_empty() {
+        return false;
+    }
+    if program.contains('/') {
+        let p = Path::new(program);
+        return runnable(&if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            Path::new("/root").join(p)
+        });
+    }
+    path.split(':').any(|dir| {
+        let dir = Path::new(dir);
+        let dir = if dir.is_absolute() {
+            dir.to_path_buf()
+        } else {
+            Path::new("/root").join(dir)
+        };
+        runnable(&dir.join(program))
+    })
+}
+
+struct FlatpakRef<'a> {
+    id: &'a str,
+    arch: Option<&'a str>,
+    branch: Option<&'a str>,
+    user: bool,
+    system: bool,
+}
+
+fn flatpak_ref(argv: &[String]) -> Option<FlatpakRef<'_>> {
+    if Path::new(argv.first()?).file_name()? != "flatpak" || argv.get(1)? != "run" {
+        return None;
+    }
+    let (mut arch, mut branch, mut user, mut system) = (None, None, false, false);
+    let mut args = argv[2..].iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--user" => user = true,
+            "--system" => system = true,
+            "--arch" => arch = Some(args.next()?.as_str()),
+            "--branch" => branch = Some(args.next()?.as_str()),
+            "--command" | "--runtime" | "--runtime-version" | "--cwd" | "--env" | "--unset-env"
+            | "--env-fd" | "--filesystem" | "--nofilesystem" | "--socket" | "--nosocket"
+            | "--device" | "--nodevice" | "--share" | "--unshare" | "--talk-name"
+            | "--own-name" | "--system-talk-name" | "--system-own-name" | "--add-policy"
+            | "--remove-policy" | "--persist" | "--allow" | "--disallow" | "--ld-path"
+            | "--ld-preload" | "--instance-id-fd" | "--app-path" | "--usr-path" => {
+                args.next()?;
+            }
+            "--" => {
+                return args.next().map(|id| FlatpakRef {
+                    id,
+                    arch,
+                    branch,
+                    user,
+                    system,
+                })
+            }
+            _ if arg.starts_with("--arch=") => arch = arg.strip_prefix("--arch="),
+            _ if arg.starts_with("--branch=") => branch = arg.strip_prefix("--branch="),
+            "--file-forwarding"
+            | "--devel"
+            | "--sandbox"
+            | "--nosession-helper"
+            | "--no-a11y-bus"
+            | "--no-documents-portal" => {}
+            _ if arg.starts_with("--") && arg.contains('=') => {}
+            _ if arg.starts_with('-') => return None,
+            _ => {
+                return Some(FlatpakRef {
+                    id: arg,
+                    arch,
+                    branch,
+                    user,
+                    system,
+                })
+            }
+        }
+    }
+    None
+}
+
+fn flatpak_installed(
+    g: &GuestFs,
+    id: &str,
+    arch: Option<&str>,
+    branch: Option<&str>,
+    user: bool,
+    system: bool,
+) -> bool {
+    let safe = |s: &str| !s.is_empty() && s != "." && s != ".." && !s.contains('/');
+    if !safe(id) || arch.is_some_and(|s| !safe(s)) || branch.is_some_and(|s| !safe(s)) {
+        return false;
+    }
+    let mut installations = Vec::new();
+    if !user {
+        installations.push(PathBuf::from("/var/lib/flatpak"));
+    }
+    if !system {
+        installations.extend(homes(g).into_iter().map(|h| h.join(".local/share/flatpak")));
+    }
+    installations.into_iter().any(|base| {
+        let app = base.join("app").join(id);
+        g.read_dir(&app).into_iter().any(|a| {
+            arch.is_none_or(|v| a.file_name().is_some_and(|n| n == v))
+                && g.read_dir(&a).into_iter().any(|b| {
+                    branch.is_none_or(|v| b.file_name().is_some_and(|n| n == v))
+                        && g.is_dir(&b.join("active"))
+                })
+        })
+    })
+}
+
 /// Reads one entry. `Err` carries why it isn't listed.
 fn read_entry(
     g: &GuestFs,
     id: &str,
     path: &Path,
     origin: Origin,
+    search_path: &str,
 ) -> std::result::Result<App, HiddenReason> {
     let text = g.read_to_string(path).ok_or(HiddenReason::Invalid)?;
     let groups = parse_groups(&text);
@@ -579,15 +710,25 @@ fn read_entry(
     }
     let name = e.get("Name").cloned().ok_or(HiddenReason::Invalid)?;
     let exec = e.get("Exec").cloned().ok_or(HiddenReason::Invalid)?;
-    if let Some(t) = e.get("TryExec") {
-        if !program_exists(g, t) {
-            return Err(HiddenReason::NotInstalled);
-        }
-    }
     let path_s = path.display().to_string();
     let icon_name = e.get("Icon").filter(|i| !i.is_empty());
     let argv = exec_argv(&exec, icon_name.map(String::as_str), &name, &path_s)
         .ok_or(HiddenReason::Invalid)?;
+    let unavailable_reason = if e
+        .get("TryExec")
+        .filter(|t| !t.is_empty())
+        .is_some_and(|t| !executable(g, t, search_path))
+    {
+        Some(UnavailableReason::TryExecNotFound)
+    } else if !executable(g, &argv[0], search_path) {
+        Some(UnavailableReason::ExecNotFound)
+    } else if flatpak_ref(&argv)
+        .is_some_and(|r| !flatpak_installed(g, r.id, r.arch, r.branch, r.user, r.system))
+    {
+        Some(UnavailableReason::FlatpakNotInstalled)
+    } else {
+        None
+    };
     let actions = split_list(e.get("Actions"))
         .into_iter()
         .filter_map(|a| {
@@ -626,11 +767,17 @@ fn read_entry(
         name,
         exec,
         argv,
+        available: unavailable_reason.is_none(),
+        unavailable_reason,
     })
 }
 
 /// Every application in the guest, by name; and those left out, with why.
 pub fn list_in(g: &GuestFs, container: &str) -> AppList {
+    list_in_with_path(g, container, crate::status::DEFAULT_PATH)
+}
+
+fn list_in_with_path(g: &GuestFs, container: &str, search_path: &str) -> AppList {
     // Later dirs override earlier ones with the same ID.
     let mut by_id: BTreeMap<String, (PathBuf, Origin)> = BTreeMap::new();
     for (dir, origin) in data_dirs(g) {
@@ -643,7 +790,7 @@ pub fn list_in(g: &GuestFs, container: &str) -> AppList {
     let mut apps = Vec::new();
     let mut hidden = Vec::new();
     for (id, (path, origin)) in by_id {
-        match read_entry(g, &id, &path, origin) {
+        match read_entry(g, &id, &path, origin, search_path) {
             Ok(a) => apps.push(a),
             Err(reason) => hidden.push(HiddenEntry { id, origin, reason }),
         }
@@ -662,9 +809,27 @@ pub fn list_in(g: &GuestFs, container: &str) -> AppList {
 }
 
 /// `droidc apps`: the current deployment's applications, as JSON.
-pub fn list(root: &Root) -> Result<Value> {
+pub fn list(root: &Root, available: bool) -> Result<Value> {
     let g = GuestFs::for_root(root)?;
-    Ok(json!(list_in(&g, &root.container)))
+    let path = root
+        .current_id()
+        .and_then(|id| root.read_record(&id).ok())
+        .and_then(|record| fs::read(root.blob(&record.config_digest)).ok())
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|config| config["config"]["Env"].as_array().cloned())
+        .and_then(|env| {
+            env.iter()
+                .filter_map(Value::as_str)
+                .filter_map(|s| s.strip_prefix("PATH="))
+                .next_back()
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| crate::status::DEFAULT_PATH.to_string());
+    let mut list = list_in_with_path(&g, &root.container, &path);
+    if available {
+        list.apps.retain(|app| app.available);
+    }
+    Ok(json!(list))
 }
 
 #[cfg(test)]
@@ -724,6 +889,91 @@ mod tests {
         );
         assert_eq!(a(r#"broken "quote"#), None);
         assert_eq!(a("%U"), None);
+    }
+
+    #[test]
+    fn availability_checks_guest_path_tryexec_and_executable_permissions() {
+        let (_t, g) = guest();
+        let host = |p: &str| g.host(Path::new(p)).unwrap();
+        write(&host("/opt/bin/editor"), "binary");
+        fs::set_permissions(host("/opt/bin/editor"), fs::Permissions::from_mode(0o755)).unwrap();
+        write(&host("/usr/bin/not-executable"), "binary");
+        for (id, exec, try_exec) in [
+            ("ok", "editor", ""),
+            ("absolute", "/opt/bin/editor", ""),
+            ("missing", "/missing", ""),
+            ("mode", "not-executable", ""),
+            ("try", "editor", "TryExec=missing\n"),
+        ] {
+            write(
+                &host(&format!("/usr/share/applications/{id}.desktop")),
+                &format!("[Desktop Entry]\nType=Application\nName={id}\nExec={exec}\n{try_exec}"),
+            );
+        }
+        let l = list_in_with_path(&g, "test", "/opt/bin:/usr/bin");
+        let reason = |id: &str| {
+            l.apps
+                .iter()
+                .find(|a| a.name == id)
+                .unwrap()
+                .unavailable_reason
+        };
+        assert_eq!(reason("ok"), None);
+        assert_eq!(reason("absolute"), None);
+        assert_eq!(reason("missing"), Some(UnavailableReason::ExecNotFound));
+        assert_eq!(reason("mode"), Some(UnavailableReason::ExecNotFound));
+        assert_eq!(reason("try"), Some(UnavailableReason::TryExecNotFound));
+        assert_eq!(
+            list_in(&g, "test")
+                .apps
+                .iter()
+                .find(|a| a.name == "ok")
+                .unwrap()
+                .unavailable_reason,
+            Some(UnavailableReason::ExecNotFound)
+        );
+    }
+
+    #[test]
+    fn flatpak_checks_active_system_and_user_deployments() {
+        let (_t, g) = guest();
+        let host = |p: &str| g.host(Path::new(p)).unwrap();
+        write(&host("/usr/bin/flatpak"), "binary");
+        fs::set_permissions(host("/usr/bin/flatpak"), fs::Permissions::from_mode(0o755)).unwrap();
+        for dir in [
+            "/var/lib/flatpak/app/org.example.System/x86_64/stable",
+            "/home/kepler/.local/share/flatpak/app/org.example.User/x86_64/beta",
+        ] {
+            fs::create_dir_all(host(&format!("{dir}/commit"))).unwrap();
+            symlink("commit", host(&format!("{dir}/active"))).unwrap();
+        }
+        for (name, args) in [
+            ("system", "--arch=x86_64 --branch stable org.example.System"),
+            ("user", "--user --command=viewer org.example.User"),
+            ("env", "--env FOO=bar org.example.System"),
+            ("missing", "org.example.Missing"),
+            ("wrong-branch", "--branch=beta org.example.System"),
+            ("wrong-scope", "--system org.example.User"),
+            ("traversal", "../../etc"),
+        ] {
+            write(
+                &host(&format!("/usr/share/applications/{name}.desktop")),
+                &format!("[Desktop Entry]\nType=Application\nName={name}\nExec=/usr/bin/flatpak run {args}\n"),
+            );
+        }
+        let l = list_in(&g, "test");
+        for app in l.apps {
+            assert_eq!(
+                app.unavailable_reason,
+                if app.name == "system" || app.name == "user" || app.name == "env" {
+                    None
+                } else {
+                    Some(UnavailableReason::FlatpakNotInstalled)
+                },
+                "{}",
+                app.name
+            );
+        }
     }
 
     #[test]
@@ -988,9 +1238,13 @@ mod tests {
 
         let l = list_in(&g, "default");
         let names: Vec<&str> = l.apps.iter().map(|a| a.name.as_str()).collect();
-        assert_eq!(names, ["Calculator", "Text Editor", "Zed"]);
+        assert_eq!(names, ["Calculator", "Gone", "Text Editor", "Zed"]);
+        assert_eq!(
+            l.apps[1].unavailable_reason,
+            Some(UnavailableReason::TryExecNotFound)
+        );
 
-        let ed = &l.apps[1];
+        let ed = &l.apps[2];
         assert_eq!(ed.argv, ["gnome-text-editor"]);
         assert_eq!(ed.origin, Origin::Image);
         assert!(ed.dbus_activatable && !ed.needs_desktop);
@@ -1009,15 +1263,14 @@ mod tests {
             l.apps[0].icon.as_ref().unwrap().format.as_deref(),
             Some("png")
         );
-        assert_eq!(l.apps[2].origin, Origin::User);
-        assert!(l.apps[2].icon.as_ref().unwrap().host_path.is_some());
+        assert_eq!(l.apps[3].origin, Origin::User);
+        assert!(l.apps[3].icon.as_ref().unwrap().host_path.is_some());
 
         let hidden: Vec<(&str, HiddenReason)> =
             l.hidden.iter().map(|h| (h.id.as_str(), h.reason)).collect();
         assert_eq!(
             hidden,
             [
-                ("gone.desktop", HiddenReason::NotInstalled),
                 ("kde4-old.desktop", HiddenReason::Invalid),
                 ("mimeinfo.desktop", HiddenReason::NoDisplay),
                 ("org.gnome.Settings.desktop", HiddenReason::Hidden),
