@@ -608,6 +608,26 @@ the file exists and the guest's `/bin/sh` runs on glibc's loader: a glibc librar
 musl process stops it from starting. Programs that open netlink themselves (`ip`, Go's
 `net.Interfaces()`, static binaries) are not covered.
 
+The launcher can also provide a **guest-only** `/etc/ld.so.preload` so glibc processes started
+with a clean environment load both shims. Selkie must implement this: droidc does not currently
+generate or bind this file. For a glibc guest, after selecting and binding the installed, enabled
+shims at their guest paths, the launcher must bind a generated file over the guest's
+`/etc/ld.so.preload`, containing those paths, one per line. Preserve any image-provided preload
+entries in the generated file, and keep it available for the lifetime of the guest and its
+spawn-server. Do not write the host's `/etc/ld.so.preload` or pass guest `LD_*` variables to host
+proot or helpers. Do not include cgshim: it is specific to `systemd --user`. Do not add these glibc
+shims for musl guests (#116), missing shims, or shims disabled by the launcher. Because this file
+affects all glibc processes in its filesystem view, `DROIDC_IFSHIM=""` or `DROIDC_USBSHIM=""` in
+an individual child cannot undo a file entry; opt out when constructing the launcher's file instead.
+Sandbox filesystem views only inherit it when their `/etc/ld.so.preload` and shim paths are visible.
+Static binaries and direct netlink callers still need the separate netlink work (Selkie #14).
+
+If `hostname -I`, Node's `os.networkInterfaces()` or glibc interface enumeration fails with
+`Permission denied` in a process on Android, network interfaces may be unavailable because that
+process did not load ifshim. Check the process's mapped libraries (`/proc/<pid>/maps`), the guest
+preload file and shim bind; `LD_PRELOAD` alone does not show file-based preloads. A missing shim is
+not the only possible cause, and direct netlink and static programs cannot use this shim.
+
 ### USB devices (`usbshim`)
 
 `/usr/lib/droidc/usbshim.so` (`DROIDC_USBSHIM`, empty turns it off; `crates/usbshim`) lets

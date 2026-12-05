@@ -16,15 +16,27 @@ fn root_interfaces() {
     let Ok(mode) = std::env::var("DROIDC_ROOT_NETLINK_TEST") else {
         return;
     };
-    if mode == "shim" {
-        assert_eq!(rustix::process::geteuid().as_raw(), 0);
+    match mode.as_str() {
+        "shim" => {
+            assert_eq!(rustix::process::geteuid().as_raw(), 0);
+            assert_eq!(
+                std::env::var("LD_PRELOAD").unwrap(),
+                "/usr/lib/droidc/ifshim.so"
+            );
+            assert!(!std::env::var("DROIDC_SPAWNER").unwrap().is_empty());
+        }
+        _ => assert!(std::env::var_os("LD_PRELOAD").is_none()),
+    }
+    if mode == "file" {
+        let path = std::ffi::CString::new(std::env::var("TEST_USB_NODE").unwrap()).unwrap();
+        // SAFETY: path is a valid NUL-terminated string; no fd is returned on failure.
+        unsafe {
+            assert_eq!(libc::open(path.as_ptr(), libc::O_RDONLY), -1);
+        }
         assert_eq!(
-            std::env::var("LD_PRELOAD").unwrap(),
-            "/usr/lib/droidc/ifshim.so"
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ENODEV)
         );
-        assert!(!std::env::var("DROIDC_SPAWNER").unwrap().is_empty());
-    } else {
-        assert!(std::env::var_os("LD_PRELOAD").is_none());
     }
     let f = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
     let mut filter = [
@@ -49,7 +61,7 @@ fn root_interfaces() {
         let mut interfaces = std::ptr::null_mut();
         let result = libc::getifaddrs(&mut interfaces);
         let names = libc::if_nameindex();
-        if mode != "shim" {
+        if mode != "shim" && mode != "file" {
             assert_eq!(result, -1);
             assert!(names.is_null());
             assert_eq!(
@@ -65,6 +77,73 @@ fn root_interfaces() {
             libc::if_freenameindex(names);
         }
     }
+}
+
+#[test]
+fn guest_preload_file_survives_clean_environment() {
+    let Some(proot) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|d| d.join("proot"))
+        .find(|p| p.is_file())
+    else {
+        eprintln!("skipping: no proot");
+        return;
+    };
+    let exe = std::env::current_exe().unwrap();
+    let mut build = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    build.args(["build", "-p", "ifshim", "-p", "usbshim"]);
+    if !cfg!(debug_assertions) {
+        build.arg("--release");
+    }
+    assert!(build.status().unwrap().success());
+    let library = |name: &str| {
+        exe.ancestors()
+            .map(|d| d.join(name))
+            .find(|p| p.is_file())
+            .unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let preload = dir.path().join("ld.so.preload");
+    std::fs::write(
+        &preload,
+        "/usr/lib/droidc/ifshim.so\n/usr/lib/droidc/usbshim.so\n",
+    )
+    .unwrap();
+    let usbfs = dir.path().join("usb");
+    std::fs::create_dir_all(usbfs.join("001")).unwrap();
+    let node = usbfs.join("001/002");
+    std::fs::write(&node, "").unwrap();
+    let out = Command::new(&proot)
+        .args(["-r", "/", "-b"])
+        .arg(format!("{}:/etc/ld.so.preload", preload.display()))
+        .arg("-b")
+        .arg(format!(
+            "{}:/usr/lib/droidc/ifshim.so",
+            library("libifshim.so").display()
+        ))
+        .arg("-b")
+        .arg(format!(
+            "{}:/usr/lib/droidc/usbshim.so",
+            library("libusbshim.so").display()
+        ))
+        .args(["/usr/bin/env", "-i", "DROIDC_ROOT_NETLINK_TEST=file"])
+        .arg(format!("USBSHIM_USBFS={}", usbfs.display()))
+        .arg(format!("TEST_USB_NODE={}", node.display()))
+        .arg(format!(
+            "DROIDC_USB_SOCKET=droidc-test-{}",
+            std::process::id()
+        ))
+        .arg(&exe)
+        .args(["--exact", "root_interfaces", "--nocapture"])
+        .env_remove("LD_PRELOAD")
+        .env("PROOT_NO_SECCOMP", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        out.stderr.is_empty(),
+        "host or guest loader errors: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]
