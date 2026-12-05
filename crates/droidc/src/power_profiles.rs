@@ -324,14 +324,16 @@ impl Server {
         let ctx = |e: zbus::Error| Error::internal(format!("system bus: {e}"));
         let state: Shared = Arc::new(Mutex::new(State::default()));
         let os = conn.object_server();
-        os.at(
+        crate::dbus_properties::at(
+            &os,
             PATH,
             Profiles {
                 state: state.clone(),
             },
         )
         .map_err(ctx)?;
-        os.at(
+        crate::dbus_properties::at(
+            &os,
             LEGACY_PATH,
             LegacyProfiles {
                 state: state.clone(),
@@ -490,6 +492,13 @@ mod tests {
         server.set(true);
         assert_eq!(active(NAME, PATH), SAVER);
         assert_eq!(active(LEGACY_NAME, LEGACY_PATH), SAVER);
+        for (name, path) in [(NAME, PATH), (LEGACY_NAME, LEGACY_PATH)] {
+            let all = crate::dbus_properties::get_all(&client, name, path);
+            assert_eq!(
+                String::try_from(all["ActiveProfile"].clone()).unwrap(),
+                SAVER
+            );
+        }
         let listed: Vec<HashMap<String, OwnedValue>> =
             get(NAME, PATH, "Profiles").try_into().unwrap();
         assert_eq!(listed.len(), 2);

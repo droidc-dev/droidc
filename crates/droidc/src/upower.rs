@@ -251,21 +251,24 @@ impl Server {
         let ctx = |e: zbus::Error| Error::internal(format!("system bus: {e}"));
         let state: Shared = Arc::new(Mutex::new(DeviceState::from_battery(&Battery::default())));
         let os = conn.object_server();
-        os.at(
+        crate::dbus_properties::at(
+            &os,
             PATH,
             Manager {
                 state: state.clone(),
             },
         )
         .map_err(ctx)?;
-        os.at(
+        crate::dbus_properties::at(
+            &os,
             DISPLAY_PATH,
             Device {
                 state: state.clone(),
             },
         )
         .map_err(ctx)?;
-        os.at(
+        crate::dbus_properties::at(
+            &os,
             BATTERY_PATH,
             Device {
                 state: state.clone(),
@@ -452,6 +455,13 @@ mod tests {
         assert!(bool::try_from(get(PATH, NAME, "OnBattery")).unwrap());
         let icon: String = get(DISPLAY_PATH, dev, "IconName").try_into().unwrap();
         assert_eq!(icon, "battery-level-40-symbolic");
+        // upower(1) and other sd-bus clients ask for every interface at once.
+        let all = crate::dbus_properties::get_all(&client, NAME, DISPLAY_PATH);
+        assert_eq!(f64::try_from(all["Percentage"].clone()).unwrap(), 42.0);
+        assert!(bool::try_from(
+            crate::dbus_properties::get_all(&client, NAME, PATH)["OnBattery"].clone()
+        )
+        .unwrap());
 
         let devices: Vec<OwnedObjectPath> = client
             .call_method(Some(NAME), PATH, Some(NAME), "EnumerateDevices", &())

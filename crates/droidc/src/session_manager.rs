@@ -294,15 +294,15 @@ pub fn serve(conn: &zbus::blocking::Connection) -> Result<mpsc::Receiver<()>> {
     let ctx = |e: zbus::Error| Error::internal(format!("session-manager: {e}"));
     let state: Shared = Shared::default();
     let (tx, rx) = mpsc::channel();
-    conn.object_server()
-        .at(
-            PATH,
-            Manager {
-                state: Arc::clone(&state),
-                logout: Mutex::new(tx),
-            },
-        )
-        .map_err(ctx)?;
+    crate::dbus_properties::at(
+        &conn.object_server(),
+        PATH,
+        Manager {
+            state: Arc::clone(&state),
+            logout: Mutex::new(tx),
+        },
+    )
+    .map_err(ctx)?;
     use zbus::fdo::RequestNameFlags as F;
     match conn.request_name_with_flags(NAME, F::DoNotQueue.into()) {
         Ok(fdo::RequestNameReply::PrimaryOwner) => {}
@@ -450,6 +450,8 @@ mod tests {
         );
 
         let app = conn();
+        let all = crate::dbus_properties::get_all(&app, NAME, PATH);
+        assert!(all.contains_key("SessionIsActive"), "{all:?}");
         let cookie: u32 = call(
             &app,
             "Inhibit",

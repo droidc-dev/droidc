@@ -40,7 +40,7 @@ re-parented orphans was false under proot). Now:
 | Item | State |
 | --- | --- |
 | Subreaper | done; `tests/supervise.rs` fails without it |
-| `droidc login1` (logind stand-in, system bus) | done; `login1.rs`, tested against a private `dbus-daemon` |
+| `droidc login1` (logind stand-in, system bus) | done; `login1.rs`, tested against a private `dbus-daemon`, `loginctl` included (`GetAll("")` via `dbus_properties.rs`) |
 | Journal socket stand-in in systemd mode | done |
 | Image inventory | `tests/inventory-image.sh` + a `measure-bluefin` step (not yet run in CI) |
 | cgroup shim + real `systemd --user` | `crates/cgshim` + `supervise --systemd=on` (off by default) |

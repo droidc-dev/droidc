@@ -194,23 +194,24 @@ impl Authority {
 
 pub fn serve(address: &str, uid: u32) -> Result<zbus::blocking::Connection> {
     let ctx = |e: zbus::Error| Error::internal(format!("polkit: {e}"));
-    zbus::blocking::connection::Builder::address(address)
+    let conn = zbus::blocking::connection::Builder::address(address)
         .map_err(ctx)?
         .serve_at(AUTHORITY_PATH, Authority { uid })
         .map_err(ctx)?
-        .name(NAME)
-        .map_err(ctx)?
-        // Never take the name from a real polkitd, and never let one take ours.
-        .replace_existing_names(false)
-        .allow_name_replacements(false)
         .build()
-        .map_err(|e| match e {
-            zbus::Error::NameTaken => Error::new(
-                crate::error::ErrorKind::Locked,
-                format!("{NAME} is already owned"),
-            ),
-            e => ctx(e),
-        })
+        .map_err(ctx)?;
+    crate::dbus_properties::cover::<Authority, _>(&conn.object_server(), AUTHORITY_PATH)
+        .map_err(ctx)?;
+    // Never take the name from a real polkitd, and never let one take ours.
+    use zbus::fdo::RequestNameFlags as F;
+    match conn.request_name_with_flags(NAME, F::DoNotQueue.into()) {
+        Ok(fdo::RequestNameReply::PrimaryOwner) => Ok(conn),
+        Ok(_) | Err(zbus::Error::NameTaken) => Err(Error::new(
+            crate::error::ErrorKind::Locked,
+            format!("{NAME} is already owned"),
+        )),
+        Err(e) => Err(ctx(e)),
+    }
 }
 
 /// `droidc polkit`: serve on `$DBUS_SYSTEM_BUS_ADDRESS` until killed.
@@ -358,6 +359,8 @@ mod tests {
             .0
         );
         assert!(!check(&c, ("no-such-kind", HashMap::new())).0);
+        let all = crate::dbus_properties::get_all(&c, NAME, AUTHORITY_PATH);
+        assert!(all.contains_key("BackendName"), "{all:?}");
         let _ = bus.kill();
         let _ = bus.wait();
     }

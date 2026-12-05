@@ -109,8 +109,16 @@ would be one more thing to keep in step with systemd.
 ### `org.freedesktop.login1` (system instance)
 
 `droidc login1` already serves one seat, one session and one user (`login1.rs`). It moves into the
-manager or stays a separate unit; either way it gains what #49 lists (`ListSessionsEx`, `GetAll` with an
-empty interface) and starts `user@UID.service` for the session's user, as logind does.
+manager or stays a separate unit; either way it gains what #49 lists (`ListSessionsEx`) and starts
+`user@UID.service` for the session's user, as logind does.
+
+sd-bus clients (`systemctl`, `loginctl`, `hostnamectl` and the other `*ctl` tools) read properties
+with `org.freedesktop.DBus.Properties.GetAll("")`, which the D-Bus specification defines as "every
+interface". zbus's own `Properties` rejects the empty name, so every stand-in covers its objects
+with `dbus_properties::cover` (or serves later ones through `dbus_properties::at`) before claiming its
+name; that replaces `Properties` with one that merges the object's interfaces for an empty name and
+answers a named one as zbus does (#233). The
+`systemd1` objects must be served the same way.
 
 ### Which target, and how droidc adjusts it
 

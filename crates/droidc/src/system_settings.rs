@@ -19,9 +19,8 @@
 //!   keyboard in `/etc/vconsole.conf` (its `KEYMAP` and `XKB*` keys, else
 //!   `/etc/X11/xorg.conf.d/00-keyboard.conf`); setters write `locale.conf` and `vconsole.conf`.
 //!
-//! GNOME Settings and `hostnamectl --json` read these. Plain `hostnamectl`, `timedatectl` and
-//! `localectl` still stop at `Properties.GetAll` with an empty interface name, which zbus refuses, as
-//! with `loginctl` and the logind stand-in (droidc#49).
+//! GNOME Settings, `hostnamectl`, `timedatectl` and `localectl` read these. The sd-bus tools ask for
+//! `Properties.GetAll` with an empty interface name, which [`crate::dbus_properties`] answers.
 //!
 //! Each name is claimed on its own: one a real daemon already owns is left to it. There is no polkit
 //! check, as everything on this bus is the container's one user.
@@ -1022,6 +1021,12 @@ pub fn serve(
         .map_err(ctx)?
         .build()
         .map_err(ctx)?;
+    let os = conn.object_server();
+    use crate::dbus_properties::cover;
+    cover::<Hostname, _>(&os, HOSTNAME1_PATH).map_err(ctx)?;
+    cover::<Timedate, _>(&os, TIMEDATE1_PATH).map_err(ctx)?;
+    cover::<Locale, _>(&os, LOCALE1_PATH).map_err(ctx)?;
+    drop(os);
     use zbus::fdo::RequestNameFlags as F;
     let mut got = Vec::new();
     for name in [HOSTNAME1, TIMEDATE1, LOCALE1] {
@@ -1255,11 +1260,19 @@ mod tests {
             ),
         )
         .unwrap();
-        let mut bus = std::process::Command::new("dbus-daemon")
+        // Stopped however the test ends, so a failed assertion doesn't leave it running.
+        struct Bus(std::process::Child);
+        impl Drop for Bus {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let _bus = Bus(std::process::Command::new("dbus-daemon")
             .arg(format!("--config-file={}", conf.display()))
             .arg("--nofork")
             .spawn()
-            .unwrap();
+            .unwrap());
         let address = format!("unix:path={}", sock.display());
         for _ in 0..100 {
             if sock.exists() {
@@ -1299,6 +1312,72 @@ mod tests {
             get(LOCALE1, LOCALE1_PATH, "Locale"),
             "as 1 \"LANG=en_US.UTF-8\""
         );
+        // sd-bus clients read every property at once, with an empty interface name.
+        let get_all = |name: &str, path: &str| {
+            let (ok, out) = busctl(&[
+                "call",
+                name,
+                path,
+                "org.freedesktop.DBus.Properties",
+                "GetAll",
+                "s",
+                "",
+            ]);
+            assert!(ok, "GetAll(\"\") on {name}");
+            out
+        };
+        assert!(get_all(HOSTNAME1, HOSTNAME1_PATH).contains("\"StaticHostname\" s \"tab\""));
+        assert!(get_all(TIMEDATE1, TIMEDATE1_PATH).contains("\"Timezone\" s \"America/Denver\""));
+        assert!(get_all(LOCALE1, LOCALE1_PATH).contains("\"LANG=en_US.UTF-8\""));
+        // And the tools themselves, where the image has them.
+        let tool = |cmd: &str, args: &[&str]| {
+            let o = std::process::Command::new(cmd)
+                .args(args)
+                .env("DBUS_SYSTEM_BUS_ADDRESS", &address)
+                .env("SYSTEMD_COLORS", "0")
+                .output()
+                .ok()?;
+            let out = String::from_utf8_lossy(&o.stdout).into_owned();
+            assert!(
+                o.status.success(),
+                "{cmd} {args:?}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            Some(out)
+        };
+        // `hostnamectl status` also reads the manager's `Virtualization` and `Architecture`.
+        struct Systemd;
+        #[zbus::interface(name = "org.freedesktop.systemd1.Manager")]
+        impl Systemd {
+            #[zbus(property)]
+            fn virtualization(&self) -> &str {
+                ""
+            }
+            #[zbus(property)]
+            fn architecture(&self) -> &str {
+                "arm64"
+            }
+        }
+        let systemd = zbus::blocking::connection::Builder::address(address.as_str())
+            .unwrap()
+            .build()
+            .unwrap();
+        crate::dbus_properties::at(
+            &systemd.object_server(),
+            "/org/freedesktop/systemd1",
+            Systemd,
+        )
+        .unwrap();
+        systemd.request_name("org.freedesktop.systemd1").unwrap();
+        if let Some(out) = tool("hostnamectl", &["status"]) {
+            assert!(out.contains("Static hostname: tab"), "{out}");
+        }
+        if let Some(out) = tool("timedatectl", &["show"]) {
+            assert!(out.contains("Timezone=America/Denver"), "{out}");
+        }
+        if let Some(out) = tool("localectl", &["status"]) {
+            assert!(out.contains("LANG=en_US.UTF-8"), "{out}");
+        }
         let (ok, _) = busctl(&[
             "call",
             HOSTNAME1,
@@ -1341,7 +1420,5 @@ mod tests {
             fs::read_to_string(root.join("etc/locale.conf")).unwrap(),
             "LANG=de_DE.UTF-8\n"
         );
-        let _ = bus.kill();
-        let _ = bus.wait();
     }
 }
