@@ -47,6 +47,10 @@ re-parented orphans was false under proot). Now:
 | cgroup accounting helper | `cgroups.rs` |
 | Probes under bwrap and proot | `tests/systemd-probe.sh` + two report-only `measure-bluefin` steps (not yet run) |
 
+For a pass/fail check in an active shim-backed guest session, run
+`sh tests/systemd-probe.sh --check-oneshots`. This runs 20 immediate-exit oneshots
+with a five-second deadline per unit.
+
 `droidc-graphical-session.target` pulls in both `graphical-session-pre.target` and
 `graphical-session.target`. Systemd orders the pre-target first, so enabled setup units such as
 `xdg-user-dirs.service` can initialize the XDG folder mappings before graphical session services start.

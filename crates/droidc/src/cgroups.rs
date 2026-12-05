@@ -48,9 +48,9 @@ pub struct Cgroups {
     invocations: HashMap<String, PathBuf>,
     /// Last `populated` value written per directory.
     populated: HashMap<PathBuf, bool>,
-    /// Directories that have held a process, so a fresh one is not reported empty before its first
-    /// process is attached (the kernel only fires an event on a change).
-    ever_populated: HashSet<PathBuf>,
+    /// Directories where an attachment was observed, even if the PID was already gone. A fresh
+    /// directory must not get an empty notification before its first attachment.
+    seen_attachment: HashSet<PathBuf>,
     /// Directories that looked empty on the previous tick: a process forked just now may not be
     /// attributed yet, so emptiness has to last two ticks.
     looked_empty: HashSet<PathBuf>,
@@ -113,6 +113,10 @@ fn cgroup_dirs(root: &Path) -> Vec<PathBuf> {
     out
 }
 
+fn listed_pids(text: &str) -> impl Iterator<Item = i32> + '_ {
+    text.split_whitespace().filter_map(|t| t.parse().ok())
+}
+
 impl Cgroups {
     pub fn new(root: impl Into<PathBuf>, scope: Scope) -> Cgroups {
         Cgroups {
@@ -122,7 +126,7 @@ impl Cgroups {
             seen: HashMap::new(),
             invocations: HashMap::new(),
             populated: HashMap::new(),
-            ever_populated: HashSet::new(),
+            seen_attachment: HashSet::new(),
             looked_empty: HashSet::new(),
             env_ids: HashMap::new(),
         }
@@ -151,12 +155,16 @@ impl Cgroups {
     }
 
     fn tick_inner(&mut self) {
+        let dirs = cgroup_dirs(&self.root);
+        self.claim_written_pids(&dirs);
+        // Sample /proc after reading the attachments: a live PID written during a
+        // poll must not be discarded just because it missed an earlier snapshot.
         let procs: HashMap<i32, Proc> = all_pids()
             .into_iter()
             .filter_map(|p| read_proc(p).map(|i| (p, i)))
             .collect();
-        let dirs = cgroup_dirs(&self.root);
-        self.claim_written_pids(&dirs, &procs);
+        self.owner
+            .retain(|p, _| procs.get(p).is_some_and(|i| i.live));
         self.kill_requested(&dirs);
         let members = self.assign(&procs);
         self.write_procs(&dirs, &members);
@@ -183,29 +191,34 @@ impl Cgroups {
     }
 
     /// pids newly appended to some `cgroup.procs` move into that directory.
-    fn claim_written_pids(&mut self, dirs: &[PathBuf], procs: &HashMap<i32, Proc>) {
+    fn claim_written_pids(&mut self, dirs: &[PathBuf]) {
         for d in dirs {
             let Ok(text) = fs::read_to_string(d.join("cgroup.procs")) else {
                 continue;
             };
-            let now: HashSet<i32> = text
-                .split_whitespace()
-                .filter_map(|t| t.parse().ok())
-                .collect();
+            let now: HashSet<i32> = listed_pids(&text).collect();
             let seen = self.seen.entry(d.clone()).or_default();
-            for &pid in now.difference(&seen.clone()) {
-                let known = procs.contains_key(&pid);
+            let mut attached = false;
+            for &pid in now.difference(seen) {
+                attached = true;
                 if std::env::var_os("DROIDC_CG_DEBUG").is_some() {
-                    eprintln!("cg: {} lists pid {pid} (in /proc: {known})", d.display());
+                    eprintln!("cg: {} lists pid {pid}", d.display());
                 }
-                if known {
-                    self.owner.insert(pid, d.clone());
-                }
+                self.owner.insert(pid, d.clone());
             }
             *seen = now;
+            if attached {
+                for dir in d.ancestors().take_while(|p| *p != self.root) {
+                    // Even an already-dead attachment arms empty notifications. A unit
+                    // recreated between polls may also have reset its events file to 1.
+                    self.seen_attachment.insert(dir.to_path_buf());
+                    if self.populated.get(dir) == Some(&false) {
+                        self.populated.remove(dir);
+                    }
+                }
+            }
         }
-        self.owner
-            .retain(|p, _| procs.get(p).is_some_and(|i| i.live));
+        self.seen.retain(|d, _| dirs.contains(d));
     }
 
     fn kill_requested(&mut self, dirs: &[PathBuf]) {
@@ -286,7 +299,13 @@ impl Cgroups {
             mine.sort_unstable();
             let body: String = mine.iter().map(|p| format!("{p}\n")).collect();
             let path = d.join("cgroup.procs");
-            if !path.exists() || fs::read_to_string(&path).is_ok_and(|c| c == body) {
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            // Don't erase an append made after claim_written_pids read this file.
+            if text == body
+                || listed_pids(&text).any(|p| self.seen.get(d).is_none_or(|s| !s.contains(&p)))
+            {
                 continue;
             }
             let tmp = d.join(".cgroup.procs.new");
@@ -304,10 +323,10 @@ impl Cgroups {
             }
             let mut populated = members.values().any(|m| m.starts_with(d));
             if populated {
-                self.ever_populated.insert(d.clone());
+                self.seen_attachment.insert(d.clone());
                 self.looked_empty.remove(d);
-            } else if !self.ever_populated.contains(d) {
-                continue; // never held a process yet: nothing to report
+            } else if !self.seen_attachment.contains(d) {
+                continue; // nothing has attached yet
             } else if self.populated.get(d) != Some(&false) {
                 // newly empty: believe it only once it stayed empty for a whole tick
                 if self.looked_empty.contains(d) {
@@ -342,7 +361,7 @@ impl Cgroups {
             self.looked_empty.remove(&d);
         }
         self.populated.retain(|d, _| dirs.contains(d));
-        self.ever_populated.retain(|d| dirs.contains(d));
+        self.seen_attachment.retain(|d| dirs.contains(d));
         self.looked_empty.retain(|d| dirs.contains(d));
     }
 }
@@ -411,6 +430,37 @@ mod tests {
         cg.tick();
         assert!(populated(&a));
         reap(c);
+    }
+
+    #[test]
+    fn a_process_that_exits_between_polls_still_empties_its_cgroup() {
+        let _lock = crate::supervise::CHILD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let r = tempfile::tempdir().unwrap();
+        let slice = cgroup(r.path(), "app.slice");
+        let mut cg = Cgroups::new(r.path(), Scope::Any);
+        for _ in 0..3 {
+            let unit = cgroup(&slice, "quick.service");
+            let dirs = cgroup_dirs(r.path());
+            cg.claim_written_pids(&dirs);
+            let mut c = Command::new("true").spawn().unwrap();
+            append(&unit, c.id());
+            assert!(c.wait().unwrap().success());
+
+            cg.write_procs(&dirs, &HashMap::new());
+            assert_eq!(
+                fs::read_to_string(unit.join("cgroup.procs")).unwrap(),
+                format!("{}\n", c.id()),
+                "cleanup must leave the new PID for the next poll"
+            );
+            cg.tick();
+            assert_eq!(fs::read_to_string(unit.join("cgroup.procs")).unwrap(), "");
+            cg.tick();
+            assert!(!populated(&unit), "exited PID left unit populated");
+            assert!(!populated(&slice), "exited PID left slice populated");
+            fs::remove_dir_all(&unit).unwrap();
+        }
     }
 
     #[test]
