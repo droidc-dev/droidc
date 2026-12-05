@@ -80,7 +80,7 @@ pub fn exec_with_env(args: &[String]) -> Result<i32> {
     let (mut vars, command) = parse_env_exec(args)?;
     if ifshim
         && std::env::var_os("DROIDC_IFSHIM").is_none_or(|v| !v.is_empty())
-        && std::path::Path::new(crate::supervise::DEFAULT_IFSHIM).is_file()
+        && std::fs::File::open(crate::supervise::DEFAULT_IFSHIM).is_ok()
         && crate::supervise::runs_on_glibc(std::path::Path::new("/bin/sh"))
     {
         vars.push(("LD_PRELOAD".into(), crate::supervise::DEFAULT_IFSHIM.into()));
