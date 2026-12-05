@@ -175,6 +175,39 @@ pub fn checked_path(dir: &Path, path: &str) -> Option<PathBuf> {
     Some(dir.join(name))
 }
 
+fn prepare_pick(dir: &Path, mode: Mode, paths: &[PathBuf]) -> rustix::io::Result<()> {
+    use rustix::fs::{fstat, open, openat, statat, AtFlags, FileType, OFlags};
+    let dir = open(
+        dir,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?;
+    for path in paths {
+        let name = path.file_name().ok_or(rustix::io::Errno::INVAL)?;
+        let meta = match mode {
+            Mode::Open => statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?,
+            Mode::Save => {
+                // Selkie can leave the placeholder to us. Never follow a link or block on a FIFO.
+                let file = openat(
+                    &dir,
+                    name,
+                    OFlags::CREATE
+                        | OFlags::WRONLY
+                        | OFlags::NOFOLLOW
+                        | OFlags::NONBLOCK
+                        | OFlags::CLOEXEC,
+                    rustix::fs::Mode::from_raw_mode(0o666),
+                )?;
+                fstat(&file)?
+            }
+        };
+        if FileType::from_raw_mode(meta.st_mode) != FileType::RegularFile {
+            return Err(rustix::io::Errno::INVAL);
+        }
+    }
+    Ok(())
+}
+
 /// Watches saved files and reports each finished write.
 struct Saves {
     fd: rustix::fd::OwnedFd,
@@ -427,20 +460,12 @@ impl Chooser {
             eprintln!("host-link: warn: file chooser: the host answered with no file");
             return (RESPONSE_OTHER, HashMap::new());
         }
-        for p in &paths {
-            let ok = match mode {
-                Mode::Open => p.is_file(),
-                // The host may leave creating it to us.
-                Mode::Save => std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(p)
-                    .is_ok(),
-            };
-            if !ok {
-                eprintln!("host-link: warn: file chooser: {} isn't there", p.display());
-                return (RESPONSE_OTHER, HashMap::new());
-            }
+        if let Err(e) = prepare_pick(dir, mode, &paths) {
+            eprintln!(
+                "host-link: warn: file chooser: invalid pick in {}: {e}",
+                dir.display()
+            );
+            return (RESPONSE_OTHER, HashMap::new());
         }
         if mode == Mode::Save {
             match &self.saves {
@@ -577,8 +602,14 @@ pub fn portal_file() -> String {
 /// `portals.conf` with the FileChooser set to droidc, unless the user already chose one. Returns
 /// `None` when nothing changes.
 pub fn add_preference(conf: &str) -> Option<String> {
+    chooser_preference(conf, false)
+}
+
+fn chooser_preference(conf: &str, legacy: bool) -> Option<String> {
     let key = INTERFACE;
     let mut lines: Vec<String> = conf.lines().map(str::to_string).collect();
+    // Old frontends can choose any matching backend in a list, not necessarily the first.
+    let preference = if legacy { "droidc;" } else { PREFERENCE };
     let mut section = String::new();
     let mut preferred_at = None;
     let mut preferred_end = lines.len();
@@ -597,12 +628,17 @@ pub fn add_preference(conf: &str) -> Option<String> {
         if section == "[preferred]" {
             if let Some((k, _)) = t.split_once('=') {
                 if k.trim() == key {
+                    // Replace our generated default only in the legacy runtime copy.
+                    if legacy && t == format!("{key}={PREFERENCE}") {
+                        lines[i] = format!("{key}={preference}");
+                        return Some(format!("{}\n", lines.join("\n")));
+                    }
                     return None;
                 }
             }
         }
     }
-    let line = format!("{key}={PREFERENCE}");
+    let line = format!("{key}={preference}");
     match preferred_at {
         Some(_) => {
             let mut at = preferred_end;
@@ -823,7 +859,7 @@ pub fn install_legacy_dir(
     let conf = effective_config(config_dirs, desktops)
         .and_then(|p| std::fs::read_to_string(p).ok())
         .unwrap_or_default();
-    let conf = add_preference(&conf).unwrap_or(conf);
+    let conf = chooser_preference(&conf, true).unwrap_or(conf);
     changed |= write_if_changed(&dir.join("portals.conf"), &conf)?;
     // What the image no longer ships, and anything else in the directory, goes.
     for e in std::fs::read_dir(&dir).map_err(storage(&dir))?.flatten() {
@@ -996,7 +1032,10 @@ mod tests {
             .unwrap()
             .contains(BUS_NAME));
         let conf = std::fs::read_to_string(dir.join("portals.conf")).unwrap();
-        assert!(conf.contains("default=gnome;gtk;") && conf.contains("FileChooser=droidc;"));
+        assert_eq!(
+            conf,
+            "[preferred]\ndefault=gnome;gtk;\norg.freedesktop.impl.portal.FileChooser=droidc;\n"
+        );
         let unit = std::fs::read_to_string(runtime.join(LEGACY_DROPIN)).unwrap();
         assert_eq!(
             unit,
@@ -1012,6 +1051,17 @@ mod tests {
 
         // The user's own file wins, and their FileChooser stays; a portal the image dropped goes.
         std::fs::create_dir_all(&user).unwrap();
+        let generated = add_preference("").unwrap();
+        std::fs::write(user.join("portals.conf"), &generated).unwrap();
+        assert!(install_legacy_dir(&runtime, &dirs, &system, "GNOME", true).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("portals.conf")).unwrap(),
+            "[preferred]\norg.freedesktop.impl.portal.FileChooser=droidc;\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(user.join("portals.conf")).unwrap(),
+            generated
+        );
         std::fs::write(
             user.join("portals.conf"),
             "[preferred]\norg.freedesktop.impl.portal.FileChooser=gtk;\n",

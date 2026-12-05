@@ -522,6 +522,31 @@ fn open_and_save_dialogs_go_to_androids_picker() {
     ));
     assert_eq!(call.join().unwrap().0, 2);
 
+    // A path in the request directory must name a regular staged file, not a link.
+    let outside = dir.path().join("outside.txt");
+    std::fs::write(&outside, "outside the picker").unwrap();
+    for (method, handle) in [
+        (
+            "OpenFile",
+            "/org/freedesktop/portal/desktop/request/1_1/link_open",
+        ),
+        (
+            "SaveFile",
+            "/org/freedesktop/portal/desktop/request/1_1/link_save",
+        ),
+    ] {
+        let call = call_chooser(&bus.address, method, handle, Default::default());
+        let req = next_of(&mut out, "file-chooser");
+        let target = std::path::Path::new(req["dir"].as_str().unwrap()).join("link.txt");
+        std::os::unix::fs::symlink(&outside, &target).unwrap();
+        answer(format!(
+            r#"{{"kind":"file-chooser-result","id":{},"files":[{:?}]}}"#,
+            req["id"],
+            target.to_str().unwrap()
+        ));
+        assert_eq!(call.join().unwrap().0, 2, "{method}");
+    }
+
     // Cancelled on Android.
     let call = call_chooser(
         &bus.address,
@@ -715,6 +740,22 @@ fn flatpak_apps_get_picks_through_the_document_store() {
     assert!(refused.is_err());
     assert!(dir.path().join("mine.txt").is_file());
 
+    // Named registration must not create files outside the picker.
+    let outside = std::fs::File::open(dir.path()).unwrap();
+    let refused: zbus::Result<(String, std::collections::HashMap<String, OwnedValue>)> = documents
+        .call(
+            "AddNamedFull",
+            &(
+                Fd::from(outside.as_fd()),
+                b"not-a-pick.txt\0".to_vec(),
+                0u32,
+                "org.example.App",
+                vec!["read", "write"],
+            ),
+        );
+    assert!(refused.is_err());
+    assert!(!dir.path().join("not-a-pick.txt").exists());
+
     // A save: the app writes inside its sandbox, and the host still hears about it.
     let mut opts = std::collections::HashMap::new();
     opts.insert("current_name", Value::from("out.txt"));
@@ -733,18 +774,22 @@ fn flatpak_apps_get_picks_through_the_document_store() {
     ));
     assert_eq!(saved.join().unwrap().0, 0);
     let parent = std::fs::File::open(&save_dir).unwrap();
-    let (doc, _): (String, std::collections::HashMap<String, OwnedValue>) = documents
-        .call(
-            "AddNamedFull",
-            &(
-                Fd::from(parent.as_fd()),
-                b"out.txt\0".to_vec(),
-                0u32,
-                "org.example.App",
-                vec!["read", "write"],
-            ),
-        )
-        .unwrap();
+    let register_save = || -> (String, std::collections::HashMap<String, OwnedValue>) {
+        documents
+            .call(
+                "AddNamedFull",
+                &(
+                    Fd::from(parent.as_fd()),
+                    b"out.txt\0".to_vec(),
+                    7u32, // REUSE_EXISTING | PERSISTENT | AS_NEEDED_BY_APP
+                    "org.example.App",
+                    vec!["read", "write"],
+                ),
+            )
+            .unwrap()
+    };
+    let (doc, _) = register_save();
+    assert_eq!(register_save().0, doc);
     std::fs::write(
         app_view.join(&doc).join("out.txt"),
         "written in the sandbox",
@@ -756,6 +801,16 @@ fn flatpak_apps_get_picks_through_the_document_store() {
     assert_eq!(
         std::fs::read_to_string(save_dir.join("out.txt")).unwrap(),
         "written in the sandbox"
+    );
+    // Editors can save by atomically replacing the file, rather than writing it in place.
+    let temp = app_view.join(&doc).join("out.txt.tmp");
+    std::fs::write(&temp, "atomically replaced").unwrap();
+    std::fs::rename(temp, app_view.join(&doc).join("out.txt")).unwrap();
+    let line = next_of(&mut out, "file-saved");
+    assert_eq!(line["id"], save_id.as_str());
+    assert_eq!(
+        std::fs::read_to_string(save_dir.join("out.txt")).unwrap(),
+        "atomically replaced"
     );
     drop(link.stdin.take());
     let _ = link.wait();
