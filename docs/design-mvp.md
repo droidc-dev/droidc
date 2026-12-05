@@ -71,7 +71,7 @@ GC is per container for deployments, but blob GC keeps every blob that any conta
 or `previous` deployment needs. `container rm NAME` deletes `containers/NAME/` and then GCs the
 blobs nothing else uses. `container rm default` deletes only the default container's own entries at the
 top of the root (deployments, `current`, `previous`, `staging/`, `var/`, `home/`, `cgroup/`,
-`session.json`); the blobs, policy and other containers stay.
+`phoc/`, `fontconfig/`, `session.json`); the blobs, policy and other containers stay.
 
 `shell-spec` for a named container binds that container's `var/`, `home/` and `cgroup/`, still binds
 the whole root at `/run/droidc/root`, and sets `DROIDC_CONTAINER` beside `DROIDC_ROOT`, so `droidc`
@@ -513,8 +513,13 @@ tmpfs mounted `0755`).
 gnome-shell 50 aborts without a connection), the `services`, then by renderer:
 
 - `wayland`: `exec` with `WAYLAND_DISPLAY` = the host socket. For Phosh, droidc also defaults
-  `WLR_BACKENDS` to `wayland` if it is unset, so phoc nests instead of trying DRM. A command given
-  after `--` runs as an extra client.
+  `WLR_BACKENDS` to `wayland` if it is unset, so phoc nests instead of trying DRM. When a nested
+  Phosh session is available, `shell-spec` prepares a container-owned `phoc/phoc.ini` and binds it
+  over `/etc/phosh/phoc.ini`; `supervise` copies the image's `/etc/phosh/phoc.ini` (else
+  `/usr/share/phosh/phoc.ini`, else empty), setting `[output:WL-1]`'s `scale` to the session scale
+  and removing its `mode` before starting Phosh. The bound file is updated in place. Chroot skips
+  the bind with a warning if the destination file is absent, to avoid creating it in the deployment;
+  proot can bind a missing destination. A command given after `--` runs as an extra client.
 - `screencast`: `exec` with `WAYLAND_DISPLAY` unset, then `droidc bridge --width W --height H` (or the
   command given after `--`). The bridge waits for the ScreenCast service, records a monitor with a
   linked RemoteDesktop session: the compositor's first monitor (`Meta-0` from `--virtual-monitor

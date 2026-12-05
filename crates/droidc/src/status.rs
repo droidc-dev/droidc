@@ -1,5 +1,6 @@
-//! `status` and `shell-spec` work inside the guest with `DROIDC_ROOT` pointing at the bound root
-//! and `DROIDC_CONTAINER` naming the container: they only follow relative deployment symlinks.
+//! `status` and `shell-spec` work inside the guest with `DROIDC_ROOT` pointing at the bound root and
+//! `DROIDC_CONTAINER` naming the container: they only follow the relative `current`/`previous`
+//! symlinks. `shell-spec` also prepares runtime files needed by the launcher.
 
 use crate::error::{Context, Error, Result};
 use crate::layout::Root;
@@ -263,6 +264,21 @@ pub(crate) fn shell_spec_with_fonts(
         bind(format!("{c}/home"), "/home"),
         bind(r.clone(), "/run/droidc/root"),
     ];
+    let mut phoc_warning = None;
+    if catalog.sessions.iter().any(|entry| entry.nested_phosh()) {
+        let guest = crate::apps::GuestFs::for_root(root)?;
+        let target = guest.host(Path::new(crate::phoc::TARGET));
+        if launcher == Launcher::Chroot && !target.is_some_and(|p| p.is_file()) {
+            phoc_warning = Some(
+                "nested Phosh config bind skipped: /etc/phosh/phoc.ini is missing in the deployment"
+                    .to_string(),
+            );
+        } else {
+            let file = crate::phoc::prepare(root, &guest)?;
+            let file = std::path::absolute(file).context("absolute Phosh config path")?;
+            binds.push(bind(file.display().to_string(), crate::phoc::TARGET));
+        }
+    }
     // The guest droidc lives at a host path only the launcher knows (Selkie's libdroidc-guest.so), so
     // the shims are listed for it to bind rather than bound here.
     let shims = match launcher {
@@ -281,6 +297,7 @@ pub(crate) fn shell_spec_with_fonts(
         },
         Launcher::Chroot => {
             let mut warnings = Vec::new();
+            warnings.extend(phoc_warning);
             if link2symlink {
                 // The chains are absolute symlinks to `<canonical root>/...` on the host. Binding
                 // the root at that same path inside the guest makes them resolve without proot

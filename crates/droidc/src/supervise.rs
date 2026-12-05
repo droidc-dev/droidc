@@ -1312,6 +1312,12 @@ pub fn supervise_with(cmd: &[String], opts: &Opts) -> Result<i32> {
     if spec.is_none() && cmd.is_empty() {
         return Err(Error::invalid("supervise needs a command after --"));
     }
+    if entry.as_ref().is_some_and(session::Entry::nested_phosh) {
+        let so = opts.session.as_ref().expect("session entry");
+        if let Err(e) = crate::phoc::set_scale(&so.root, so.params.scale) {
+            eprintln!("warn: could not configure nested Phosh output: {e}");
+        }
+    }
     if spec
         .as_ref()
         .is_some_and(|s| s.renderer == Renderer::Screencast)
@@ -3119,12 +3125,40 @@ mod tests {
             9
         );
 
+        let session_root = crate::layout::Root::new(d.path());
+        let deployment = session_root.deployment("aaaa");
+        let image_config = deployment.join("rootfs/etc/phosh/phoc.ini");
+        fs::create_dir_all(image_config.parent().unwrap()).unwrap();
+        fs::write(&image_config, "[output:WL-1]\nmode=360x720\n").unwrap();
+        let record = crate::record::Deployment {
+            id: "aaaa".into(),
+            image_ref: "test".into(),
+            manifest_digest: "sha256:test".into(),
+            index_digest: None,
+            config_digest: "sha256:test".into(),
+            platform: "linux/amd64".into(),
+            created: None,
+            deployed_at: String::new(),
+            session_label: None,
+            labels: Default::default(),
+            signature: crate::record::SignatureInfo::none(),
+            insecure: true,
+            stats: Default::default(),
+            ownership: None,
+        };
+        crate::deploy::write_record(&deployment.join("deployment.json"), &record).unwrap();
+        session_root.set_link("current", "aaaa").unwrap();
         let wlr = script(
             d.path(),
             "wlr",
-            &format!("printf '%s' \"${{WLR_BACKENDS-unset}}\" > {}", o("wlr.out")),
+            &format!(
+                "printf '%s' \"${{WLR_BACKENDS-unset}}\" > {}; cat {} > {}",
+                o("wlr.out"),
+                o("phoc/phoc.ini"),
+                o("phoc.out")
+            ),
         );
-        let phosh_opts = session_opts(
+        let mut phosh_opts = session_opts(
             d.path(),
             SessionSpec {
                 name: Some("Phosh".into()),
@@ -3133,10 +3167,20 @@ mod tests {
                 ..spec.clone()
             },
         );
+        phosh_opts.session.as_mut().unwrap().params.scale = 1.5;
+        crate::status::shell_spec(&session_root, crate::status::Launcher::Proot).unwrap();
         let saved_wlr = std::env::var_os("WLR_BACKENDS");
         std::env::remove_var("WLR_BACKENDS");
         assert_eq!(supervise_with(&[], &phosh_opts).unwrap(), 0);
         assert_eq!(fs::read_to_string(o("wlr.out")).unwrap(), "wayland");
+        assert_eq!(
+            fs::read_to_string(o("phoc.out")).unwrap(),
+            "[output:WL-1]\nscale = 1.5\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&image_config).unwrap(),
+            "[output:WL-1]\nmode=360x720\n"
+        );
         std::env::set_var("WLR_BACKENDS", "headless");
         assert_eq!(supervise_with(&[], &phosh_opts).unwrap(), 0);
         assert_eq!(fs::read_to_string(o("wlr.out")).unwrap(), "headless");
