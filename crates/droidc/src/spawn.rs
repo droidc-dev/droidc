@@ -1801,7 +1801,10 @@ mod tests {
             argv: vec![
                 "/bin/sh".into(),
                 "-c".into(),
-                "for f in /proc/$$/fd/*; do readlink \"$f\"; done".into(),
+                // The glob lists the descriptor the shell read the directory with, closed by now:
+                // a link that fails is only fine when it has vanished.
+                "s=0; for f in /proc/$$/fd/*; do readlink \"$f\" || [ ! -e \"$f\" ] || s=1; done; exit $s"
+                    .into(),
             ],
             cwd: "/tmp".into(),
             env: BTreeMap::new(),
@@ -1817,6 +1820,10 @@ mod tests {
         .unwrap();
         assert_eq!(finished(&stream)["status"], 0);
         let held = std::fs::read_to_string(out.path()).unwrap();
+        assert!(
+            held.lines().any(|l| std::path::Path::new(l) == out.path()),
+            "the command listed its own stdout: {held}"
+        );
         // The sockets bound to the name (the listener and its connections), by inode.
         let bound: Vec<String> = std::fs::read_to_string("/proc/net/unix")
             .unwrap()
