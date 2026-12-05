@@ -909,6 +909,7 @@ fn default_container_entries(root: &Root) -> Vec<PathBuf> {
         root.home(),
         root.cgroup(),
         root.cdir.join("phoc"),
+        root.cdir.join("fontconfig"),
         crate::session::override_path(root),
     ]
 }
@@ -1399,6 +1400,40 @@ mod tests {
         assert_eq!(s["container"], "dev");
         assert_eq!(s["current"]["id"], "aaaa");
         assert!(crate::status::shell_spec(&root, Launcher::Proot).is_err());
+    }
+
+    #[test]
+    fn shell_spec_bridges_fonts_only_for_verified_current_deployment() {
+        let (d, root, ld) = setup();
+        let fonts = d.path().join("android-fonts");
+        fs::create_dir(&fonts).unwrap();
+        let mut r = do_install(&root, &ld, "aaaa", image("A", "x"), LinkKind::Copy);
+        let spec = |launcher| {
+            crate::status::shell_spec_with_fonts(&root, launcher, &fonts, None, false).unwrap()
+        };
+        assert_eq!(spec(Launcher::Proot).binds.len(), 3);
+        r.insecure = false;
+        r.signature.verified = true;
+        write_record(&root.deployment("aaaa").join("deployment.json"), &r).unwrap();
+        let verified = spec(Launcher::Proot);
+        assert_eq!(verified.binds.len(), 5);
+        assert!(verified.rootfs.ends_with("/deployments/aaaa/rootfs"));
+        assert_eq!(verified.binds[3].host, fonts.to_str().unwrap());
+        assert_eq!(verified.binds[3].guest, "/run/droidc/android-fonts");
+        assert!(verified.env["FONTCONFIG_FILE"].starts_with("/run/droidc/fontconfig-"));
+        assert!(verified.env["FONTCONFIG_FILE"].ends_with("/fonts.conf"));
+        assert!(!spec(Launcher::Chroot).env.contains_key("FONTCONFIG_FILE"));
+        r.insecure = true;
+        write_record(&root.deployment("aaaa").join("deployment.json"), &r).unwrap();
+        assert_eq!(spec(Launcher::Proot).binds.len(), 3);
+        assert!(!spec(Launcher::Proot).env.contains_key("FONTCONFIG_FILE"));
+        do_install(&root, &ld, "bbbb", image("B", "x"), LinkKind::Copy);
+        assert_eq!(root.current_id().as_deref(), Some("bbbb"));
+        assert_eq!(
+            fs::canonicalize(&verified.rootfs).unwrap(),
+            fs::canonicalize(root.deployment("aaaa").join("rootfs")).unwrap()
+        );
+        assert_eq!(spec(Launcher::Proot).binds.len(), 3);
     }
 
     #[test]

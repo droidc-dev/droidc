@@ -225,6 +225,23 @@ pub fn chroot_symlinks() -> Vec<Symlink> {
 }
 
 pub fn shell_spec(root: &Root, launcher: Launcher) -> Result<ShellSpec> {
+    let extra_font = std::env::var_os("DROIDC_ANDROID_FONT").map(std::path::PathBuf::from);
+    shell_spec_with_fonts(
+        root,
+        launcher,
+        Path::new("/system/fonts"),
+        extra_font.as_deref(),
+        rustix::process::geteuid().is_root(),
+    )
+}
+
+pub(crate) fn shell_spec_with_fonts(
+    root: &Root,
+    launcher: Launcher,
+    system_fonts: &Path,
+    extra_font: Option<&Path>,
+    real_root: bool,
+) -> Result<ShellSpec> {
     let root_path = root.path.as_path();
     let cur = root
         .current_id()
@@ -236,7 +253,7 @@ pub fn shell_spec(root: &Root, launcher: Launcher) -> Result<ShellSpec> {
     // This container's state directory, absolute like `r`.
     let c = abs.join(root.cdir.strip_prefix(&root.path).unwrap_or(Path::new("")));
     let c = c.display().to_string().trim_end_matches('/').to_string();
-    let rootfs = format!("{c}/current/rootfs");
+    let mut rootfs = format!("{c}/current/rootfs");
     let link2symlink = record.stats.link_strategy_used.contains("link2symlink");
     let bind = |host: String, guest: &str| Bind {
         host,
@@ -272,6 +289,7 @@ pub fn shell_spec(root: &Root, launcher: Launcher) -> Result<ShellSpec> {
             .collect(),
         Launcher::Chroot => Vec::new(),
     };
+    let launcher_kind = launcher;
     let launcher = match launcher {
         Launcher::Proot => LauncherSpec::Proot {
             requires_root: false,
@@ -303,7 +321,7 @@ pub fn shell_spec(root: &Root, launcher: Launcher) -> Result<ShellSpec> {
             }
         }
     };
-    let env = [
+    let mut env: BTreeMap<String, String> = [
         ("DROIDC_ROOT", "/run/droidc/root"),
         ("DROIDC_CONTAINER", root.container.as_str()),
         ("HOME", "/root"),
@@ -313,6 +331,22 @@ pub fn shell_spec(root: &Root, launcher: Launcher) -> Result<ShellSpec> {
     ]
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .into();
+    match crate::fonts::prepare(
+        &record,
+        launcher_kind,
+        system_fonts,
+        extra_font,
+        &Path::new(&c).join("fontconfig"),
+        real_root,
+    ) {
+        Ok(Some((font_binds, config))) => {
+            rootfs = format!("{c}/deployments/{cur}/rootfs");
+            binds.extend(font_binds);
+            env.insert("FONTCONFIG_FILE".into(), config);
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("warn: Android font bridge unavailable: {e}"),
+    }
     Ok(ShellSpec {
         rootfs,
         binds,

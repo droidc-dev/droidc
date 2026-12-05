@@ -30,6 +30,7 @@ pub mod error;
 pub mod etcmerge;
 pub mod events;
 pub mod file_chooser;
+mod fonts;
 pub mod fsutil;
 pub mod gsd;
 pub mod host_link;
