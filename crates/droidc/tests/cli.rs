@@ -41,7 +41,19 @@ fn apps_reports_and_filters_availability_using_image_path() {
     let program = rootfs.join("opt/bin/example");
     std::fs::write(&program, "binary").unwrap();
     std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    for (name, exec) in [("Present", "example"), ("Missing", "/absent")] {
+    for program in ["gnome-disks", "gcm-viewer", "ujust"] {
+        let path = rootfs.join("opt/bin").join(program);
+        std::fs::write(&path, "binary").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for (name, exec) in [
+        ("Present", "example"),
+        ("Missing", "/absent"),
+        ("Disks", "gnome-disks"),
+        ("Color", "/opt/bin/gcm-viewer"),
+        ("Update", "/opt/bin/ujust update"),
+        ("Other", "ujust other"),
+    ] {
         std::fs::write(
             rootfs.join(format!("usr/share/applications/{name}.desktop")),
             format!("[Desktop Entry]\nType=Application\nName={name}\nExec={exec}\n"),
@@ -64,16 +76,32 @@ fn apps_reports_and_filters_availability_using_image_path() {
         serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["data"].clone()
     };
     let all = run(&["apps"]);
-    assert_eq!(all["apps"].as_array().unwrap().len(), 2);
-    assert_eq!(all["apps"][0]["unavailable_reason"], "exec-not-found");
-    assert_eq!(all["apps"][1]["available"], true);
+    let apps = all["apps"].as_array().unwrap();
+    assert_eq!(apps.len(), 6);
+    let app = |name| apps.iter().find(|app| app["name"] == name).unwrap();
+    assert_eq!(app("Missing")["unavailable_reason"], "exec-not-found");
+    for (name, service) in [
+        ("Disks", "UDisks2"),
+        ("Color", "colord"),
+        ("Update", "bootc"),
+    ] {
+        assert_eq!(app(name)["available"], false);
+        assert_eq!(app(name)["unavailable_reason"], "service-missing");
+        assert_eq!(app(name)["unavailable_service"], service);
+    }
+    assert_eq!(app("Present")["available"], true);
     assert_eq!(
-        all["apps"][1]["unavailable_reason"],
+        app("Present")["unavailable_reason"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        app("Present")["unavailable_service"],
         serde_json::Value::Null
     );
     let filtered = run(&["apps", "--available"]);
-    assert_eq!(filtered["apps"].as_array().unwrap().len(), 1);
-    assert_eq!(filtered["apps"][0]["name"], "Present");
+    assert_eq!(filtered["apps"].as_array().unwrap().len(), 2);
+    assert_eq!(filtered["apps"][0]["name"], "Other");
+    assert_eq!(filtered["apps"][1]["name"], "Present");
     assert_eq!(filtered["hidden"], all["hidden"]);
 }
 
