@@ -24,6 +24,8 @@ pub const NAME: &str = "org.freedesktop.login1";
 const MANAGER_PATH: &str = "/org/freedesktop/login1";
 const SEAT: &str = "seat0";
 const SESSION_ID: &str = "1";
+const SESSION_CLASS: &str = "user";
+const SESSION_TTY: &str = "";
 
 /// Who the single session belongs to.
 #[derive(Debug, Clone)]
@@ -145,6 +147,20 @@ struct Manager {
     hints: SharedHints,
 }
 
+type SessionRow = (
+    String,
+    u32,
+    String,
+    String,
+    u32,
+    String,
+    String,
+    bool,
+    u64,
+    OwnedObjectPath,
+);
+type InhibitorRow = (String, String, String, String, u32, u32);
+
 #[zbus::interface(name = "org.freedesktop.login1.Manager")]
 impl Manager {
     fn get_session(&self, id: &str) -> fdo::Result<OwnedObjectPath> {
@@ -153,6 +169,7 @@ impl Manager {
             _ => Err(fdo::Error::Failed(format!("No session '{id}' known"))),
         }
     }
+    #[zbus(name = "GetSessionByPID")]
     fn get_session_by_pid(&self, _pid: u32) -> OwnedObjectPath {
         session_path()
     }
@@ -169,6 +186,7 @@ impl Manager {
             Err(fdo::Error::Failed(format!("No user '{uid}' known")))
         }
     }
+    #[zbus(name = "GetUserByPID")]
     fn get_user_by_pid(&self, _pid: u32) -> OwnedObjectPath {
         user_path(self.id.uid)
     }
@@ -182,11 +200,32 @@ impl Manager {
             session_path(),
         )]
     }
+    /// `a(sussussbto)`: legacy session fields, leader, class, TTY, idle and its monotonic timestamp,
+    /// then the object path.
+    fn list_sessions_ex(&self) -> Vec<SessionRow> {
+        let h = hints(&self.hints);
+        vec![(
+            SESSION_ID.into(),
+            self.id.uid,
+            self.id.user.clone(),
+            SEAT.into(),
+            self.id.leader,
+            SESSION_CLASS.into(),
+            SESSION_TTY.into(),
+            h.idle,
+            h.idle_since_monotonic,
+            session_path(),
+        )]
+    }
     fn list_seats(&self) -> Vec<(String, OwnedObjectPath)> {
         vec![(SEAT.into(), seat_path())]
     }
     fn list_users(&self) -> Vec<(u32, String, OwnedObjectPath)> {
         vec![(self.id.uid, self.id.user.clone(), user_path(self.id.uid))]
+    }
+    fn list_inhibitors(&self) -> Vec<InhibitorRow> {
+        // Inhibit hands out a compatibility fd but doesn't establish an active lock.
+        Vec::new()
     }
     /// An fd whose lifetime is the lock. Nothing here ever suspends or shuts down, so the lock is
     /// vacuous: hand out the read end of a pipe whose write end is already closed.
@@ -199,6 +238,30 @@ impl Manager {
     fn unlock_session(&self, _id: &str) {}
     fn lock_sessions(&self) {}
     fn unlock_sessions(&self) {}
+    fn terminate_session(&self, _id: &str) -> fdo::Result<()> {
+        Err(not_supported("TerminateSession"))
+    }
+    fn terminate_user(&self, _uid: u32) -> fdo::Result<()> {
+        Err(not_supported("TerminateUser"))
+    }
+    fn terminate_seat(&self, _id: &str) -> fdo::Result<()> {
+        Err(not_supported("TerminateSeat"))
+    }
+    fn kill_session(&self, _id: &str, _whom: &str, _signal: i32) -> fdo::Result<()> {
+        Err(not_supported("KillSession"))
+    }
+    fn kill_user(&self, _uid: u32, _signal: i32) -> fdo::Result<()> {
+        Err(not_supported("KillUser"))
+    }
+    fn set_user_linger(&self, _uid: u32, _enable: bool, _interactive: bool) -> fdo::Result<()> {
+        Err(not_supported("SetUserLinger"))
+    }
+    fn attach_device(&self, _seat: &str, _sysfs_path: &str, _interactive: bool) -> fdo::Result<()> {
+        Err(not_supported("AttachDevice"))
+    }
+    fn flush_devices(&self, _interactive: bool) -> fdo::Result<()> {
+        Err(not_supported("FlushDevices"))
+    }
     fn power_off(&self, _interactive: bool) -> fdo::Result<()> {
         Err(not_supported("PowerOff"))
     }
@@ -382,7 +445,7 @@ impl Session {
     }
     #[zbus(property)]
     fn class(&self) -> &'static str {
-        "user"
+        SESSION_CLASS
     }
     #[zbus(property)]
     fn active(&self) -> bool {
@@ -410,7 +473,7 @@ impl Session {
     }
     #[zbus(property, name = "TTY")]
     fn tty(&self) -> &'static str {
-        ""
+        SESSION_TTY
     }
 }
 
@@ -713,6 +776,10 @@ mod tests {
             eprintln!("skipping: no dbus-daemon");
             return;
         }
+        // supervise's tests reap any child (waitpid(-1)); keep our bus and clients ours to wait for.
+        let _lock = crate::supervise::CHILD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let d = tempfile::tempdir().unwrap();
         let sock = d.path().join("bus");
         let mut bus = Command::new("dbus-daemon")
@@ -747,6 +814,29 @@ mod tests {
             .unwrap();
         assert_eq!(s.as_str(), "/org/freedesktop/login1/session/_31");
         assert!(call(&c, MANAGER_PATH, m, "GetSession", &("nope",)).is_err());
+        for (method, expected) in [
+            ("GetSessionByPID", s.clone()),
+            ("GetUserByPID", user_path(1000)),
+        ] {
+            let result: OwnedObjectPath = call(&c, MANAGER_PATH, m, method, &(42u32,))
+                .unwrap()
+                .body()
+                .deserialize()
+                .unwrap();
+            assert_eq!(result, expected);
+        }
+        assert_unsupported(&c, "TerminateSession", &("1",));
+        assert_unsupported(&c, "TerminateUser", &(1000u32,));
+        assert_unsupported(&c, "TerminateSeat", &("seat0",));
+        assert_unsupported(&c, "KillSession", &("1", "all", 15i32));
+        assert_unsupported(&c, "KillUser", &(1000u32, 15i32));
+        assert_unsupported(&c, "SetUserLinger", &(1000u32, true, false));
+        assert_unsupported(
+            &c,
+            "AttachDevice",
+            &("seat0", "/sys/devices/example", false),
+        );
+        assert_unsupported(&c, "FlushDevices", &(false,));
         let (cs,): (String,) = call(&c, MANAGER_PATH, m, "CanSuspend", &())
             .unwrap()
             .body()
@@ -761,6 +851,13 @@ mod tests {
             &("sleep", "gsd", "x", "delay"),
         )
         .unwrap();
+        let inhibitors = call(&c, MANAGER_PATH, m, "ListInhibitors", &()).unwrap();
+        assert_eq!(inhibitors.body().signature().to_string(), "a(ssssuu)");
+        assert!(inhibitors
+            .body()
+            .deserialize::<Vec<InhibitorRow>>()
+            .unwrap()
+            .is_empty());
         assert!(call(&c, MANAGER_PATH, m, "Suspend", &(true,)).is_err());
         let sess = "org.freedesktop.login1.Session";
         let get = |name: &str| -> zbus::zvariant::OwnedValue {
@@ -786,6 +883,26 @@ mod tests {
         assert!(bool::try_from(get("LockedHint")).unwrap());
         assert!(bool::try_from(get("IdleHint")).unwrap());
         assert!(u64::try_from(get("IdleSinceHint")).unwrap() > 0);
+        let ex = call(&c, MANAGER_PATH, m, "ListSessionsEx", &()).unwrap();
+        assert_eq!(ex.body().signature().to_string(), "a(sussussbto)");
+        let rows: Vec<SessionRow> = ex.body().deserialize().unwrap();
+        let idle_since = u64::try_from(get("IdleSinceHintMonotonic")).unwrap();
+        assert!(idle_since > 0);
+        assert_eq!(
+            rows,
+            vec![(
+                "1".into(),
+                1000,
+                "kepler".into(),
+                "seat0".into(),
+                42,
+                "user".into(),
+                String::new(),
+                true,
+                idle_since,
+                s,
+            )]
+        );
         let idle = |path: &str, iface: &str| -> bool {
             let r = c
                 .call_method(
@@ -867,26 +984,38 @@ mod tests {
         assert!(call(&c, session, props, "Get", &(sess, "Nope")).is_err());
         let ro = zbus::zvariant::Value::from(false);
         assert!(call(&c, session, props, "Set", &("", "Active", &ro)).is_err());
-        if which("loginctl").is_some() {
-            // supervise's tests reap any child (waitpid(-1)); hold their lock so loginctl's exit is ours.
-            let _lock = crate::supervise::CHILD_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let o = Command::new("loginctl")
-                .args(["list-sessions", "--no-legend"])
-                .env("DBUS_SYSTEM_BUS_ADDRESS", &addr)
-                .output()
-                .unwrap();
-            let (out, err) = (
-                String::from_utf8_lossy(&o.stdout),
-                String::from_utf8_lossy(&o.stderr),
-            );
-            assert!(o.status.success(), "{err}");
-            assert!(out.contains("kepler"), "{out}");
-            assert!(!err.contains("Failed"), "{err}");
-        }
+        assert_client(
+            &addr,
+            "loginctl",
+            &["list-sessions", "--no-legend"],
+            "kepler",
+        );
+        assert_client(&addr, "loginctl", &["show-session", "1"], "Id=1");
+        assert_client(&addr, "loginctl", &["show-user", "1000"], "Name=kepler");
+        assert_client(&addr, "loginctl", &["show-seat", "seat0"], "Id=seat0");
+        assert_client(&addr, "systemd-inhibit", &["--list"], "No inhibitors.");
         let _ = bus.kill();
         let _ = bus.wait();
+    }
+
+    fn assert_client(addr: &str, client: &str, args: &[&str], expected: &str) {
+        let Some(binary) = which(client) else {
+            eprintln!("skipping: no {client}");
+            return;
+        };
+        let o = Command::new(binary)
+            .args(args)
+            .env("DBUS_SYSTEM_BUS_ADDRESS", addr)
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        let (out, err) = (
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr),
+        );
+        assert!(o.status.success(), "{client} {args:?}: {err}");
+        assert!(out.contains(expected), "{client} {args:?}: {out}");
+        assert!(!err.contains("Failed"), "{client} {args:?}: {err}");
     }
 
     #[test]
@@ -912,6 +1041,24 @@ mod tests {
         B: serde::Serialize + zbus::zvariant::DynamicType,
     {
         c.call_method(Some(NAME), path, Some(iface), method, body)
+    }
+
+    fn assert_unsupported<B>(c: &zbus::blocking::Connection, method: &str, args: &B)
+    where
+        B: serde::Serialize + zbus::zvariant::DynamicType,
+    {
+        let reply = call(
+            c,
+            MANAGER_PATH,
+            "org.freedesktop.login1.Manager",
+            method,
+            args,
+        );
+        assert!(
+            matches!(reply, Err(zbus::Error::MethodError(ref name, Some(ref message), _))
+                if name.as_str() == "org.freedesktop.DBus.Error.NotSupported" && message.starts_with(method)),
+            "{method}: {reply:?}"
+        );
     }
 
     fn which(name: &str) -> Option<PathBuf> {

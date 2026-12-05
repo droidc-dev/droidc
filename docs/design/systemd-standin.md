@@ -108,9 +108,11 @@ would be one more thing to keep in step with systemd.
 
 ### `org.freedesktop.login1` (system instance)
 
-`droidc login1` already serves one seat, one session and one user (`login1.rs`). It moves into the
-manager or stays a separate unit; either way it gains what #49 lists (`ListSessionsEx`) and starts
-`user@UID.service` for the session's user, as logind does.
+`droidc login1` already serves one seat, one session and one user (`login1.rs`), including the
+extended session list (`ListSessionsEx`). `ListInhibitors` is empty because `Inhibit` hands out a
+compatibility fd without taking an active lock. Session termination, linger changes and device
+management are unsupported. The stand-in moves into the manager or stays a separate unit; either
+way it will start `user@UID.service` for the session's user, as logind does.
 
 sd-bus clients (`systemctl`, `loginctl`, `hostnamectl` and the other `*ctl` tools) read properties
 with `org.freedesktop.DBus.Properties.GetAll("")`, which the D-Bus specification defines as "every
