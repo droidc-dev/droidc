@@ -188,6 +188,15 @@ impl Client {
 
     fn event(&mut self) -> io::Result<Option<u32>> {
         let (id, opcode, payload) = read_frame(&mut self.stream, self.deadline)?;
+        self.dispatch(id, opcode, &payload).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("PipeWire event {id}/{opcode}: {error}"),
+            )
+        })
+    }
+
+    fn dispatch(&mut self, id: u32, opcode: u8, payload: &[u8]) -> io::Result<Option<u32>> {
         match (id, opcode) {
             (0, 1 | 2) => {
                 let mut pod = Pod::structure(&payload)?;
@@ -392,7 +401,18 @@ struct Pod<'a> {
 impl<'a> Pod<'a> {
     fn structure(bytes: &'a [u8]) -> io::Result<Self> {
         let mut outer = Self { bytes };
-        let inner = outer.value(15)?;
+        let inner = outer.value(14)?;
+        // Newer native-v3 servers append a footer: Struct { [Id opcode, Struct payload]* }.
+        // Its generation bookkeeping is only needed when binding registry objects by serial.
+        if !outer.bytes.is_empty() {
+            let mut footer = Self {
+                bytes: outer.value(14)?,
+            };
+            while !footer.bytes.is_empty() {
+                word(footer.value(3)?)?;
+                footer.value(14)?;
+            }
+        }
         outer.end()?;
         Ok(Self { bytes: inner })
     }
@@ -403,8 +423,11 @@ impl<'a> Pod<'a> {
             .get(..8)
             .ok_or_else(|| invalid("Truncated PipeWire POD header"))?;
         let size = usize::try_from(word(&header[..4])?).unwrap();
-        if word(&header[4..])? != kind {
-            return Err(invalid("Unexpected PipeWire POD type"));
+        let actual = word(&header[4..])?;
+        if actual != kind {
+            return Err(invalid(format!(
+                "Unexpected PipeWire POD type {actual}, expected {kind}"
+            )));
         }
         let end = 8_usize
             .checked_add(size)
@@ -431,6 +454,16 @@ impl<'a> Pod<'a> {
     }
 
     fn optional_string(&mut self) -> io::Result<Option<&'a str>> {
+        if self
+            .bytes
+            .get(4..8)
+            .is_some_and(|bytes| word(bytes).is_ok_and(|kind| kind == 1))
+        {
+            if !self.value(1)?.is_empty() {
+                return Err(invalid("Invalid PipeWire null POD"));
+            }
+            return Ok(None);
+        }
         let value = self.value(8)?;
         if value.is_empty() {
             return Ok(None);
@@ -448,7 +481,7 @@ impl<'a> Pod<'a> {
 
     fn dictionary(&mut self) -> io::Result<HashMap<&'a str, &'a str>> {
         let mut pod = Self {
-            bytes: self.value(15)?,
+            bytes: self.value(14)?,
         };
         let count = pod.int()?;
         if count > MAX_PROPERTIES {
@@ -495,7 +528,7 @@ fn string(text: &str) -> Vec<u8> {
 }
 
 fn structure(fields: &[Vec<u8>]) -> Vec<u8> {
-    value(15, &fields.concat())
+    value(14, &fields.concat())
 }
 
 fn dictionary(props: &[(&str, &str)]) -> Vec<u8> {
@@ -518,8 +551,8 @@ mod tests {
 
     fn directory() -> tempfile::TempDir {
         tempfile::Builder::new()
-            .prefix(".droidc-pipewire-")
-            .tempdir_in(std::env::current_dir().unwrap())
+            .prefix("pw-")
+            .tempdir_in("/tmp")
             .unwrap()
     }
 
@@ -688,7 +721,7 @@ mod tests {
             assert_eq!(pod.int().unwrap(), 123);
             creation(server);
             server.send(0, 5, structure(&[int(3), int(200)])).unwrap();
-            link_info(server, 3, value(8, &[]));
+            link_info(server, 3, value(1, &[]));
             done(server);
             let mut byte = [0];
             server
@@ -1052,6 +1085,51 @@ mod tests {
     }
 
     #[test]
+    fn fallback_failure_preserves_capture_diagnostics() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = crate::supervise::CHILD_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (dir, path, handle) = mock(|server| {
+            handshake(server);
+            done(server);
+            thread::sleep(Duration::from_millis(150));
+            server
+                .send(
+                    0,
+                    3,
+                    structure(&[int(0), int(0), int(u32::MAX), string("link rejected")]),
+                )
+                .unwrap();
+        });
+        let gst = dir.path().join("gst");
+        std::fs::write(
+            &gst,
+            "#!/bin/sh\nsleep 0.02\necho 'capture negotiation diagnostic' >&2\nexec sleep 10\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&gst, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _env = Environment::set(&[("PIPEWIRE_REMOTE", path.as_os_str())]);
+        let missing = dir.path().join("missing-pw-link");
+        let error = super::super::spawn_capture_with(
+            42,
+            &[],
+            &[],
+            Stdio::null(),
+            gst.to_str().unwrap(),
+            missing.to_str().unwrap(),
+        )
+        .unwrap_err();
+        assert!(error.message.contains("link rejected"), "{error}");
+        assert!(
+            error.message.contains("capture negotiation diagnostic"),
+            "{error}"
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
     fn live_video_fallback_delivers_frame_and_wait_removes_link() {
         let _lock = crate::supervise::CHILD_LOCK
             .lock()
@@ -1076,6 +1154,8 @@ mod tests {
                { name = libpipewire-module-protocol-native }\n\
                { name = libpipewire-module-client-node }\n\
                { name = libpipewire-module-link-factory }\n\
+               { name = libpipewire-module-metadata }\n\
+               { name = libpipewire-module-access args = { access.force = unrestricted } }\n\
              ]\n",
         )
         .unwrap();
