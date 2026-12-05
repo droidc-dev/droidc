@@ -25,17 +25,19 @@ pub fn rmtree(p: &Path) -> Result<()> {
 }
 
 /// Clear every write bit in a tree without following symlinks, keeping read and search bits, and
-/// leaving the subtrees in `skip` alone. Best effort: entries that cannot be changed (owned by
-/// someone else) are counted, not fatal. Returns (changed, failed).
-pub fn clear_write_bits(p: &Path, skip: &[&Path]) -> (u64, u64) {
-    fn walk(p: &Path, skip: &[&Path], n: &mut (u64, u64)) {
+/// leaving the subtrees in `skip` and the non-directory inodes in `keep` (`(dev, ino)`, such as
+/// files hard-linked from outside the tree) alone. Best effort: entries that cannot be changed
+/// (owned by someone else) are counted, not fatal. Returns (changed, failed).
+#[must_use]
+pub fn clear_write_bits(p: &Path, skip: &[&Path], keep: &HashSet<(u64, u64)>) -> (u64, u64) {
+    fn walk(p: &Path, skip: &[&Path], keep: &HashSet<(u64, u64)>, n: &mut (u64, u64)) {
         if skip.contains(&p) {
             return;
         }
         let Ok(md) = fs::symlink_metadata(p) else {
             return;
         };
-        if md.file_type().is_symlink() {
+        if md.file_type().is_symlink() || (!md.is_dir() && keep.contains(&(md.dev(), md.ino()))) {
             return;
         }
         let mode = md.mode() & 0o7777;
@@ -48,13 +50,13 @@ pub fn clear_write_bits(p: &Path, skip: &[&Path]) -> (u64, u64) {
         if md.is_dir() {
             if let Ok(rd) = fs::read_dir(p) {
                 for e in rd.flatten() {
-                    walk(&e.path(), skip, n);
+                    walk(&e.path(), skip, keep, n);
                 }
             }
         }
     }
     let mut n = (0, 0);
-    walk(p, skip, &mut n);
+    walk(p, skip, keep, &mut n);
     n
 }
 
@@ -164,20 +166,35 @@ mod tests {
         fs::set_permissions(usr.join("data"), fs::Permissions::from_mode(0o644)).unwrap();
         fs::set_permissions(usr.join("bin"), fs::Permissions::from_mode(0o1777)).unwrap();
         std::os::unix::fs::symlink("/nonexistent", usr.join("link")).unwrap();
+        // a symlink to a file outside the tree is not followed
+        let outside = d.path().join("outside");
+        fs::write(&outside, b"x").unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o666)).unwrap();
+        std::os::unix::fs::symlink(&outside, usr.join("outside-link")).unwrap();
+        // a file hard-linked from outside the tree is left alone when its inode is in `keep`
+        fs::write(usr.join("shared"), b"x").unwrap();
+        fs::set_permissions(usr.join("shared"), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::hard_link(usr.join("shared"), d.path().join("shared")).unwrap();
+        let md = fs::metadata(d.path().join("shared")).unwrap();
+        let keep = HashSet::from([(md.dev(), md.ino())]);
         fs::create_dir(usr.join("etc")).unwrap();
         fs::write(usr.join("etc/conf"), b"x").unwrap();
-        let (changed, failed) = clear_write_bits(&usr, &[&usr.join("etc")]);
+        let (changed, failed) = clear_write_bits(&usr, &[&usr.join("etc")], &keep);
         assert_eq!((changed, failed), (4, 0));
         assert_eq!(mode_of(&usr.join("etc/conf")) & 0o200, 0o200, "skipped");
         let mode = |p: &str| fs::symlink_metadata(usr.join(p)).unwrap().mode() & 0o7777;
         assert_eq!(mode("bin"), 0o1555);
         assert_eq!(mode("bin/tool"), 0o555);
         assert_eq!(mode("data"), 0o444);
+        assert_eq!(mode("shared"), 0o644, "kept");
+        assert_eq!(mode_of(&outside), 0o666, "not followed");
         assert_eq!(
-            clear_write_bits(&usr, &[&usr.join("etc")]),
+            clear_write_bits(&usr, &[&usr.join("etc")], &keep),
             (0, 0),
             "idempotent"
         );
+        assert_eq!(clear_write_bits(&usr, &[], &HashSet::new()), (3, 0));
+        assert_eq!(mode("shared"), 0o444);
         // a sealed tree still goes away
         rmtree(&usr).unwrap();
         assert!(!usr.exists());

@@ -38,6 +38,24 @@ OUT=$(run_in /usr/bin/cat /etc/os-release)
 echo "$OUT" | grep -q 'CentOS Stream' || fail "proot cat"
 run_in /usr/bin/true || fail "proot true (hard-linked binary)"
 
+echo "== /usr is read-only in the guest (plain proot and Selkie's -i uid:gid); /etc is not"
+G=(env PROOT_NO_SECCOMP=1 proot -r "$ROOT/current/rootfs" -w /)
+if "${G[@]}" /usr/bin/true 2>/dev/null; then
+  for ids in "" "-i $(id -u):$(id -g)"; do
+    # shellcheck disable=SC2086 # $ids is an optional flag and its value on purpose
+    for p in /usr/probe /usr/etc/probe; do
+      if OUT=$("${G[@]}" $ids /usr/bin/touch "$p" 2>&1); then fail "proot $ids: touch $p succeeded"; fi
+      echo "$OUT" | grep -q 'Permission denied' || fail "proot $ids: touch $p: $OUT"
+    done
+    # shellcheck disable=SC2086
+    "${G[@]}" $ids /bin/sh -c 'touch /etc/probe && rm /etc/probe' || fail "proot $ids: /etc not writable"
+  done
+  [ ! -e "$ROOT/current/rootfs/usr/probe" ] || fail "/usr/probe was created"
+  # Fake root (-0, Selkie's root mode) emulates root, which ignores the bits: not checked.
+else
+  echo "(proot does not run here: skipped)"
+fi
+
 echo "== shell-spec"
 J shell-spec | jq -e '.ok and (.data.binds | length == 3) and (.data.shims | index("/usr/bin/sudo"))' >/dev/null || fail "shell-spec"
 
