@@ -187,7 +187,7 @@ jobs:
         with:
           tool: cargo-llvm-cov
       # Same system packages as ci.yml's test job (proot, PipeWire, both D-Bus daemons).
-      - run: sudo apt-get update && sudo apt-get install -y proot pipewire pipewire-bin wireplumber dbus-daemon dbus-broker
+      - run: sudo apt-get update && sudo apt-get install -y proot pipewire pipewire-bin wireplumber dbus-daemon dbus-broker gstreamer1.0-tools gstreamer1.0-pipewire gstreamer1.0-plugins-base
       - name: Run the tests under coverage
         run: |
           mkdir -p coverage
