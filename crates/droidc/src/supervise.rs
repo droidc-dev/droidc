@@ -320,7 +320,7 @@ const CGROUP_ROOT_FILES: [&str; 5] = [
 
 /// The network-interface shim (`crates/ifshim`, DROIDC_IFSHIM; empty turns it off): answers
 /// `getifaddrs`/`if_nameindex` from ioctls when the sandbox refuses glibc's netlink socket.
-const DEFAULT_IFSHIM: &str = "/usr/lib/droidc/ifshim.so";
+pub(crate) const DEFAULT_IFSHIM: &str = "/usr/lib/droidc/ifshim.so";
 
 /// The USB shim (`crates/usbshim`, DROIDC_USBSHIM; empty turns it off): an open of a placeholder
 /// `/dev/bus/usb` node the host wrote gets the usbfs fd Android granted (docs/design/usb.md).
@@ -365,7 +365,7 @@ fn elf_interp(bytes: &[u8]) -> Option<String> {
 /// Whether `exe` runs on glibc's dynamic loader. A glibc library preloaded into a musl process
 /// stops it from starting, so the shim goes in only when the guest's shell is glibc's. A loader
 /// named `ld-linux*` that is really musl (Alpine's gcompat) resolves to `ld-musl*`.
-fn runs_on_glibc(exe: &std::path::Path) -> bool {
+pub(crate) fn runs_on_glibc(exe: &std::path::Path) -> bool {
     let Ok(bytes) = fs::read(exe) else {
         return false;
     };

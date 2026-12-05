@@ -71,7 +71,20 @@ pub fn parse_env_exec(args: &[String]) -> Result<(Vars, Vec<String>)> {
 /// `execvp` would (the same `PATH` lookup, descriptors and argv). Returns only if it cannot.
 pub fn exec_with_env(args: &[String]) -> Result<i32> {
     use std::os::unix::process::CommandExt;
-    let (vars, command) = parse_env_exec(args)?;
+    // Root requests restore only the server-bound shim, after entering the guest. Never preload
+    // its glibc library into the host's proot or into a musl guest.
+    let (ifshim, args) = match args.split_first() {
+        Some((flag, rest)) if flag == "--ifshim" => (true, rest),
+        _ => (false, args),
+    };
+    let (mut vars, command) = parse_env_exec(args)?;
+    if ifshim
+        && std::env::var_os("DROIDC_IFSHIM").is_none_or(|v| !v.is_empty())
+        && std::path::Path::new(crate::supervise::DEFAULT_IFSHIM).is_file()
+        && crate::supervise::runs_on_glibc(std::path::Path::new("/bin/sh"))
+    {
+        vars.push(("LD_PRELOAD".into(), crate::supervise::DEFAULT_IFSHIM.into()));
+    }
     let e = std::process::Command::new(&command[0])
         .args(&command[1..])
         .envs(vars)

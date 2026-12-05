@@ -672,6 +672,11 @@ it across the proot boundary:
 - The request carries only a command, a working directory and an environment (the caller's, minus
   what `sudo` drops — `LD_PRELOAD` and the like — with root's `HOME`/`USER`). The rootfs, the binds
   and the `-0` are the server's: the guest never chooses them. Only root is offered (`-u root`).
+  The server filters unsafe variables again and sets its own `DROIDC_SPAWNER`, so nested shims
+  still work. When the launcher binds ifshim and the guest droidc, a guest-side exec step restores
+  only `LD_PRELOAD=/usr/lib/droidc/ifshim.so`, if the file exists and `/bin/sh` runs on glibc.
+  `DROIDC_IFSHIM=""` still disables it. Caller-supplied preloads stay discarded, and the host's
+  proot never receives the guest preload.
 - This is proot's fake root, as DroidDeck already uses, not real privilege: nothing escapes the app's
   uid. On chroot (real root) the shims are not bound, so the image's own setuid binaries are used.
 

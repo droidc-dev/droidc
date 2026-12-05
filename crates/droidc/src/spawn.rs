@@ -398,7 +398,7 @@ fn caller_name(sock: &UnixStream) -> Option<String> {
     (!comm.is_empty()).then_some(comm)
 }
 
-/// What an asked root command runs with: no variable `sudo` would drop and the fixed `PATH`, whatever
+/// What a root command runs with: no variable `sudo` would drop and the fixed `PATH`, whatever
 /// the shim sent, so the command the host saw is the one that runs.
 fn harden(env: &mut BTreeMap<String, String>) {
     env.retain(|k, _| !UNSAFE_ENV.contains(&k.as_str()) && k != SOCKET_ENV);
@@ -533,6 +533,21 @@ fn child_argv(launcher: &[String], req: &Request) -> Vec<String> {
         }
         argv.push(a.clone());
     }
+    let ifshim = crate::bwrap::Launcher::parse(launcher)
+        .ok()
+        .filter(|l| {
+            l.binds
+                .iter()
+                .any(|(_, g)| g == crate::supervise::DEFAULT_IFSHIM)
+                && l.to_host(crate::supervise::DEFAULT_IFSHIM).is_file()
+        })
+        .and_then(|l| guest_droidc(&l));
+    if let Some(droidc) = &ifshim {
+        argv.extend([
+            "-b".into(),
+            format!("{}:{}", droidc.display(), crate::bwrap::ENV_EXEC),
+        ]);
+    }
     argv.push("-w".into());
     argv.push(req.cwd.clone());
     // `env -i` makes the request's environment exact (the launcher keeps its own, e.g. PROOT_LOADER).
@@ -542,6 +557,13 @@ fn child_argv(launcher: &[String], req: &Request) -> Vec<String> {
     argv.push("-i".into());
     for (k, v) in &req.env {
         argv.push(format!("{k}={v}"));
+    }
+    if ifshim.is_some() {
+        argv.extend([
+            crate::bwrap::ENV_EXEC.into(),
+            "--ifshim".into(),
+            "--".into(),
+        ]);
     }
     argv.extend(req.argv.iter().cloned());
     argv
@@ -814,6 +836,7 @@ pub fn serve_asking(
             conn.as_raw_fd()
         ));
         let launcher = launcher.to_vec();
+        let name = name.to_string();
         let asker = asker.clone();
         std::thread::spawn(move || {
             if let Some(uid) = peer_uid(&conn) {
@@ -853,9 +876,12 @@ pub fn serve_asking(
                 .map_err(|e| Error::invalid(format!("bad request: {e}")));
             let mut refused = None;
             let done = parsed.and_then(|mut req| {
+                if req.sandbox.is_none() {
+                    harden(&mut req.env);
+                    req.env.insert(SOCKET_ENV.into(), name.clone());
+                }
                 // A sandbox runs as the caller: only root commands are asked about.
                 if let (Some(asker), None) = (&asker, &req.sandbox) {
-                    harden(&mut req.env);
                     if let Err(why) = asker.ask(&conn, &req, caller_name(&conn).as_deref()) {
                         refused = Some(why);
                         return Ok(0);
@@ -1509,6 +1535,60 @@ mod tests {
     }
 
     #[test]
+    fn root_preloads_are_restored_only_inside_the_guest_from_server_binds() {
+        let rootfs = tempfile::tempdir().unwrap();
+        let droidc = tempfile::NamedTempFile::new().unwrap();
+        let shim = tempfile::NamedTempFile::new().unwrap();
+        let mut launcher = vec![
+            "proot".into(),
+            "-0".into(),
+            "-r".into(),
+            rootfs.path().display().to_string(),
+            "-b".into(),
+            format!("{}:/usr/bin/droidc", droidc.path().display()),
+        ];
+        let mut r = req(&["id", "-u"]);
+        r.env.insert("LD_PRELOAD".into(), "/tmp/evil.so".into());
+        r.env.insert("LD_AUDIT".into(), "/tmp/audit.so".into());
+        harden(&mut r.env);
+        assert!(!child_argv(&launcher, &r).iter().any(|a| a == "--ifshim"));
+        launcher.extend([
+            "-b".into(),
+            format!(
+                "{}:{}",
+                shim.path().display(),
+                crate::supervise::DEFAULT_IFSHIM
+            ),
+        ]);
+        let argv = child_argv(&launcher, &r);
+        let bind = format!("{}:{}", droidc.path().display(), crate::bwrap::ENV_EXEC);
+        let b = argv.iter().position(|a| a == &bind).unwrap();
+        let w = argv.iter().position(|a| a == "-w").unwrap();
+        assert!(argv[b - 1] == "-b" && b < w, "{argv:?}");
+        assert_eq!(
+            argv[w + 2..],
+            [
+                "/usr/bin/env",
+                "-i",
+                "A=b",
+                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                crate::bwrap::ENV_EXEC,
+                "--ifshim",
+                "--",
+                "id",
+                "-u",
+            ]
+        );
+        assert!(!argv.iter().any(|a| a.starts_with("LD_")));
+        // A missing shim or guest binary must not add an exec step that cannot run.
+        std::fs::remove_file(shim.path()).unwrap();
+        assert!(!child_argv(&launcher, &r).iter().any(|a| a == "--ifshim"));
+        std::fs::write(shim.path(), []).unwrap();
+        std::fs::remove_file(droidc.path()).unwrap();
+        assert!(!child_argv(&launcher, &r).iter().any(|a| a == "--ifshim"));
+    }
+
+    #[test]
     fn shim_arguments_become_a_command() {
         let p = |name: &str, args: &[&str]| {
             parse_shim(
@@ -1628,10 +1708,15 @@ mod tests {
             argv: vec![
                 "/bin/sh".into(),
                 "-c".into(),
-                "echo \"$A $PWD $(id -u 2>/dev/null)\"; exit 3".into(),
+                "echo \"$A $PWD $(id -u 2>/dev/null) [$LD_PRELOAD] [$DROIDC_SPAWNER]\"; exit 3"
+                    .into(),
             ],
             cwd: "/tmp".into(),
-            env: BTreeMap::from([("A".to_string(), "hello".to_string())]),
+            env: BTreeMap::from([
+                ("A".to_string(), "hello".to_string()),
+                ("LD_PRELOAD".to_string(), "/tmp/evil.so".to_string()),
+                (SOCKET_ENV.to_string(), "wrong-socket".to_string()),
+            ]),
             sandbox: None,
             via: None,
         };
@@ -1652,6 +1737,10 @@ mod tests {
         assert!(
             written.starts_with("hello /tmp"),
             "the request's environment and directory, got {written:?}"
+        );
+        assert!(
+            written.trim().ends_with(&format!("[] [{name}]")),
+            "{written:?}"
         );
         drop(stream);
         assert!(!serving.is_finished(), "the server serves more requests");

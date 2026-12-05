@@ -1,0 +1,149 @@
+//! Root commands keep the server's socket and trusted ifshim, even through nested sudo.
+use std::process::{Command, Stdio};
+
+struct Server(std::process::Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Re-executed under proot, with Android's netlink denial applied after the loader has run.
+#[test]
+fn root_interfaces() {
+    let Ok(mode) = std::env::var("DROIDC_ROOT_NETLINK_TEST") else {
+        return;
+    };
+    if mode == "shim" {
+        assert_eq!(rustix::process::geteuid().as_raw(), 0);
+        assert_eq!(
+            std::env::var("LD_PRELOAD").unwrap(),
+            "/usr/lib/droidc/ifshim.so"
+        );
+        assert!(!std::env::var("DROIDC_SPAWNER").unwrap().is_empty());
+    } else {
+        assert!(std::env::var_os("LD_PRELOAD").is_none());
+    }
+    let f = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
+    let mut filter = [
+        f(0x20, 0, 0, 0),
+        f(0x15, 0, 3, libc::SYS_socket as u32),
+        f(0x20, 0, 0, 16),
+        f(0x15, 0, 1, libc::AF_NETLINK as u32),
+        f(0x06, 0, 0, libc::SECCOMP_RET_ERRNO | libc::EACCES as u32),
+        f(0x06, 0, 0, libc::SECCOMP_RET_ALLOW),
+    ];
+    let program = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_mut_ptr(),
+    };
+    // SAFETY: the filter outlives prctl; libc owns the returned lists until freed below.
+    unsafe {
+        assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+        assert_eq!(
+            libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program),
+            0
+        );
+        let mut interfaces = std::ptr::null_mut();
+        let result = libc::getifaddrs(&mut interfaces);
+        let names = libc::if_nameindex();
+        if mode != "shim" {
+            assert_eq!(result, -1);
+            assert!(names.is_null());
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EACCES)
+            );
+        } else {
+            assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+            assert!(!interfaces.is_null());
+            assert!(!names.is_null());
+            assert!((*names).if_index > 0);
+            libc::freeifaddrs(interfaces);
+            libc::if_freenameindex(names);
+        }
+    }
+}
+
+#[test]
+fn nested_root_commands_keep_ifshim_when_netlink_is_denied() {
+    let Some(proot) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|d| d.join("proot"))
+        .find(|p| p.is_file())
+    else {
+        eprintln!("skipping: no proot");
+        return;
+    };
+    let exe = std::env::current_exe().unwrap();
+    let denied = Command::new(&exe)
+        .args(["--exact", "root_interfaces", "--nocapture"])
+        .env_remove("LD_PRELOAD")
+        .env("DROIDC_ROOT_NETLINK_TEST", "denied")
+        .output()
+        .unwrap();
+    assert!(denied.status.success(), "{denied:?}");
+    // As in ifshim's preload tests, cargo test does not itself build the cdylib.
+    let mut build = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    build.args(["build", "-p", "ifshim"]);
+    if !cfg!(debug_assertions) {
+        build.arg("--release");
+    }
+    assert!(build.status().unwrap().success());
+    let ifshim = exe
+        .ancestors()
+        .map(|d| d.join("libifshim.so"))
+        .find(|p| p.is_file())
+        .unwrap();
+    let droidc = env!("CARGO_BIN_EXE_droidc");
+    let dir = tempfile::tempdir().unwrap();
+    let sudo = dir.path().join("sudo");
+    std::os::unix::fs::symlink(droidc, &sudo).unwrap();
+    let socket = format!("droidc-root-ifshim-{}", std::process::id());
+    let _server = Server(
+        Command::new(droidc)
+            .args(["spawn-server", "--socket", &socket, "--"])
+            .arg(proot)
+            .args(["-0", "-r", "/", "-b", "/proc", "-b", "/dev", "-b"])
+            .arg(format!("{droidc}:/usr/bin/droidc"))
+            .arg("-b")
+            .arg(format!("{droidc}:/usr/bin/sudo"))
+            .arg("-b")
+            .arg(format!("{}:/usr/lib/droidc/ifshim.so", ifshim.display()))
+            .env("PROOT_NO_SECCOMP", "1")
+            .env_remove("LD_PRELOAD")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let run = |mode: &str| {
+        let mut command = Command::new("timeout");
+        command.args(["-k", "2", "20"]).arg(&sudo);
+        if mode == "off" {
+            command.env("DROIDC_IFSHIM", "");
+        } else {
+            command.env_remove("DROIDC_IFSHIM");
+        }
+        command
+            .arg("/usr/bin/sudo")
+            .arg(&exe)
+            .args(["--exact", "root_interfaces", "--nocapture"])
+            .env("DROIDC_SPAWNER", &socket)
+            .env("DROIDC_ROOT_NETLINK_TEST", mode)
+            .env_remove("LD_PRELOAD")
+            .output()
+            .unwrap()
+    };
+    let mut out = run("shim");
+    for _ in 0..50 {
+        if out.status.success() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        out = run("shim");
+    }
+    assert!(out.status.success(), "{out:?}");
+    let off = run("off");
+    assert!(off.status.success(), "{off:?}");
+}
