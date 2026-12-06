@@ -31,7 +31,8 @@
 //!   multiple of [`SIZE_STEP`] (see [`virtual_size`]). Mutter sizes that monitor to the stream, so
 //!   when the window changes size the bridge restarts the stream at the new size and Mutter
 //!   resizes the monitor in place: the session follows the device as it turns, keeps its scale,
-//!   and nothing restarts.
+//!   and nothing restarts. Pointer and touch positions are divided by that scale on the way in
+//!   (see `pixels_per_input_unit`).
 //!
 //! Mutter stops a monitor stream when the monitor's logical size changes, as it does when the
 //! scale changes with fractional scaling on (GNOME Settings > Displays). The bridge then records
@@ -186,6 +187,30 @@ fn connectors(conn: &zbus::blocking::Connection) -> Result<Vec<String>> {
         .into_iter()
         .map(|(spec, _, _)| spec.0)
         .collect())
+}
+
+/// How many of a virtual monitor's pixels make one unit of the input RemoteDesktop takes on its
+/// stream. Mutter adds a virtual stream's input coordinates to the monitor's place on the stage
+/// unconverted, and in the logical layout mode (1, which is also what an absent `layout-mode`
+/// means) the stage is in logical pixels, so that is the monitor's scale. In the physical layout
+/// mode (2) the stage is in the monitor's own pixels. None without exactly one logical monitor.
+/// (A monitor stream is different: Mutter divides by the scale itself.)
+fn pixels_per_input_unit(layout_mode: Option<u32>, scales: &[f64]) -> Option<f64> {
+    let &[scale] = scales else {
+        return None;
+    };
+    if layout_mode == Some(2) {
+        return Some(1.0);
+    }
+    (scale > 0.0).then_some(scale)
+}
+
+/// [`pixels_per_input_unit`] of the session compositor as it is now.
+fn current_input_unit(conn: &zbus::blocking::Connection) -> Option<f64> {
+    let (_, _, logical, props) = current_state(conn).ok()?;
+    let layout_mode = props.get("layout-mode").and_then(|v| u32::try_from(v).ok());
+    let scales: Vec<f64> = logical.iter().map(|l| l.2).collect();
+    pixels_per_input_unit(layout_mode, &scales)
 }
 
 /// The connector of the compositor's only monitor: the virtual one the bridge asked for.
@@ -1014,6 +1039,8 @@ fn present(opts: &Opts, remote: Arc<Remote>) -> Result<i32> {
     queue.roundtrip(&mut st).map_err(wl_err)?;
 
     let mut next_check = Instant::now() + CHECK_EVERY;
+    // A virtual monitor exists, with its scale, only once frames come: read its input unit then.
+    let mut unit_unread = true;
     // Quick re-checks after a monitor change: Mutter may drop the stream a moment later.
     let mut quick_checks = 0u32;
     let mut restarts: Vec<Instant> = Vec::new();
@@ -1040,6 +1067,8 @@ fn present(opts: &Opts, remote: Arc<Remote>) -> Result<i32> {
             quick_checks = 4;
             next_check = Instant::now() + Duration::from_millis(250);
             since_change = Some((Instant::now(), taken, st.commits));
+            // The scale may be what changed (GNOME Settings > Displays, or ours).
+            st.read_input_unit();
             stall_watch = Some((Instant::now(), read));
             if st.remote.is_virtual() {
                 recapture_at = Some(Instant::now() + RECAPTURE_AFTER_CHANGE);
@@ -1164,6 +1193,7 @@ fn present(opts: &Opts, remote: Arc<Remote>) -> Result<i32> {
             };
             watch_clipboard(&remote, &clip_tx, &wake_w);
             st.remote = remote;
+            unit_unread = true;
             st.clipboard_session_started();
             st.touches.clear();
             next_check = Instant::now() + CHECK_EVERY;
@@ -1175,6 +1205,11 @@ fn present(opts: &Opts, remote: Arc<Remote>) -> Result<i32> {
                 Some(c) => apply_scale(&st.remote.conn, &c, opts.scale),
                 None => eprintln!("bridge: could not find the virtual monitor to scale it"),
             }
+            unit_unread = true;
+        }
+        if frame.is_some() && unit_unread {
+            unit_unread = false;
+            st.read_input_unit();
         }
         if let Some(frame) = frame {
             taken += 1;
@@ -1241,9 +1276,13 @@ struct Buf {
 
 /// How much to scale input from window coordinates to stream coordinates. A monitor keeps the
 /// size the bridge started at, so input on a window of another size is scaled to it; a virtual
-/// monitor is always the window's size.
-fn input_scale(start: (u32, u32), now: (u32, u32), virt: bool) -> (f64, f64) {
-    if virt || now.0 == 0 || now.1 == 0 {
+/// monitor is always the window's size, and takes input in units of `unit` of its pixels (see
+/// [`pixels_per_input_unit`]).
+fn input_scale(start: (u32, u32), now: (u32, u32), virt: bool, unit: f64) -> (f64, f64) {
+    if virt {
+        return (unit.recip(), unit.recip());
+    }
+    if now.0 == 0 || now.1 == 0 {
         return (1.0, 1.0);
     }
     (start.0 as f64 / now.0 as f64, start.1 as f64 / now.1 as f64)
@@ -1291,6 +1330,8 @@ struct State {
     bufs: Vec<Buf>,
     mem: Option<(OwnedFd, *mut u8, usize)>,
     pointer: (f64, f64),
+    /// A virtual monitor's [`pixels_per_input_unit`], as last read.
+    input_unit: f64,
     touches: HashMap<i32, (f64, f64)>,
     closed: bool,
     clip: clipboard::HostClipboard,
@@ -1328,6 +1369,7 @@ impl State {
             bufs: Vec::new(),
             mem: None,
             pointer: (0.0, 0.0),
+            input_unit: 1.0,
             touches: HashMap::new(),
             closed: false,
             clip: clipboard::HostClipboard::default(),
@@ -1472,12 +1514,26 @@ impl State {
         self.remote.stream.as_str()
     }
 
+    /// Reads a virtual monitor's input unit again, keeping the last one if Mutter can't say.
+    fn read_input_unit(&mut self) {
+        if !self.remote.is_virtual() {
+            return;
+        }
+        if let Some(unit) = current_input_unit(&self.remote.conn) {
+            if unit != self.input_unit {
+                eprintln!("bridge: input is in units of {unit} pixels of the virtual monitor");
+                self.input_unit = unit;
+            }
+        }
+    }
+
     /// Window coordinates to stream coordinates.
     fn to_stream(&self, x: f64, y: f64) -> (f64, f64) {
         let (sx, sy) = input_scale(
             self.start,
             (self.width, self.height),
             self.remote.is_virtual(),
+            self.input_unit,
         );
         (x * sx, y * sy)
     }
@@ -2008,9 +2064,35 @@ mod tests {
 
     #[test]
     fn input_follows_the_monitor() {
-        assert_eq!(input_scale((2560, 1600), (1600, 2560), true), (1.0, 1.0));
-        assert_eq!(input_scale((2560, 1600), (2560, 1600), false), (1.0, 1.0));
-        assert_eq!(input_scale((2560, 1600), (1280, 800), false), (2.0, 2.0));
+        assert_eq!(
+            input_scale((2560, 1600), (1600, 2560), true, 1.0),
+            (1.0, 1.0)
+        );
+        // A scaled virtual monitor: the window's far corner is the logical monitor's.
+        assert_eq!(
+            input_scale((2556, 1344), (2556, 1344), true, 2.0),
+            (0.5, 0.5)
+        );
+        // Mutter converts a monitor stream's input itself, whatever the scale.
+        assert_eq!(
+            input_scale((2560, 1600), (2560, 1600), false, 2.0),
+            (1.0, 1.0)
+        );
+        assert_eq!(
+            input_scale((2560, 1600), (1280, 800), false, 1.0),
+            (2.0, 2.0)
+        );
+    }
+
+    #[test]
+    fn virtual_input_units_follow_the_layout_mode() {
+        assert_eq!(pixels_per_input_unit(Some(1), &[2.0]), Some(2.0));
+        // Mutter's documented meaning of an absent layout mode is logical.
+        assert_eq!(pixels_per_input_unit(None, &[1.5]), Some(1.5));
+        assert_eq!(pixels_per_input_unit(Some(2), &[2.0]), Some(1.0));
+        assert_eq!(pixels_per_input_unit(Some(1), &[]), None);
+        assert_eq!(pixels_per_input_unit(Some(1), &[1.0, 2.0]), None);
+        assert_eq!(pixels_per_input_unit(Some(1), &[0.0]), None);
     }
 
     #[test]
