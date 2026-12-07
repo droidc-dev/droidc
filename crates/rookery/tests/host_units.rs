@@ -45,7 +45,7 @@ fn loads_every_host_system_unit() {
 /// Only plain units are compared: instances need an instance to be asked about.
 #[test]
 fn unit_names_match_the_running_systemd() {
-    if !Path::new("/usr/lib/systemd/system").is_dir() || !manager_reachable() {
+    if !Path::new("/usr/lib/systemd/system").is_dir() || !manager_reachable(Scope::System) {
         eprintln!("no running systemd to compare with, skipping");
         return;
     }
@@ -62,13 +62,23 @@ fn unit_names_match_the_running_systemd() {
     ours.sort();
     ours.dedup();
     let mut mismatches = Vec::new();
+    let mut runtime = Vec::new();
     let mut fewer = Vec::new();
     for chunk in ours.chunks(64) {
-        let theirs = systemd_names(chunk.iter().map(|(id, _)| id.as_str()));
+        let theirs = systemd_show(
+            Scope::System,
+            "Names",
+            chunk.iter().map(|(id, _)| id.as_str()),
+        );
         for ((id, names), systemd) in chunk.iter().zip(theirs) {
             let missing: Vec<&String> = names.difference(&systemd).collect();
             if !missing.is_empty() {
-                mismatches.push(format!("{id}: systemd lacks {missing:?} (has {systemd:?})"));
+                let line = format!("{id}: systemd lacks {missing:?} (has {systemd:?})");
+                if explained_by_runtime_state(&loader, Scope::System, id, &missing) {
+                    runtime.push(line);
+                } else {
+                    mismatches.push(line);
+                }
             }
             // Names systemd has and Rookery doesn't come from what isn't a link on the search path
             // (for example `[Install] Alias=` of a disabled unit, or names systemd adds itself).
@@ -82,24 +92,83 @@ fn unit_names_match_the_running_systemd() {
         }
     }
     eprintln!("compared the names of {} units with systemd", ours.len());
-    eprintln!("names only systemd has, for {} units:", fewer.len());
-    for line in &fewer {
-        eprintln!("  {line}");
-    }
+    report("names only systemd has", &fewer);
+    report("differences systemd's runtime state explains", &runtime);
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
-fn manager_reachable() -> bool {
-    Command::new("systemctl")
-        .args(["show", "-p", "Version", "--value"])
-        .output()
-        .is_ok_and(|o| o.status.success() && !o.stdout.trim_ascii().is_empty())
+fn report(what: &str, lines: &[String]) {
+    eprintln!("{what}, for {} units:", lines.len());
+    for line in lines {
+        eprintln!("  {line}");
+    }
 }
 
-/// `Names` of each unit, in order, from one `systemctl show`.
-fn systemd_names<'a>(ids: impl Iterator<Item = &'a str>) -> Vec<BTreeSet<String>> {
-    let out = Command::new("systemctl")
-        .args(["show", "-p", "Names", "--"])
+/// Whether systemd's view of `id` lags its unit files: it hasn't reloaded since they changed, or
+/// each of the `missing` names is still a unit of its own there, loaded from another file than the
+/// one now first on the search path. A running manager can't merge a name into another unit while
+/// that name is loaded, so an alias made on a running system (a package that links `dbus.service`
+/// to a replacement while dbus-daemon runs) shows only after a restart. A name systemd loaded from
+/// the same file Rookery found is a real disagreement, not this.
+fn explained_by_runtime_state(
+    loader: &Loader,
+    scope: Scope,
+    id: &str,
+    missing: &[&String],
+) -> bool {
+    let stale = systemd_show(scope, "NeedDaemonReload", [id].into_iter())
+        .first()
+        .is_some_and(|v| v.contains("yes"));
+    stale
+        || missing.iter().all(|name| {
+            let first_on_path = loader
+                .search_path()
+                .dirs()
+                .iter()
+                .map(|d| d.join(name.as_str()))
+                .find(|p| p.symlink_metadata().is_ok());
+            let separate = systemd_show(scope, "Id", [name.as_str()].into_iter())
+                .first()
+                .is_some_and(|ids| !ids.contains(id));
+            let fragment = systemd_show(scope, "FragmentPath", [name.as_str()].into_iter())
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            separate && first_on_path.is_some_and(|p| !fragment.contains(&p.display().to_string()))
+        })
+}
+
+/// `systemctl`, talking to the manager of `scope`.
+fn systemctl(scope: Scope) -> Command {
+    let mut cmd = Command::new("systemctl");
+    if scope == Scope::User {
+        cmd.arg("--user");
+    }
+    cmd
+}
+
+/// Whether a manager of `scope` answers and sees the same unit files as the tests. In a container,
+/// `systemctl` can reach the host's manager (distrobox shares the runtime directory), which loads
+/// the host's units, not the container's.
+fn manager_reachable(scope: Scope) -> bool {
+    let in_container = std::env::var_os("container").is_some()
+        || Path::new("/run/.containerenv").exists()
+        || Path::new("/.dockerenv").exists();
+    !in_container
+        && systemctl(scope)
+            .args(["show", "-p", "Version", "--value"])
+            .output()
+            .is_ok_and(|o| o.status.success() && !o.stdout.trim_ascii().is_empty())
+}
+
+/// One list property of each unit, in order, from one `systemctl show`.
+fn systemd_show<'a>(
+    scope: Scope,
+    property: &str,
+    ids: impl Iterator<Item = &'a str>,
+) -> Vec<BTreeSet<String>> {
+    let out = systemctl(scope)
+        .args(["show", "-p", property, "--"])
         .args(ids)
         .output()
         .expect("systemctl show");
@@ -108,13 +177,14 @@ fn systemd_names<'a>(ids: impl Iterator<Item = &'a str>) -> Vec<BTreeSet<String>
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let prefix = format!("{property}=");
     String::from_utf8_lossy(&out.stdout)
         .split("\n\n")
         .filter(|block| !block.trim().is_empty())
         .map(|block| {
             block
                 .lines()
-                .filter_map(|l| l.strip_prefix("Names="))
+                .filter_map(|l| l.strip_prefix(prefix.as_str()))
                 .flat_map(str::split_whitespace)
                 .map(unquote)
                 .collect()
