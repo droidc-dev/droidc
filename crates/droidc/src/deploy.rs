@@ -1862,6 +1862,11 @@ mod tests {
             .iter()
             .any(|w| w.contains("Phosh config bind skipped")));
         assert!(!rootfs.join("etc/phosh").exists());
+        // Still prepared, for a phoc the session starts itself, and nothing written into the image.
+        assert_eq!(
+            fs::read_to_string(root.cdir.join("phoc/phoc.ini")).unwrap(),
+            "[output:WL-1]\nscale = 1.5\n"
+        );
         fs::create_dir_all(rootfs.join("etc/phosh")).unwrap();
         let chroot = crate::status::shell_spec(&root, Launcher::Chroot).unwrap();
         assert!(!chroot.binds.iter().any(|b| b.guest == config.guest));

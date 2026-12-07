@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 pub const TARGET: &str = "/etc/phosh/phoc.ini";
 const DEFAULT: &str = "/usr/share/phosh/phoc.ini";
 
-fn path(root: &Root) -> PathBuf {
+pub fn path(root: &Root) -> PathBuf {
     root.cdir.join("phoc/phoc.ini")
 }
 
@@ -164,12 +164,34 @@ pub fn set_scale(root: &Root, scale: f64) -> Result<()> {
         ));
     }
     let path = path(root);
+    // A session started without `shell-spec` having prepared the file (a deployment with no
+    // `/etc/phosh/phoc.ini` to bind over, or phoc started directly) still gets one.
+    if fs::symlink_metadata(&path).is_err() {
+        prepare(root, &GuestFs::for_root(root)?)?;
+    }
     let mut file = open_config(root, OFlags::WRONLY)?;
     let input = image_config(&GuestFs::for_root(root)?)?;
     let output = rewrite(&input, scale);
     file.set_len(0).context(path.display())?;
     file.write_all(output.as_bytes()).context(path.display())?;
     Ok(())
+}
+
+/// `exec` with `-C config` added when it starts phoc itself without naming a configuration.
+/// phoc otherwise reads `phoc.ini` from its working directory, never the bound `/etc` file that
+/// `phosh-session` passes. `None` leaves `exec` as it is.
+pub fn with_config(exec: &[String], config: &Path) -> Option<Vec<String>> {
+    let program = Path::new(exec.first()?).file_name()?;
+    if program != "phoc"
+        || exec[1..]
+            .iter()
+            .any(|a| a == "--config" || a.starts_with("--config=") || a.starts_with("-C"))
+    {
+        return None;
+    }
+    let mut out = vec![exec[0].clone(), "-C".into(), config.display().to_string()];
+    out.extend_from_slice(&exec[1..]);
+    Some(out)
 }
 
 #[cfg(test)]
@@ -278,6 +300,31 @@ mod tests {
                 Some(label.clone())
             );
             assert_eq!(crate::fsutil::selinux_label(&config, true), Some(label));
+        }
+    }
+
+    #[test]
+    fn with_config_names_the_file_only_for_a_direct_phoc() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let c = Path::new("/r/phoc/phoc.ini");
+        assert_eq!(
+            with_config(&v(&["phoc", "-E", "phosh-session"]), c).unwrap(),
+            v(&["phoc", "-C", "/r/phoc/phoc.ini", "-E", "phosh-session"])
+        );
+        assert_eq!(
+            with_config(&v(&["/usr/bin/phoc"]), c).unwrap(),
+            v(&["/usr/bin/phoc", "-C", "/r/phoc/phoc.ini"])
+        );
+        for given in [
+            v(&["phoc", "-C", "/x.ini"]),
+            v(&["phoc", "-C/x.ini"]),
+            v(&["phoc", "--config", "/x.ini"]),
+            v(&["phoc", "--config=/x.ini"]),
+            v(&["phosh-session"]),
+            v(&["env", "phoc"]),
+            v(&[]),
+        ] {
+            assert_eq!(with_config(&given, c), None, "{given:?}");
         }
     }
 }

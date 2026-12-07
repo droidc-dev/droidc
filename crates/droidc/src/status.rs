@@ -267,6 +267,9 @@ pub(crate) fn shell_spec_with_fonts(
     let mut phoc_warning = None;
     if catalog.sessions.iter().any(|entry| entry.nested_phosh()) {
         let guest = crate::apps::GuestFs::for_root(root)?;
+        // Always prepared: it is droidc's own file, under the container's state, so a session that
+        // starts phoc itself can name it (`-C`) even where there is nothing to bind it over.
+        let file = crate::phoc::prepare(root, &guest)?;
         let target = guest.host(Path::new(crate::phoc::TARGET));
         if launcher == Launcher::Chroot && !target.is_some_and(|p| p.is_file()) {
             phoc_warning = Some(
@@ -274,7 +277,6 @@ pub(crate) fn shell_spec_with_fonts(
                     .to_string(),
             );
         } else {
-            let file = crate::phoc::prepare(root, &guest)?;
             let file = std::path::absolute(file).context("absolute Phosh config path")?;
             binds.push(bind(file.display().to_string(), crate::phoc::TARGET));
         }
