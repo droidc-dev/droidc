@@ -570,6 +570,16 @@ already set; once the session compositor's own `wayland-N` socket appears, droid
 `UpdateActivationEnvironment`, so D-Bus-activated apps open in the session, not on the host compositor.
 The session bus is the container's (see "One bus per container" below), shared with its terminals.
 
+Nothing in a droidc desktop runs `/etc/profile.d/flatpak.sh` (the shell is not a login shell) or, for
+the shell, systemd's `60-flatpak` environment generator (it is not a unit), which put Flatpak's
+exports on `XDG_DATA_DIRS` on a booted host. Without them an installed Flatpak was missing from the
+app grid and search (#294). So `droidc supervise` and `droidc user-services` put the user's
+(`$XDG_DATA_HOME/flatpak/exports/share`) and the system's (`/var/lib/flatpak/exports/share`) exports
+in front of `XDG_DATA_DIRS` (or the XDG default) before they start anything, each once, when the image
+has `/usr/bin/flatpak` (`data_dirs.rs`). They are listed even before the first install creates them,
+as Flatpak does; GLib picks the directory up when it appears. Installations added through
+`/etc/flatpak/installations.d` are not listed.
+
 Terminals get the session's display too (#169). droidc writes `$XDG_RUNTIME_DIR/droidc/session.env`
 (mode 0600, owned by the supervising pid) with `WAYLAND_DISPLAY` and the `XDG_*` desktop variables once
 the compositor's socket appears, and adds `DISPLAY` and `XAUTHORITY` once Xwayland's
