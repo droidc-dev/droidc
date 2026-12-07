@@ -634,7 +634,7 @@ mod tests {
         let (t, l) = setup();
         t.write(
             "units/top.target",
-            "[Unit]\nWants=a.service early.service\nRequires=b.service gone.service\nBefore=early.service\nBindsTo=c.service\n",
+            "[Unit]\nWants=a.service early.service\nRequires=b.service gone.service\nBefore=early.service\nBindsTo=c.service bound.service\n",
         );
         t.write("units/top.target.wants/d.service", "");
         for u in ["a", "b", "c", "d"] {
@@ -645,6 +645,8 @@ mod tests {
         }
         // Ordered the other way by the target's own Before=, with default dependencies of its own.
         t.write("units/early.service", "[Unit]\n");
+        // Bound, not wanted or required, with default dependencies of its own.
+        t.write("units/bound.service", "[Unit]\n");
         // Opts out of the target's ordering...
         t.write("units/top.target.wants/no.service", "");
         t.write("units/no.service", "[Unit]\nDefaultDependencies=no\n");
