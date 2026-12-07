@@ -301,9 +301,9 @@ impl Loader {
             return Link::Linked;
         };
         let absolute = normalize(&dir.join(&target));
-        if absolute == Path::new("/dev/null")
-            || fs::canonicalize(link).is_ok_and(|r| r == Path::new("/dev/null"))
-        {
+        // A link that only reaches /dev/null through other links is followed as a linked file, and
+        // masks when loading resolves it.
+        if absolute == Path::new("/dev/null") {
             return Link::Mask;
         }
         let in_path = absolute
@@ -1084,6 +1084,12 @@ mod tests {
         let u = l.load_str("link1.service").unwrap();
         assert_eq!(names(&u), ["link1.service"]);
         assert_eq!(u.value("Unit", "Description"), Some("linked"));
+        // Even when the file out there has a unit name of its own.
+        let named = t.write("elsewhere/other.service", "[Unit]\nDescription=named\n");
+        t.link("etc/link2.service", &named);
+        let u = l.load_str("link2.service").unwrap();
+        assert_eq!(names(&u), ["link2.service"]);
+        assert_eq!(u.value("Unit", "Description"), Some("named"));
 
         // A file in a higher-priority directory hides a link of the same name further down.
         t.write("usr/real.service", "[Unit]\n");
