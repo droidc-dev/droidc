@@ -502,9 +502,7 @@ impl Planner<'_> {
             pull,
         };
         if let Some(reasons) = self.jobs.get_mut(&key) {
-            if !reasons.contains(&reason) {
-                reasons.push(reason);
-            }
+            reasons.push(reason);
         } else {
             self.jobs.insert(key.clone(), vec![reason]);
             queue.push_back(key);
@@ -652,7 +650,8 @@ impl Planner<'_> {
             let victim = cycle
                 .iter()
                 .map(|unit| self.job_on(unit))
-                .find(|key| key != &self.anchor && !required.contains(key));
+                // The anchor is always required.
+                .find(|key| !required.contains(key));
             let Some(victim) = victim else {
                 return Err(TransactionError::OrderingCycle(cycle));
             };
