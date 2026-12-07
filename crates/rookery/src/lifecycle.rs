@@ -1139,6 +1139,8 @@ mod tests {
         assert!(accepts("exec", 101, true));
         assert!(!accepts("exec", 102, true));
         assert!(accepts("all", 102, true));
+        assert!(accepts("all", 100, false));
+        assert!(accepts("all", 101, false));
         assert!(!accepts("all", 102, false));
     }
 
@@ -1218,16 +1220,40 @@ mod tests {
         t.exit(100, 1);
         assert_eq!(t.state(), "stop-sigterm");
 
-        let mut t = service("Type=dbus\nBusName=org.example.A\nExecStart=/bin/main\n");
+        let mut t = service(
+            "Type=dbus\nBusName=org.example.A\nExecStart=/bin/main\nExecStartPost=/bin/post\n",
+        );
         assert_eq!(t.start(), ["timer 90", "spawn main /bin/main (fork)"]);
         assert_eq!(t.spawned(Role::Main, 100), [] as [String; 0]);
+        // Not a forking service: a found pid means nothing.
+        let a = t.service.main_pid_found(t.now, Some(5));
+        assert_eq!(a, []);
         let a = t.service.bus_name_acquired(t.now);
-        assert_eq!(t.show(a), ["timer off", "job Done"]);
+        assert_eq!(t.show(a), ["spawn control /bin/post"]);
+        t.spawned(Role::Control, 101);
+        assert_eq!(t.exit(101, 0), ["timer off", "job Done"]);
         // Out of turn, these do nothing.
         let a = t.service.bus_name_acquired(t.now);
         assert_eq!(a, []);
         let a = t.service.main_pid_found(t.now, Some(5));
         assert_eq!(a, []);
+        assert_eq!(t.service.main_pid(), Some(100));
+
+        // A forking service that is up ignores a late pid and bus name.
+        let mut t = service("Type=forking\nExecStart=/bin/daemon\nExecStartPost=/bin/post\n");
+        t.start();
+        t.spawned(Role::Control, 100);
+        t.exit(100, 0);
+        // The bus name is no forking service's business.
+        let a = t.service.bus_name_acquired(t.now);
+        assert_eq!(a, []);
+        t.service.main_pid_found(t.now, Some(101));
+        t.spawned(Role::Control, 102);
+        t.exit(102, 0);
+        assert_eq!(t.state(), "running");
+        let a = t.service.main_pid_found(t.now, Some(7));
+        assert_eq!(a, []);
+        assert_eq!(t.service.main_pid(), Some(101));
     }
 
     #[test]
@@ -1387,6 +1413,7 @@ mod tests {
         t.gone();
         assert_eq!(t.state(), "auto-restart");
         assert_eq!(t.service.result().as_str(), "signal");
+        assert_eq!(t.service.main_exit(), Some((None, Some(9))));
         // A stop while waiting to restart ends it.
         assert_eq!(t.stop(), ["timer off", "job Done"]);
         assert_eq!(t.state(), "dead");
@@ -1540,5 +1567,37 @@ mod tests {
             assert_eq!(result.as_str(), name);
         }
         assert_eq!(ActiveState::Inactive.as_str(), "inactive");
+    }
+
+    #[test]
+    fn stop_post_commands_run_on_through_failures_and_timeouts() {
+        let mut t = service(
+            "ExecStart=/bin/main\nExecStopPost=/bin/one\nExecStopPost=/bin/two\nTimeoutStopSec=5\n",
+        );
+        t.start();
+        t.spawned(Role::Main, 100);
+        t.stop();
+        t.killed(100, 15);
+        assert_eq!(t.gone(), ["spawn control /bin/one"]);
+        t.spawned(Role::Control, 101);
+        // A failing stop-post command doesn't stop the next one.
+        assert_eq!(t.exit(101, 1), ["spawn control /bin/two"]);
+        assert_eq!(t.service.result(), ServiceResult::ExitCode);
+        t.spawned(Role::Control, 102);
+        // One that takes too long is signalled with the rest.
+        assert_eq!(t.timer(5.0), ["kill All 15", "kill All 18", "timer 10"]);
+        assert_eq!(t.state(), "final-sigterm");
+        t.killed(102, 15);
+        t.gone();
+        assert_eq!(t.state(), "failed");
+    }
+
+    #[test]
+    fn a_control_process_killed_by_a_signal_has_failed() {
+        let mut t = service("ExecStartPre=/bin/pre\nExecStart=/bin/main\n");
+        t.start();
+        t.spawned(Role::Control, 10);
+        assert_eq!(t.killed(10, 9), ["kill All 15", "kill All 18"]);
+        assert_eq!(t.service.result(), ServiceResult::Signal);
     }
 }
