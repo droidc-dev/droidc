@@ -359,6 +359,8 @@ pub fn run(mode: SystemdMode, root: Option<&crate::layout::Root>, stay: bool) ->
     supervise::become_subreaper();
     let run = supervise::runtime_dir()?;
     std::env::set_var("XDG_RUNTIME_DIR", &run);
+    // For what the bus activates (a Flatpak's D-Bus service, Bazaar): see `data_dirs`.
+    crate::data_dirs::export_flatpak_exports();
     let p = paths(&run)?;
     let keeper_lock = open_lock(&p.keeper)?;
     // A supervisor probing for a keeper holds a shared lock for an instant; a keeper holds it for good.

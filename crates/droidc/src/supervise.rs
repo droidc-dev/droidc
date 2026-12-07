@@ -1329,6 +1329,8 @@ pub fn supervise_with(cmd: &[String], opts: &Opts) -> Result<i32> {
     become_subreaper();
     let dir = runtime_dir()?;
     std::env::set_var("XDG_RUNTIME_DIR", &dir);
+    // Flatpak apps in the app grid and for `gtk-launch`: nothing else here runs `flatpak.sh` (#294).
+    crate::data_dirs::export_flatpak_exports();
     // Links from terminals (sign-in flows, `xdg-open` outside the desktop) go to Android.
     let shim = std::path::Path::new(crate::open::SHIM).exists();
     if let Some(b) = crate::open::browser(std::env::var_os("BROWSER").as_deref(), shim) {
