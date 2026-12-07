@@ -637,22 +637,21 @@ mod tests {
             "[Unit]\nWants=a.service early.service\nRequires=b.service gone.service\nBefore=early.service\nBindsTo=c.service\n",
         );
         t.write("units/top.target.wants/d.service", "");
-        for u in ["a", "b", "c", "d", "early"] {
+        for u in ["a", "b", "c", "d"] {
             t.write(
                 &format!("units/{u}.service"),
                 "[Unit]\nDefaultDependencies=no\n",
             );
         }
+        // Ordered the other way by the target's own Before=, with default dependencies of its own.
+        t.write("units/early.service", "[Unit]\n");
         // Opts out of the target's ordering...
         t.write("units/top.target.wants/no.service", "");
         t.write("units/no.service", "[Unit]\nDefaultDependencies=no\n");
         // ...but only the other unit's own setting counts.
         t.write("units/a.service", "[Unit]\nDefaultDependencies=yes\n");
         t.write("units/late.target", "[Unit]\nWants=after-me.service\n");
-        t.write(
-            "units/after-me.service",
-            "[Unit]\nDefaultDependencies=no\nAfter=late.target\n",
-        );
+        t.write("units/after-me.service", "[Unit]\nAfter=late.target\n");
         let g = load(&l, "top.target");
         let after: Vec<String> = g
             .of(&n("top.target"), DependencyKind::After)
@@ -669,6 +668,11 @@ mod tests {
         assert!(g.has(
             &n("top.target"),
             DependencyKind::Before,
+            &n("shutdown.target")
+        ));
+        assert!(!g.has(
+            &n("top.target"),
+            DependencyKind::After,
             &n("shutdown.target")
         ));
 
