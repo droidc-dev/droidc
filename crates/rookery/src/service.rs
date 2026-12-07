@@ -1302,6 +1302,16 @@ mod tests {
         );
         assert_eq!(c.success_exit_status.codes, BTreeSet::from([1, 75]));
         assert_eq!(c.success_exit_status.signals, BTreeSet::from([9]));
+        assert!(!c.success_exit_status.is_empty());
+        let codes_only = ExitStatusSet {
+            codes: BTreeSet::from([1]),
+            signals: BTreeSet::new(),
+        };
+        let signals_only = ExitStatusSet {
+            codes: BTreeSet::new(),
+            signals: BTreeSet::from([9]),
+        };
+        assert!(!codes_only.is_empty() && !signals_only.is_empty());
         let w: Vec<String> = w.iter().map(ToString::to_string).collect();
         assert_eq!(
             w,
