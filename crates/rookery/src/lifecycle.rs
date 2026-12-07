@@ -209,6 +209,8 @@ pub struct Service {
     /// Whether the manager last said none of the service's processes are left.
     empty: bool,
     deadline: Option<Instant>,
+    /// The deadline the timeout setting gave, before `EXTEND_TIMEOUT_USEC=`.
+    configured_deadline: Option<Instant>,
     /// The main process's last exit: code, or signal.
     main_exit: Option<(Option<i32>, Option<i32>)>,
     /// A stop was asked for, so the service doesn't restart on its own.
@@ -234,6 +236,7 @@ impl Service {
             current: None,
             empty: true,
             deadline: None,
+            configured_deadline: None,
             main_exit: None,
             stop_requested: false,
             started: false,
@@ -449,11 +452,12 @@ impl Service {
                 self.main_pid = Some(pid);
             }
         }
+        // Past the configured timeout, the service must keep extending within the interval it
+        // last gave: the deadline is the later of the configured one and the latest extension.
         if let Some(extend) = notification.extend_timeout {
-            if let Some(deadline) = self.deadline {
-                let wanted = now + extend;
-                if wanted > deadline && self.state != SubState::AutoRestart {
-                    self.set_deadline(Some(wanted));
+            if let (Some(configured), Some(_)) = (self.configured_deadline, self.deadline) {
+                if self.state != SubState::AutoRestart {
+                    self.set_deadline(Some(configured.max(now + extend)));
                 }
             }
         }
@@ -472,6 +476,7 @@ impl Service {
             return Vec::new();
         }
         self.deadline = None;
+        self.configured_deadline = None;
         match self.state {
             // A start, or a stop command, that took too long.
             SubState::Condition
@@ -524,6 +529,9 @@ impl Service {
     }
 
     fn set_deadline(&mut self, deadline: Option<Instant>) {
+        if deadline.is_none() {
+            self.configured_deadline = None;
+        }
         if self.deadline != deadline {
             self.deadline = deadline;
             self.actions.push(Action::Timer(deadline));
@@ -531,7 +539,8 @@ impl Service {
     }
 
     fn arm(&mut self, now: Instant, timeout: Option<Duration>) {
-        self.set_deadline(timeout.map(|t| now + t));
+        self.configured_deadline = timeout.map(|t| now + t);
+        self.set_deadline(self.configured_deadline);
     }
 
     fn finish_job(&mut self, result: JobResult) {
@@ -1069,9 +1078,13 @@ mod tests {
             ["timer 25"]
         );
         assert_eq!(t.service.status(), Some("loading"));
-        // A shorter extension doesn't pull the deadline in.
+        // The extension is from now: a shorter one later pulls the deadline back in, but never
+        // before the configured timeout.
+        assert_eq!(t.notify(100, "EXTEND_TIMEOUT_USEC=1000000"), ["timer 10"]);
+        t.at(12.0);
+        assert_eq!(t.notify(100, "EXTEND_TIMEOUT_USEC=3000000"), ["timer 15"]);
         assert_eq!(
-            t.notify(100, "EXTEND_TIMEOUT_USEC=1000000"),
+            t.notify(100, "EXTEND_TIMEOUT_USEC=3000000"),
             [] as [String; 0]
         );
         assert_eq!(
@@ -1083,8 +1096,11 @@ mod tests {
         assert_eq!(t.state(), "running");
         t.notify(100, "MAINPID=150");
         assert_eq!(t.service.main_pid(), Some(150));
-        // READY=1 again changes nothing.
-        assert_eq!(t.notify(150, "READY=1"), [] as [String; 0]);
+        // READY=1 again changes nothing, and with no timeout running an extension has none to extend.
+        assert_eq!(
+            t.notify(150, "READY=1\nEXTEND_TIMEOUT_USEC=5000000"),
+            [] as [String; 0]
+        );
     }
 
     #[test]
