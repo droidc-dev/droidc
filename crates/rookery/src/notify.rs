@@ -12,6 +12,7 @@
 use std::io::{self, IoSliceMut};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -175,12 +176,11 @@ impl NotifySocket {
     ///
     /// # Errors
     ///
-    /// Binding or setting `SO_PASSCRED` failing.
+    /// Binding or setting `SO_PASSCRED` failing, including when something other than a socket is
+    /// at `path`: only a socket is replaced.
     pub fn bind(path: &Path) -> io::Result<NotifySocket> {
-        match std::fs::remove_file(path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+        if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
+            std::fs::remove_file(path)?;
         }
         let socket = UnixDatagram::bind(path)?;
         sockopt::set_socket_passcred(&socket, true)?;
@@ -221,7 +221,7 @@ impl NotifySocket {
                 &self.socket,
                 &mut [IoSliceMut::new(&mut data)],
                 &mut control,
-                RecvFlags::CMSG_CLOEXEC | RecvFlags::TRUNC,
+                RecvFlags::CMSG_CLOEXEC,
             )?;
             let mut received = Received {
                 pid: None,
@@ -240,10 +240,7 @@ impl NotifySocket {
                 }
             }
             // Dropping `received` closes any descriptors that did arrive.
-            if msg
-                .flags
-                .intersects(ReturnFlags::TRUNC | ReturnFlags::CTRUNC)
-            {
+            if msg.flags.contains(ReturnFlags::TRUNC) || msg.flags.contains(ReturnFlags::CTRUNC) {
                 continue;
             }
             received.notification = Notification::parse(&data[..msg.bytes]);
@@ -344,8 +341,8 @@ mod tests {
     fn receives_with_the_senders_credentials_and_descriptors() {
         let t = TempDir::new();
         let path = t.path().join("notify");
-        // A stale file at the path is replaced.
-        std::fs::write(&path, "").unwrap();
+        // A socket left at the path is replaced.
+        drop(UnixDatagram::bind(&path).unwrap());
         let socket = NotifySocket::bind(&path).unwrap();
         assert_eq!(socket.path(), path);
 
@@ -375,6 +372,8 @@ mod tests {
         let r = socket.recv().unwrap();
         assert!(r.notification.fdstore);
         assert_eq!(r.fds.len(), 1);
+        let flags = rustix::io::fcntl_getfd(&r.fds[0]).unwrap();
+        assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
 
         // An oversized message is dropped; the next one is read.
         socket.set_nonblocking(true).unwrap();
@@ -410,11 +409,20 @@ mod tests {
     }
 
     #[test]
-    fn bind_fails_where_it_cannot_replace_the_path() {
+    fn bind_replaces_only_a_socket() {
         let t = TempDir::new();
+        // A directory at the path is not replaced.
         let dir = t.path().join("a-directory");
         std::fs::create_dir(&dir).unwrap();
         assert!(NotifySocket::bind(&dir).is_err());
+        // Nor is anything else that isn't a socket.
+        let file = t.path().join("a-file");
+        std::fs::write(&file, "keep").unwrap();
+        assert!(NotifySocket::bind(&file).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
+        // Nothing at the path is the usual case.
+        let fresh = t.path().join("fresh");
+        assert_eq!(NotifySocket::bind(&fresh).unwrap().path(), fresh);
         assert!(NotifySocket::bind(&t.path().join("missing/notify")).is_err());
     }
 }
