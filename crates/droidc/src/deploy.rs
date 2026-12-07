@@ -1853,14 +1853,35 @@ mod tests {
             .iter()
             .any(|b| b.guest == "/run/droidc/android-fonts" && b.host == fonts.to_str().unwrap()));
         assert!(both.env["FONTCONFIG_FILE"].starts_with("/run/droidc/fontconfig-"));
+        // Only the image's own copy: chroot binds over that one, as phosh-session falls back to it.
         let chroot = crate::status::shell_spec(&root, Launcher::Chroot).unwrap();
         assert!(!chroot.binds.iter().any(|b| b.guest == config.guest));
+        let fallback = chroot
+            .binds
+            .iter()
+            .find(|b| b.guest == "/usr/share/phosh/phoc.ini")
+            .unwrap();
+        assert_eq!(fallback.host, config.host);
+        let LauncherSpec::Chroot { warnings, .. } = chroot.launcher else {
+            panic!("expected chroot");
+        };
+        assert!(!warnings.iter().any(|w| w.contains("Phosh config bind")));
+        // Neither file: nothing to bind over, and nothing created in the image.
+        let share_dir = share.parent().unwrap();
+        fs::set_permissions(share_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_file(&share).unwrap();
+        let chroot = crate::status::shell_spec(&root, Launcher::Chroot).unwrap();
+        assert!(!chroot
+            .binds
+            .iter()
+            .any(|b| b.guest.ends_with("phosh/phoc.ini")));
         let LauncherSpec::Chroot { warnings, .. } = chroot.launcher else {
             panic!("expected chroot");
         };
         assert!(warnings
             .iter()
             .any(|w| w.contains("Phosh config bind skipped")));
+        fs::write(&share, "[output:WL-1]\nmode = 360x720\n").unwrap();
         assert!(!rootfs.join("etc/phosh").exists());
         // Still prepared, for a phoc the session starts itself, and nothing written into the image.
         assert_eq!(

@@ -11,7 +11,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 pub const TARGET: &str = "/etc/phosh/phoc.ini";
-const DEFAULT: &str = "/usr/share/phosh/phoc.ini";
+pub const DEFAULT: &str = "/usr/share/phosh/phoc.ini";
 
 pub fn path(root: &Root) -> PathBuf {
     root.cdir.join("phoc/phoc.ini")
