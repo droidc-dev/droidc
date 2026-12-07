@@ -267,16 +267,33 @@ pub(crate) fn shell_spec_with_fonts(
     let mut phoc_warning = None;
     if catalog.sessions.iter().any(|entry| entry.nested_phosh()) {
         let guest = crate::apps::GuestFs::for_root(root)?;
-        let target = guest.host(Path::new(crate::phoc::TARGET));
-        if launcher == Launcher::Chroot && !target.is_some_and(|p| p.is_file()) {
-            phoc_warning = Some(
-                "nested Phosh config bind skipped: /etc/phosh/phoc.ini is missing in the deployment"
-                    .to_string(),
-            );
+        // Always prepared: it is droidc's own file, under the container's state, so a session that
+        // starts phoc itself can name it (`-C`) even where there is nothing to bind it over.
+        let file = crate::phoc::prepare(root, &guest)?;
+        let is_file = |name: &str| {
+            guest
+                .host(Path::new(name))
+                .is_some_and(|p| fs::metadata(p).is_ok_and(|m| m.is_file()))
+        };
+        // phosh-session passes phoc `/etc/phosh/phoc.ini`, else the image's own copy. The chroot
+        // launcher would create a missing bind target inside the deployment, so it binds over
+        // whichever of them exists; proot can bind a missing destination.
+        let target = if launcher == Launcher::Chroot && !is_file(crate::phoc::TARGET) {
+            is_file(crate::phoc::DEFAULT).then_some(crate::phoc::DEFAULT)
         } else {
-            let file = crate::phoc::prepare(root, &guest)?;
-            let file = std::path::absolute(file).context("absolute Phosh config path")?;
-            binds.push(bind(file.display().to_string(), crate::phoc::TARGET));
+            Some(crate::phoc::TARGET)
+        };
+        match target {
+            Some(target) => {
+                let file = std::path::absolute(file).context("absolute Phosh config path")?;
+                binds.push(bind(file.display().to_string(), target));
+            }
+            None => {
+                phoc_warning = Some(
+                    "nested Phosh config bind skipped: the deployment has no /etc/phosh/phoc.ini or /usr/share/phosh/phoc.ini"
+                        .to_string(),
+                );
+            }
         }
     }
     // The guest droidc lives at a host path only the launcher knows (Selkie's libdroidc-guest.so), so

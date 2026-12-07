@@ -1308,7 +1308,7 @@ pub fn supervise_with(cmd: &[String], opts: &Opts) -> Result<i32> {
         ),
         None => None,
     };
-    let spec = entry.as_ref().and_then(|e| e.spec.clone());
+    let mut spec = entry.as_ref().and_then(|e| e.spec.clone());
     if spec.is_none() && cmd.is_empty() {
         return Err(Error::invalid("supervise needs a command after --"));
     }
@@ -1316,6 +1316,14 @@ pub fn supervise_with(cmd: &[String], opts: &Opts) -> Result<i32> {
         let so = opts.session.as_ref().expect("session entry");
         if let Err(e) = crate::phoc::set_scale(&so.root, so.params.scale) {
             eprintln!("warn: could not configure nested Phosh output: {e}");
+        }
+        // A phoc the session starts itself reads `phoc.ini` from its working directory, not the
+        // file bound over `/etc/phosh/phoc.ini`: name ours.
+        if let Some(s) = spec.as_mut() {
+            let config = crate::phoc::path(&so.root);
+            if let Some(argv) = crate::phoc::with_config(&s.exec, &config) {
+                s.exec = argv;
+            }
         }
     }
     if spec
@@ -3189,6 +3197,45 @@ mod tests {
         } else {
             std::env::remove_var("WLR_BACKENDS");
         }
+        // A session that starts phoc itself is told which file to read; one that names its own keeps it.
+        fs::create_dir(d.path().join("bin")).unwrap();
+        let direct = script(
+            &d.path().join("bin"),
+            "phoc",
+            &format!("printf '%s' \"$*\" > {}", o("args.out")),
+        );
+        let mut direct_opts = session_opts(
+            d.path(),
+            SessionSpec {
+                name: Some("Phosh".into()),
+                exec: vec![direct.clone(), "-E".into(), "phosh-session".into()],
+                services: vec![],
+                ..spec.clone()
+            },
+        );
+        direct_opts.session.as_mut().unwrap().params.scale = 2.0;
+        // No `shell-spec` prepared the file: the session makes it.
+        fs::remove_dir_all(d.path().join("phoc")).unwrap();
+        assert_eq!(supervise_with(&[], &direct_opts).unwrap(), 0);
+        assert_eq!(
+            fs::read_to_string(o("args.out")).unwrap(),
+            format!("-C {} -E phosh-session", o("phoc/phoc.ini"))
+        );
+        assert_eq!(
+            fs::read_to_string(o("phoc/phoc.ini")).unwrap(),
+            "[output:WL-1]\nscale = 2\n"
+        );
+        let own_opts = session_opts(
+            d.path(),
+            SessionSpec {
+                name: Some("Phosh".into()),
+                exec: vec![direct, "-C".into(), "/mine.ini".into()],
+                services: vec![],
+                ..spec.clone()
+            },
+        );
+        assert_eq!(supervise_with(&[], &own_opts).unwrap(), 0);
+        assert_eq!(fs::read_to_string(o("args.out")).unwrap(), "-C /mine.ini");
 
         // The session's display is recorded for terminals once its own sockets answer, then removed.
         {

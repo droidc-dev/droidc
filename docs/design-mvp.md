@@ -536,9 +536,15 @@ gnome-shell 50 aborts without a connection), the `services`, then by renderer:
   Phosh session is available, `shell-spec` prepares a container-owned `phoc/phoc.ini` and binds it
   over `/etc/phosh/phoc.ini`; `supervise` copies the image's `/etc/phosh/phoc.ini` (else
   `/usr/share/phosh/phoc.ini`, else empty), setting `[output:WL-1]`'s `scale` to the session scale
-  and removing its `mode` before starting Phosh. The bound file is updated in place. Chroot skips
-  the bind with a warning if the destination file is absent, to avoid creating it in the deployment;
-  proot can bind a missing destination. A command given after `--` runs as an extra client.
+  and removing its `mode` before starting Phosh. The bound file is updated in place. Chroot, whose
+  launcher would create a missing bind target inside the deployment, binds over `/etc/phosh/phoc.ini` when
+  the image has it, else over `/usr/share/phosh/phoc.ini` (the file `phosh-session` falls back to),
+  else skips the bind with a warning; proot can bind a missing destination. `shell-spec` prepares
+  the container's file either way, and `supervise` makes it if nothing did. phoc reads `phoc.ini`
+  from its working directory unless given `-C`,
+  so when the session's `Exec` starts `phoc` itself with no `-C`/`--config`, `supervise` adds
+  `-C <container>/phoc/phoc.ini`, which is reachable under `/run/droidc/root` with or without the bind.
+  A command given after `--` runs as an extra client.
 - `screencast`: `exec` with `WAYLAND_DISPLAY` unset, then `droidc bridge --width W --height H` (or the
   command given after `--`). The bridge waits for the ScreenCast service, records a monitor with a
   linked RemoteDesktop session: the compositor's first monitor (`Meta-0` from `--virtual-monitor
