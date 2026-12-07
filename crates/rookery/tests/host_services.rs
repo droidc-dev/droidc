@@ -14,7 +14,7 @@ use rookery::service::{KillMode, NotifyAccess, Restart, ServiceConfig, ServiceTy
 use rookery::specifier::SpecContext;
 use rookery::{time, Loader, Scope, SearchPath, UnitType};
 
-const PROPERTIES: &str = "Type,Restart,RemainAfterExit,NotifyAccess,KillMode,KillSignal,TimeoutStartUSec,RestartUSec,NeedDaemonReload,LoadState,FragmentPath";
+const PROPERTIES: &str = "Type,Restart,RemainAfterExit,NotifyAccess,KillMode,KillSignal,TimeoutStartUSec,RestartUSec,NeedDaemonReload,LoadState";
 
 #[test]
 fn service_settings_match_the_running_systemd() {
@@ -39,24 +39,18 @@ fn service_settings_match_the_running_systemd() {
         let explicit_timeout = ["TimeoutStartSec", "TimeoutSec"]
             .iter()
             .any(|k| unit.value("Service", k).is_some());
-        let fragment = unit
-            .fragment
-            .as_ref()
-            .map(|f| f.display().to_string())
-            .unwrap_or_default();
-        ours.push((name, config, explicit_timeout, fragment));
+        ours.push((name, config, explicit_timeout));
     }
     let mut mismatches = Vec::new();
     let mut compared = 0;
     for chunk in ours.chunks(32) {
-        let theirs = show(chunk.iter().map(|(n, ..)| n.as_str()));
-        let exec_starts = exec_start_lines(chunk.iter().map(|(n, ..)| n.as_str()));
-        for ((name, c, explicit_timeout, fragment), props) in chunk.iter().zip(theirs) {
-            // Files changed or installed since systemd last loaded its units (the CI runner installs
-            // packages after boot) say nothing about parsing.
+        let theirs = show(chunk.iter().map(|(n, _, _)| n.as_str()));
+        let exec_starts = exec_start_lines(chunk.iter().map(|(n, _, _)| n.as_str()));
+        for ((name, c, explicit_timeout), props) in chunk.iter().zip(theirs) {
+            // A file changed since systemd loaded it, or installed after systemd found it missing
+            // (the CI runner installs dbus-broker after boot), says nothing about parsing.
             let stale = props.get("NeedDaemonReload").map(String::as_str) == Some("yes")
-                || props.get("LoadState").map(String::as_str) != Some("loaded")
-                || props.get("FragmentPath") != Some(fragment);
+                || props.get("LoadState").map(String::as_str) != Some("loaded");
             if stale {
                 continue;
             }
