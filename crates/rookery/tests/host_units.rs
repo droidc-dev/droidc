@@ -5,9 +5,10 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 
+use rookery::graph::{DependencyGraph, DependencyKind};
 use rookery::loader::LoadState;
 use rookery::paths::UserDirs;
-use rookery::{options, Loader, Scope, SearchPath};
+use rookery::{options, Loader, Scope, SearchPath, UnitName};
 
 #[test]
 fn loads_every_host_system_unit() {
@@ -190,6 +191,77 @@ fn systemd_show<'a>(
                 .collect()
         })
         .collect()
+}
+
+/// The other differential check: the dependencies of everything `default.target` reaches. Every
+/// edge Rookery records, declared or default, systemd has too, on the same unit. systemd also lists
+/// the mirrored side of `Before=`/`After=` and `Conflicts=`, and implicit dependencies of unit types
+/// Rookery doesn't model yet, so only this direction is checked. Units systemd hasn't reloaded since
+/// their files changed are reported, not compared.
+#[test]
+fn system_default_target_dependencies_match_the_running_systemd() {
+    compare_default_target(Scope::System);
+}
+
+/// The same for the user manager, where the tests run in a session that has one.
+#[test]
+fn user_default_target_dependencies_match_the_running_systemd() {
+    compare_default_target(Scope::User);
+}
+
+fn compare_default_target(scope: Scope) {
+    if !Path::new("/usr/lib/systemd/system").is_dir() || !manager_reachable(scope) {
+        eprintln!("no running {scope:?} systemd to compare with, skipping");
+        return;
+    }
+    let loader = Loader::new(SearchPath::new(scope, &UserDirs::from_env(), None));
+    let root = UnitName::parse("default.target").unwrap();
+    let graph = DependencyGraph::load(&loader, &root, scope);
+    let loaded: Vec<String> = graph
+        .units()
+        .values()
+        .filter(|u| u.state == LoadState::Loaded)
+        .map(|u| u.id.to_string())
+        .collect();
+    let mut ids = Vec::new();
+    let mut stale = Vec::new();
+    for chunk in loaded.chunks(64) {
+        let reload = systemd_show(scope, "NeedDaemonReload", chunk.iter().map(String::as_str));
+        for (id, need) in chunk.iter().zip(reload) {
+            if need.contains("yes") {
+                stale.push(id.clone());
+            } else {
+                ids.push(id.as_str());
+            }
+        }
+    }
+    let mut mismatches = Vec::new();
+    let mut edges = 0;
+    for kind in DependencyKind::ALL {
+        for chunk in ids.chunks(64) {
+            let theirs = systemd_show(scope, kind.key(), chunk.iter().copied());
+            for (id, systemd) in chunk.iter().zip(theirs) {
+                let from = UnitName::parse(id).unwrap();
+                for edge in graph.of(&from, kind) {
+                    edges += 1;
+                    if !systemd.contains(&edge.to.to_string()) {
+                        let default = if edge.implicit { " (default)" } else { "" };
+                        mismatches.push(format!(
+                            "{id}: {}={}{default} not in systemd's {systemd:?}",
+                            kind.key(),
+                            edge.to
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    eprintln!(
+        "compared {edges} dependencies of {} units with the {scope:?} systemd",
+        ids.len()
+    );
+    report("units systemd needs to reload", &stale);
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
 /// systemctl prints a name with a backslash in it quoted, its backslashes doubled.
