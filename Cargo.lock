@@ -1721,6 +1721,9 @@ dependencies = [
 [[package]]
 name = "rookery"
 version = "0.1.0"
+dependencies = [
+ "rustix",
+]
 
 [[package]]
 name = "rustix"
