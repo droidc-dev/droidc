@@ -26,7 +26,8 @@
 //!   the two are already ordered the other way by an explicit `Before=`/`After=`, or the unit didn't
 //!   load (the man pages don't say so; a running systemd does it).
 //!
-//! Unit names in dependency settings keep their `\` escapes ([`syntax::split_unit_names`]).
+//! Unit names in dependency settings keep their `\` escapes ([`syntax::split_unit_names`]), and a
+//! template is filled with the declaring unit's instance, or its name if it has none.
 //!
 //! Other unit types are not phase 1 of the stand-in (`docs/design/systemd-standin.md`) and get no
 //! default dependencies here yet.
@@ -312,10 +313,23 @@ impl<'a> GraphBuilder<'a> {
     }
 
     fn add(&mut self, from: &LoadedUnit, kind: DependencyKind, value: &str, implicit: bool) {
-        let requested = match UnitName::parse(value) {
+        let mut requested = match UnitName::parse(value) {
             Ok(name) => name,
             Err(e) => return self.warn(from, kind, value, &e.to_string()),
         };
+        // A template named in a dependency is instantiated with the declaring unit's instance, or
+        // with its name when it has none (not in the man pages; a running systemd shows
+        // `Before=sshd@.service` in `sshd-keygen.service` as `sshd@sshd-keygen.service`).
+        if requested.is_template() {
+            let instance = if from.id.is_instance() {
+                from.id.instance()
+            } else {
+                from.id.prefix()
+            };
+            if let Some(name) = requested.instantiate(instance) {
+                requested = name;
+            }
+        }
         let to = match self.ids.get(&requested) {
             Some(id) => id.clone(),
             None => self.insert(&requested, kind.loads_target()),
@@ -762,6 +776,32 @@ mod tests {
             ]
         );
         assert_eq!(explicit(&g), ["top.target Wants ok.service"]);
+    }
+
+    #[test]
+    fn templates_are_filled_from_the_declaring_unit() {
+        let (t, l) = setup();
+        t.write(
+            "units/sshd-keygen.service",
+            "[Unit]\nDefaultDependencies=no\nBefore=sshd@.service\nWants=helper@.service\n",
+        );
+        t.write(
+            "units/getty@.service",
+            "[Unit]\nDefaultDependencies=no\nAfter=setup@.service\n",
+        );
+        let g = load(&l, "sshd-keygen.service");
+        assert_eq!(
+            explicit(&g),
+            [
+                "sshd-keygen.service Wants helper@sshd-keygen.service",
+                "sshd-keygen.service Before sshd@sshd-keygen.service",
+            ]
+        );
+        let g = load(&l, "getty@tty1.service");
+        assert_eq!(
+            explicit(&g),
+            ["getty@tty1.service After setup@tty1.service"]
+        );
     }
 
     #[test]
