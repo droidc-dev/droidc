@@ -874,5 +874,7 @@ watched session service. `Inhibit`/`Uninhibit` keep inhibitors (with `Inhibitor`
 shell's log-out dialog) and publish their flags as `InhibitedActions`, which host-link turns into
 `keep-awake`; an inhibitor goes when its caller leaves the bus. `Setenv` (Mutter's `DISPLAY`) updates the
 bus's activation environment and the user manager's. `RegisterClient` hands out a path and nothing more.
+`Renderer` is `llvmpipe` in a software-rendered session: when it is empty, Settings' About page runs its
+GL helper synchronously, without `LIBGL_ALWAYS_SOFTWARE`, and stops responding until it exits (#303).
 `Logout` ends the session: the stand-in exits 64 and the supervisor stops the session with status 0.
 `Shutdown` and `Reboot` are refused, and `CanShutdown` is false. A real gnome-session keeps the name.
