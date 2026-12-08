@@ -147,7 +147,17 @@ From the image's unit search path (`/etc/systemd/system`, `/run/systemd/system`,
 (`*.d/*.conf`), `.wants/` and `.requires/` directories, aliases, templates (`foo@.service`), masks
 (`/dev/null` symlinks) and presets.
 
-- Types: `.service`, `.target`, `.scope` (transient only), `.slice` (accepted, no effect).
+- Types: `.service`, `.target`, `.scope` (transient only), `.slice` (accepted, no effect). A start job on
+  any other type the planner reaches (for example the `dbus.socket` that `Type=dbus` implies, or a
+  `.mount` an image `Requires=`) does this, as decided on #129 (`rookery::executor`):
+  - `.socket`, `.mount`, `.device`: counted as active at once, since the container provides mounts and
+    devices. A socket counted as active does no socket activation; that comes with the socket work
+    under "Later". A stop job only marks the unit inactive.
+  - `.timer`, `.path`, and every other type the stand-in doesn't run (`.automount`, `.swap`, a `.scope`
+    from a file): skipped. The job finishes as done and the unit stays inactive, so a `Requires=` on it
+    doesn't fail its dependents. A notice is logged once per unit.
+  - For the same reason a `Requisite=` check on any of these types passes, whether or not the unit was
+    started.
 - Service `Type=`: `simple`, `exec`, `forking` (with `PIDFile=`), `oneshot` (with
   `RemainAfterExit=`), `notify` and `notify-reload`, `dbus` (with `BusName=`).
 - Dependencies and ordering: `Wants`, `Requires`, `Requisite`, `BindsTo`, `PartOf`, `Conflicts`,
@@ -179,7 +189,8 @@ From the image's unit search path (`/etc/systemd/system`, `/run/systemd/system`,
 - Timers (`.timer`, `OnCalendar`, `OnUnitActiveSec`), paths (`.path`).
 - `systemd-run` transient services with properties beyond `ExecStart`.
 - `.mount`, `.automount`, `.swap`, `.device`: accepted and reported `active` or `inactive` from
-  `/proc/self/mountinfo`; never mounted (an app can't).
+  `/proc/self/mountinfo`; never mounted (an app can't). Until then, mounts and devices count as active
+  when started, and automounts and swaps are skipped (see "Units: phase 1").
 
 ### Never (logged, see below)
 
