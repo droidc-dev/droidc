@@ -21,7 +21,9 @@
 //! - One job per unit. A new job of the same kind joins the queued one; one of the other kind
 //!   replaces a job still waiting (which ends `canceled`), and a stop replaces a running start
 //!   (cancelling it, as the lifecycle does). A start that arrives while a stop runs waits for the
-//!   stop to finish.
+//!   stop to finish, and so does one that arrives while a service stops on its own (its main
+//!   process gone, `ExecStopPost=` running, no job). One that arrives during an automatic restart
+//!   ends with that restart.
 //! - A job waits while a job it is ordered after is queued or running. The order is worked out
 //!   from `After=`/`Before=` between the units of all queued jobs, by the planner's rule (starts in
 //!   that order, stops in the reverse, a stop before a start), so jobs of different transactions
@@ -717,15 +719,11 @@ impl Executor {
         let Some(Kind::Service(s)) = self.units.get_mut(unit) else {
             return;
         };
-        let idle = |state| {
-            matches!(
-                state,
-                SubState::Dead | SubState::Failed | SubState::AutoRestart
-            )
-        };
-        let before = s.state();
+        // A new activation, however it came about: from dead, a restart, or a start that waited
+        // for the service to stop on its own (from a stopping state straight to starting).
+        let before = s.activations();
         let actions = call(s);
-        if idle(before) && !idle(s.state()) {
+        if s.activations() != before {
             self.effects
                 .push(Effect::NewInvocation { unit: unit.clone() });
         }
@@ -1401,6 +1399,66 @@ mod tests {
                 "b.target start done"
             ]
         );
+    }
+
+    #[test]
+    fn a_start_waits_for_a_stop_the_service_began_on_its_own() {
+        let mut t = units(&[(
+            "a.service",
+            "[Service]\nExecStart=/bin/a\nExecStopPost=/bin/clean\n",
+        )]);
+        t.request("a.service", JobType::Start);
+        assert_eq!(
+            t.spawned("a.service", Role::Main, 10),
+            ["a.service timer off", "a.service start done"]
+        );
+        // The main process fails; ExecStopPost= runs, and no job is queued.
+        t.exit("a.service", 10, 1);
+        assert_eq!(t.state("a.service"), "deactivating");
+        assert!(t.ex.jobs().is_empty());
+        // A start now waits for the stop, then runs under a new invocation.
+        assert_eq!(t.request("a.service", JobType::Start), [] as [String; 0]);
+        t.spawned("a.service", Role::Control, 11);
+        assert_eq!(
+            t.exit("a.service", 11, 0),
+            [
+                "a.service kill Unit 15",
+                "a.service kill Unit 18",
+                "a.service new invocation",
+                "a.service spawn Main /bin/a"
+            ]
+        );
+        assert_eq!(
+            t.spawned("a.service", Role::Main, 12),
+            ["a.service timer off", "a.service start done"]
+        );
+        assert_eq!(t.state("a.service"), "active");
+        assert!(t.ex.jobs().is_empty());
+    }
+
+    #[test]
+    fn a_start_joins_an_automatic_restart_under_way() {
+        let mut t = units(&[(
+            "r.service",
+            "[Service]\nExecStartPre=/bin/pre\nExecStart=/bin/r\nRestart=always\n",
+        )]);
+        t.request("r.service", JobType::Start);
+        t.spawned("r.service", Role::Control, 9);
+        t.exit("r.service", 9, 0);
+        t.spawned("r.service", Role::Main, 10);
+        t.exit("r.service", 10, 0);
+        let later = t.now + std::time::Duration::from_secs(1);
+        t.ex.timer(&n("r.service"), later);
+        assert_eq!(t.state("r.service"), "activating");
+        assert!(t.ex.jobs().is_empty());
+        assert_eq!(t.request("r.service", JobType::Start), [] as [String; 0]);
+        t.spawned("r.service", Role::Control, 11);
+        t.exit("r.service", 11, 0);
+        assert_eq!(
+            t.spawned("r.service", Role::Main, 12),
+            ["r.service timer off", "r.service start done"]
+        );
+        assert!(t.ex.jobs().is_empty());
     }
 
     #[test]
