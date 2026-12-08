@@ -31,17 +31,35 @@ fn sh(script: &str, id: &str) -> ExecPlan {
     }
 }
 
-/// Kills what a test leaves running, by pid.
+/// Kills what a test leaves running, by pid: only those still this process's own children (it is
+/// their subreaper), so a pid reused by another process since is never signalled.
 struct Cleanup(Vec<u32>);
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
         for pid in &self.0 {
+            if !is_own_child(*pid) {
+                continue;
+            }
             if let Some(p) = rustix::process::Pid::from_raw(i32::try_from(*pid).unwrap()) {
                 let _ = rustix::process::kill_process(p, rustix::process::Signal::KILL);
             }
         }
     }
+}
+
+/// Whether `pid` is a running child of this process, from `/proc/<pid>/stat`.
+fn is_own_child(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some(rest) = stat.rfind(')').map(|i| &stat[i + 1..]) else {
+        return false;
+    };
+    let mut fields = rest.split_whitespace();
+    let state = fields.next();
+    let ppid = fields.next().and_then(|p| p.parse::<u32>().ok());
+    !matches!(state, Some("Z" | "X") | None) && ppid == Some(std::process::id())
 }
 
 /// Polls until `done` says the events so far are enough, or five seconds pass.

@@ -19,8 +19,9 @@
 //! 4. `Environment=`;
 //! 5. `EnvironmentFile=`s, in order.
 //!
-//! Every process is started in a session of its own (`setsid`), so the manager can signal what's
-//! left of it by process group too, and `NoNewPrivileges=yes` is applied with `prctl`. `std`'s
+//! Every process is started in a session of its own (`setsid`), as systemd does, so it has no
+//! controlling terminal and isn't in the manager's process group; nothing signals by process group,
+//! the tracker signals each process by its pid. `NoNewPrivileges=yes` is applied with `prctl`. `std`'s
 //! `Command` reports a failed `execve` from `spawn`, so the lifecycle's `after_exec: false` (report
 //! the fork alone) can't be honoured: a `Type=simple` service whose program can't be executed fails
 //! its start with `Result=resources` here, where systemd lets the start succeed and the service
