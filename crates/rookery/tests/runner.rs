@@ -39,11 +39,11 @@ struct Guard<'a>(&'a mut Runner, PathBuf);
 
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
+        // Through the tracker, which signals a pid only while it is still the process it
+        // tracked.
         for unit in UNITS {
             for pid in self.0.tracker().pids(&n(unit)) {
-                if let Some(p) = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()) {
-                    let _ = rustix::process::kill_process(p, rustix::process::Signal::KILL);
-                }
+                let _ = self.0.tracker().signal_pid(pid, 9);
             }
         }
         let _ = std::fs::remove_dir_all(&self.1);

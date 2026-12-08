@@ -363,7 +363,8 @@ impl Runner {
         }
     }
 
-    /// `Type=forking`: the pid in `PIDFile=`, or with `GuessMainPID=`, the unit's one process.
+    /// `Type=forking`: the pid in `PIDFile=`, if it is one of the unit's processes (tracked for it,
+    /// or carrying its `$INVOCATION_ID`), or with `GuessMainPID=`, the unit's one process.
     fn find_main_pid(
         &mut self,
         unit: &UnitName,
@@ -376,13 +377,14 @@ impl Runner {
                 .and_then(|t| t.trim().parse::<u32>().ok())
                 .filter(|p| *p > 0);
             match pid {
+                // Only a process of the unit's own, never just any live pid, which would then be
+                // signalled and reaped as the unit's.
                 Some(pid) => {
-                    self.tracker.adopt(unit, pid);
-                    if self.tracker.unit_of(pid) == Some(unit) {
+                    if self.tracker.adopt(unit, pid) {
                         return Some(pid);
                     }
                     self.log.push(format!(
-                        "{unit}: PID {pid} in {} is not running",
+                        "{unit}: PID {pid} in {} is not running or not one of the unit's processes",
                         path.display()
                     ));
                 }
