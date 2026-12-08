@@ -16,8 +16,8 @@
 //!   tracked processes are reaped by their parents; the tracker notices them gone from `/proc`,
 //!   checking the start time so a reused pid isn't mistaken for the old process.
 //! - A pidfd is kept for each child, where the kernel and proot allow `pidfd_open`, so a driver can
-//!   wake when one exits ([`Tracker::wake_fds`]) and signals reach the right process. Elsewhere it
-//!   polls.
+//!   wake when one exits ([`Tracker::wake_fds`]) and signals reach the right process. Elsewhere,
+//!   and on Android, where rustix offers no pidfds, it polls.
 //!
 //! [`Tracker::poll`] reports what changed: every tracked process that exited, then every unit
 //! whose last process went, in the order [`crate::lifecycle::Service`] wants them (`exited`, then
@@ -31,9 +31,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 use rustix::io::Errno;
-use rustix::process::{
-    kill_process, pidfd_open, pidfd_send_signal, waitpid, Pid, PidfdFlags, Signal, WaitOptions,
-};
+use rustix::process::{kill_process, waitpid, Pid, Signal, WaitOptions};
 
 use crate::name::UnitName;
 
@@ -176,7 +174,7 @@ impl Tracker {
     fn insert(&mut self, unit: &UnitName, pid: u32, child: bool) {
         let start_time = self.stat(pid).map(|s| s.start_time);
         let pidfd = if child && self.real {
-            raw_pid(pid).and_then(|p| pidfd_open(p, PidfdFlags::empty()).ok())
+            open_pidfd(pid)
         } else {
             None
         };
@@ -274,7 +272,7 @@ impl Tracker {
         }
         let sig = signal_from_raw(signal).ok_or(io::ErrorKind::Unsupported)?;
         if let Some(fd) = &tracked.pidfd {
-            return Ok(pidfd_send_signal(fd, sig)?);
+            return send_through_pidfd(fd, sig);
         }
         // Without a pidfd, make sure the pid is still the process that was tracked.
         let same = self
@@ -333,8 +331,7 @@ impl Tracker {
                 if !t.child && !t.not_waitable {
                     t.child = true;
                     if self.real {
-                        t.pidfd =
-                            raw_pid(pid).and_then(|p| pidfd_open(p, PidfdFlags::empty()).ok());
+                        t.pidfd = open_pidfd(pid);
                     }
                 }
                 continue;
@@ -386,6 +383,28 @@ impl Tracker {
     fn stat(&self, pid: u32) -> Option<Stat> {
         read_stat(&self.proc, pid)
     }
+}
+
+/// A pidfd for `pid`, where the kernel (and proot) allow one.
+#[cfg(target_os = "linux")]
+fn open_pidfd(pid: u32) -> Option<OwnedFd> {
+    rustix::process::pidfd_open(raw_pid(pid)?, rustix::process::PidfdFlags::empty()).ok()
+}
+
+/// rustix has pidfds on Linux only, not on Android, where the tracker polls instead.
+#[cfg(not(target_os = "linux"))]
+fn open_pidfd(_pid: u32) -> Option<OwnedFd> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn send_through_pidfd(fd: &OwnedFd, sig: Signal) -> io::Result<()> {
+    Ok(rustix::process::pidfd_send_signal(fd, sig)?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn send_through_pidfd(_fd: &OwnedFd, _sig: Signal) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 fn raw_pid(pid: u32) -> Option<Pid> {
