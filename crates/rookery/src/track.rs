@@ -198,6 +198,30 @@ impl Tracker {
             .insert(invocation_id.to_string(), unit.clone());
     }
 
+    /// Tracks `pid`, found for `unit` some other way (a `PIDFile=`), as the manager's child if it
+    /// is one. Does nothing if it is tracked already or gone.
+    pub fn adopt(&mut self, unit: &UnitName, pid: u32) {
+        if self.procs.contains_key(&pid) {
+            return;
+        }
+        if let Some(stat) = self.stat(pid).filter(|s| s.live) {
+            self.insert(unit, pid, stat.ppid == self.manager, Some(stat.start_time));
+        }
+    }
+
+    /// The unit `pid` belongs to: a tracked process's, or that of the `$INVOCATION_ID` in its
+    /// environment, which tracks it from now on. For a notification from a process forked since
+    /// the last poll.
+    pub fn claim(&mut self, pid: u32) -> Option<UnitName> {
+        if let Some(t) = self.procs.get(&pid) {
+            return Some(t.unit.clone());
+        }
+        let unit =
+            invocation_id(&self.proc, pid).and_then(|id| self.invocations.get(&id).cloned())?;
+        self.adopt(&unit, pid);
+        Some(unit)
+    }
+
     /// Stops tracking `unit`: its processes are left alone and its orphans no longer claimed.
     pub fn forget(&mut self, unit: &UnitName) {
         self.procs.retain(|_, t| &t.unit != unit);
@@ -219,6 +243,12 @@ impl Tracker {
             .filter(|(_, t)| &t.unit == unit)
             .map(|(pid, _)| *pid)
             .collect()
+    }
+
+    /// Whether no process at all is tracked.
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        self.procs.is_empty()
     }
 
     /// Whether `unit` has no tracked processes.
@@ -729,6 +759,30 @@ mod tests {
         assert_eq!(t.poll(), []);
         assert_eq!(t.pids(&n("b.service")), [] as [u32; 0]);
         assert_eq!(t.pids(&n("a.service")), [1001]);
+    }
+
+    #[test]
+    fn processes_found_otherwise_are_adopted() {
+        let p = Proc::new(true);
+        p.add(1, 0, "S", 1, "");
+        p.add(1001, 1, "S", 10, "");
+        p.add(1002, 77, "S", 11, "INVOCATION_ID=aaa");
+        p.add(1003, 77, "Z", 12, "INVOCATION_ID=aaa");
+        p.add(1004, 77, "S", 13, "INVOCATION_ID=zzz");
+        let mut t = Tracker::with_proc(p.root(), 1);
+        t.remember_invocation(&n("a.service"), "aaa");
+        t.adopt(&n("a.service"), 1001);
+        t.adopt(&n("b.service"), 1001);
+        assert_eq!(t.unit_of(1001), Some(&n("a.service")));
+        assert_eq!(t.claim(1001), Some(n("a.service")));
+        // A notification from a process not seen yet, claimed by its invocation id.
+        assert_eq!(t.claim(1002), Some(n("a.service")));
+        assert_eq!(t.pids(&n("a.service")), [1001, 1002]);
+        // Gone already: attributed by its environment, but not tracked. And someone else's.
+        assert_eq!(t.claim(1003), Some(n("a.service")));
+        assert_eq!(t.pids(&n("a.service")), [1001, 1002]);
+        assert_eq!(t.claim(1004), None);
+        assert_eq!(t.claim(9999), None);
     }
 
     #[test]
