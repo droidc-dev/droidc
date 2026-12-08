@@ -168,11 +168,11 @@ impl Tracker {
         if let Some(id) = invocation_id {
             self.invocations.insert(id.to_string(), unit.clone());
         }
-        self.insert(unit, pid, true);
+        let start_time = self.stat(pid).map(|s| s.start_time);
+        self.insert(unit, pid, true, start_time);
     }
 
-    fn insert(&mut self, unit: &UnitName, pid: u32, child: bool) {
-        let start_time = self.stat(pid).map(|s| s.start_time);
+    fn insert(&mut self, unit: &UnitName, pid: u32, child: bool, start_time: Option<u64>) {
         let pidfd = if child && self.real {
             open_pidfd(pid)
         } else {
@@ -250,7 +250,8 @@ impl Tracker {
     }
 
     /// Sends `signal` to every process of `unit`, after looking for descendants forked since the
-    /// last poll. Returns how many were signalled.
+    /// last poll (only of processes that are still the ones tracked: a reused pid's children aren't
+    /// the unit's). Returns how many were signalled.
     pub fn signal(&mut self, unit: &UnitName, signal: i32) -> usize {
         self.refresh();
         self.pids(unit)
@@ -294,6 +295,18 @@ impl Tracker {
             .map(|(pid, _)| *pid)
             .collect();
         for pid in children {
+            // A child stays a zombie, with its start time, until it is reaped; if the pid is
+            // missing or another process's, someone else reaped it, and waiting on the pid could
+            // take a child that isn't the tracker's. (A child whose start time couldn't be read
+            // when it was started is waited for on its pid alone.)
+            let known = self.procs.get(&pid).is_some_and(|t| t.start_time.is_some());
+            if known && !self.is_process(pid) {
+                if let Some(t) = self.procs.get_mut(&pid) {
+                    t.child = false;
+                    t.not_waitable = true;
+                }
+                continue;
+            }
             let Some(p) = raw_pid(pid) else { continue };
             match waitpid(Some(p), WaitOptions::NOHANG) {
                 Ok(Some((_, status))) => {
@@ -323,12 +336,20 @@ impl Tracker {
     }
 
     /// Claims re-parented orphans and every descendant of a tracked process.
+    ///
+    /// A tracked pid that is no longer the process that was tracked (it ended, and the pid may
+    /// have been reused) is left for [`Tracker::prune`] to report: it isn't made the manager's
+    /// child, and its children aren't taken for the unit's. Nor is a process that has already
+    /// ended (a zombie its parent hasn't reaped, still listed in the parent's `children` file).
     fn refresh(&mut self) {
         let proc = self.proc.clone();
         let mut view = ProcView::new(&proc);
         for pid in view.children(self.manager) {
-            if let Some(t) = self.procs.get_mut(&pid) {
-                if !t.child && !t.not_waitable {
+            if self.procs.contains_key(&pid) {
+                // A zombie is still the process (and the manager's to reap): its start time stays.
+                let same = self.is_process(pid);
+                let t = self.procs.get_mut(&pid).expect("tracked");
+                if same && !t.child && !t.not_waitable {
                     t.child = true;
                     if self.real {
                         t.pidfd = open_pidfd(pid);
@@ -339,19 +360,47 @@ impl Tracker {
             let unit =
                 invocation_id(&self.proc, pid).and_then(|id| self.invocations.get(&id).cloned());
             if let Some(unit) = unit {
-                self.insert(&unit, pid, true);
+                let start_time = self.stat(pid).map(|s| s.start_time);
+                self.insert(&unit, pid, true, start_time);
             }
         }
         let mut work: Vec<u32> = self.procs.keys().copied().collect();
         while let Some(pid) = work.pop() {
+            if !self.is_same(pid) {
+                continue;
+            }
+            let children = view.children(pid);
+            // Still the same process after its children were read, so they are its own.
+            if !self.is_same(pid) {
+                continue;
+            }
             let unit = self.procs[&pid].unit.clone();
-            for child in view.children(pid) {
-                if !self.procs.contains_key(&child) {
-                    self.insert(&unit, child, false);
-                    work.push(child);
+            for child in children {
+                if self.procs.contains_key(&child) {
+                    continue;
                 }
+                let Some(stat) = self.stat(child).filter(|s| s.live) else {
+                    continue;
+                };
+                self.insert(&unit, child, false, Some(stat.start_time));
+                work.push(child);
             }
         }
+    }
+
+    /// Whether tracked `pid` is still the process that was tracked, running: live, with the same
+    /// start time.
+    fn is_same(&self, pid: u32) -> bool {
+        self.is_process(pid) && self.stat(pid).is_some_and(|s| s.live)
+    }
+
+    /// Whether tracked `pid` is still the process that was tracked, running or a zombie: its start
+    /// time is the same.
+    fn is_process(&self, pid: u32) -> bool {
+        let Some(t) = self.procs.get(&pid) else {
+            return false;
+        };
+        t.start_time.is_some() && self.stat(pid).map(|s| s.start_time) == t.start_time
     }
 
     /// Drops tracked processes other than the manager's children that are gone.
@@ -572,10 +621,18 @@ mod tests {
         // 1003 becomes a zombie its parent hasn't reaped: it counts as gone.
         p.add(1003, 1002, "Z", 12, "");
         assert_eq!(t.poll(), [exited("a.service", 1003)]);
-        // 1002's pid is reused by another process: also gone.
+        // 1002's pid is reused by another process, which has a child of its own: also gone, and
+        // neither it nor its child is taken for the unit's, not even by a signal's look for new
+        // descendants.
         p.add(1002, 5, "S", 99, "");
+        p.add(1500, 1002, "S", 100, "");
+        p.set_children(1002, &[1500]);
         p.set_children(1001, &[]);
+        assert_eq!(t.signal(&n("a.service"), 15), 0);
+        assert_eq!(t.unit_of(1500), None);
         assert_eq!(t.poll(), [exited("a.service", 1002)]);
+        assert_eq!(t.pids(&n("a.service")), [1001]);
+        assert_eq!(t.unit_of(1500), None);
         // 1001 was tracked as the manager's child, which only waitpid reaps; waitpid says it isn't
         // one (it's made up), so the tracker watches /proc instead and drops it once it is gone.
         assert_eq!(t.poll(), []);
@@ -598,6 +655,56 @@ mod tests {
     #[test]
     fn descendants_are_tracked_and_dropped_without_children_files() {
         descendants_are_tracked_and_dropped(false);
+    }
+
+    fn a_reused_pid_under_the_manager_is_not_taken_for_its_child(children_files: bool) {
+        let p = Proc::new(children_files);
+        p.add(1, 0, "S", 1, "");
+        p.add(1001, 1, "S", 10, "INVOCATION_ID=aaa");
+        p.add(1002, 1001, "S", 11, "INVOCATION_ID=aaa");
+        p.set_children(1, &[1001]);
+        p.set_children(1001, &[1002]);
+        let mut t = Tracker::with_proc(p.root(), 1);
+        t.track(&n("a.service"), 1001, Some("aaa"));
+        assert_eq!(t.poll(), []);
+        assert_eq!(t.pids(&n("a.service")), [1001, 1002]);
+        // 1002 ends, and its pid goes to a process of the manager's that isn't the unit's: it must
+        // not become a child the tracker reaps, or be signalled as the unit's.
+        p.add(1002, 1, "S", 99, "");
+        p.set_children(1001, &[]);
+        p.set_children(1, &[1001, 1002]);
+        assert_eq!(t.poll(), [exited("a.service", 1002)]);
+        assert_eq!(t.unit_of(1002), None);
+        assert_eq!(t.pids(&n("a.service")), [1001]);
+    }
+
+    #[test]
+    fn a_reused_pid_under_the_manager_is_not_taken_for_its_child_with_children_files() {
+        a_reused_pid_under_the_manager_is_not_taken_for_its_child(true);
+    }
+
+    #[test]
+    fn a_reused_pid_under_the_manager_is_not_taken_for_its_child_without_children_files() {
+        a_reused_pid_under_the_manager_is_not_taken_for_its_child(false);
+    }
+
+    #[test]
+    fn zombie_descendants_are_reported_once() {
+        let p = Proc::new(true);
+        p.add(1, 0, "S", 1, "");
+        p.add(1001, 1, "S", 10, "");
+        p.add(1002, 1001, "S", 11, "");
+        p.set_children(1, &[1001]);
+        p.set_children(1001, &[1002]);
+        let mut t = Tracker::with_proc(p.root(), 1);
+        t.track(&n("a.service"), 1001, None);
+        assert_eq!(t.poll(), []);
+        // The kernel's children file still lists a zombie its parent hasn't reaped.
+        p.add(1002, 1001, "Z", 11, "");
+        p.set_children(1001, &[1002]);
+        assert_eq!(t.poll(), [exited("a.service", 1002)]);
+        assert_eq!(t.poll(), []);
+        assert_eq!(t.pids(&n("a.service")), [1001]);
     }
 
     #[test]
