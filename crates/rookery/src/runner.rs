@@ -107,6 +107,11 @@ impl Runner {
         &self.executor
     }
 
+    /// Adds units the manager loaded since, so requests can name them.
+    pub fn merge(&mut self, graph: DependencyGraph) {
+        self.executor.merge(graph);
+    }
+
     #[must_use]
     pub fn tracker(&self) -> &Tracker {
         &self.tracker

@@ -156,6 +156,8 @@ From the image's unit search path (`/etc/systemd/system`, `/run/systemd/system`,
   - `.timer`, `.path`, and every other type the stand-in doesn't run (`.automount`, `.swap`, a `.scope`
     from a file): skipped. The job finishes as done and the unit stays inactive, so a `Requires=` on it
     doesn't fail its dependents. A notice is logged once per unit.
+  - For the same reason a `Requisite=` check on any of these types passes, whether or not the unit was
+    started.
 - Service `Type=`: `simple`, `exec`, `forking` (with `PIDFile=`), `oneshot` (with
   `RemainAfterExit=`), `notify` and `notify-reload`, `dbus` (with `BusName=`).
 - Dependencies and ordering: `Wants`, `Requires`, `Requisite`, `BindsTo`, `PartOf`, `Conflicts`,

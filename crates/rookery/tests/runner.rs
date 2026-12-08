@@ -123,6 +123,11 @@ fn running_a_target() {
     );
     write(&dir, "x.socket", "[Socket]\nListenStream=DIR/x.sock\n");
     write(&dir, "t.timer", "[Timer]\nOnBootSec=1h\n");
+    write(
+        &dir,
+        "extra.service",
+        "[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/true\n",
+    );
 
     let loader = Loader::new(SearchPath::from_dirs([dir.join("units")]));
     let graph = DependencyGraph::load(&loader, &n("boot.target"), Scope::System);
@@ -211,6 +216,21 @@ fn running_a_target() {
     assert_eq!(ids.len(), 2, "{ids:?}");
     assert_ne!(ids[0], ids[1]);
     assert_eq!(Some(ids[1]), r.invocation_id(&n("flaky.service")));
+
+    // A unit outside the boot graph can be started once the manager has loaded it.
+    assert!(r
+        .request(&n("extra.service"), JobType::Start, JobMode::Replace)
+        .is_err());
+    r.merge(DependencyGraph::load(
+        &loader,
+        &n("extra.service"),
+        Scope::System,
+    ));
+    r.request(&n("extra.service"), JobType::Start, JobMode::Replace)
+        .unwrap();
+    run_until(r, "extra.service", Runner::is_idle);
+    assert_eq!(state(r, "extra.service"), ActiveState::Active);
+    r.take_finished();
 
     // Stops: the daemon's ExecStopPost= sees how it ended.
     r.request(&n("daemon.service"), JobType::Stop, JobMode::Replace)

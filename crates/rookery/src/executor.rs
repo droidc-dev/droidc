@@ -13,7 +13,8 @@
 //! | `.socket`, `.mount`, `.device` | counted as active at once: the container provides mounts and devices, and sockets do no socket activation yet | inactive at once (bookkeeping only) |
 //! | `.timer`, `.path`, and anything else (`.automount`, `.swap`, `.scope` from a file) | skipped: done at once, the unit stays inactive, a notice is logged once per unit | done at once |
 //!
-//! A skipped job finishes as done, so a `Requires=` on a timer doesn't fail what requires it.
+//! A skipped job finishes as done, so a `Requires=` on a timer doesn't fail what requires it. For
+//! the same reason a `Requisite=` check passes on every type in the last two rows, started or not.
 //!
 //! The rules for jobs, from `systemd.unit(5)`, and what the man page leaves open:
 //!
@@ -514,7 +515,12 @@ impl Executor {
         self.ensure_unit(unit);
         match ty {
             JobType::VerifyActive => {
-                let up = self.active_state(unit) == ActiveState::Active;
+                // Types the stand-in doesn't run never fail a check: sockets, mounts and devices
+                // count as active, and a skipped unit doesn't fail what needs it.
+                let up = matches!(
+                    self.units.get(unit),
+                    Some(Kind::Assumed { .. } | Kind::Skipped { .. })
+                ) || self.active_state(unit) == ActiveState::Active;
                 self.finish(
                     unit,
                     if up {
@@ -1228,6 +1234,33 @@ mod tests {
         );
         assert_eq!(t.request("c.target", JobType::Start).len(), 2);
         assert_eq!(t.state("c.target"), "inactive");
+    }
+
+    #[test]
+    fn requisite_checks_pass_on_types_the_stand_in_does_not_run() {
+        let mut t = units(&[
+            (
+                "a.target",
+                "Requisite=m.mount x.socket t.timer\nAfter=m.mount x.socket t.timer\n",
+            ),
+            ("m.mount", "[Mount]\nWhat=/dev/sda\nWhere=/m\n"),
+            ("x.socket", "[Socket]\nListenStream=/run/x\n"),
+            ("t.timer", "[Timer]\nOnBootSec=1\n"),
+        ]);
+        let effects = t.request("a.target", JobType::Start);
+        let mut done: Vec<&String> = effects.iter().filter(|e| !e.starts_with("log ")).collect();
+        done.sort();
+        assert_eq!(
+            done,
+            [
+                "a.target start done",
+                "m.mount verify-active done",
+                "t.timer verify-active done",
+                "x.socket verify-active done",
+            ]
+        );
+        // Checked, not started.
+        assert_eq!(t.state("m.mount"), "inactive");
     }
 
     #[test]
