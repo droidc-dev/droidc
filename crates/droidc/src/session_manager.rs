@@ -14,6 +14,7 @@
 //! - `RegisterClient` hands out a client path; nothing is asked of clients at log-out.
 //! - `Logout` ends the session: this process exits with [`LOGGED_OUT`] and the supervisor stops the
 //!   session. `Shutdown` and `Reboot` are refused, like login1's power operations: Android owns those.
+//! - `Renderer` is `llvmpipe` in a software-rendered session, for Settings' About page ([`renderer`]).
 //!
 //! An image whose own `gnome-session` owns the name keeps it; the stand-in then exits 0.
 
@@ -65,6 +66,7 @@ fn inhibitor_path(cookie: u32) -> OwnedObjectPath {
 struct Manager {
     state: Shared,
     logout: Mutex<mpsc::Sender<()>>,
+    renderer: &'static str,
 }
 
 #[zbus::interface(name = "org.gnome.SessionManager")]
@@ -225,8 +227,25 @@ impl Manager {
         lock(&self.state).inhibited()
     }
 
+    /// See [`renderer`].
     #[zbus(property)]
     fn renderer(&self) -> &str {
+        self.renderer
+    }
+}
+
+/// The session's GL renderer, which gnome-session finds with a GL probe of its own: `llvmpipe` when the
+/// session renders in software (Android, where Selkie sets `LIBGL_ALWAYS_SOFTWARE`), else unknown.
+///
+/// Settings' About page shows it as "Software Rendering". When it is empty, About instead runs
+/// `gnome-control-center-print-renderer` with `g_spawn_sync` on its main thread, with only `DISPLAY`,
+/// `WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR`: the helper loses `LIBGL_ALWAYS_SOFTWARE`, so Mesa probes for
+/// a GPU first, and as a GTK app it waits for the portal, 25 s when the portal doesn't answer. Settings
+/// stops responding meanwhile (#303). With a GPU the helper sees what Settings would, so it is left to it.
+pub fn renderer(var: impl Fn(&str) -> Option<String>) -> &'static str {
+    if crate::soft_render::software_rendering(var) {
+        "llvmpipe"
+    } else {
         ""
     }
 }
@@ -291,6 +310,13 @@ fn set_activation_env(variable: &str, value: &str) {
 /// The stand-in on `conn`: the manager object, the name, and a watcher that drops the inhibitors of
 /// callers that leave the bus. The receiver fires on `Logout`.
 pub fn serve(conn: &zbus::blocking::Connection) -> Result<mpsc::Receiver<()>> {
+    serve_with(conn, renderer(|k| std::env::var(k).ok()))
+}
+
+fn serve_with(
+    conn: &zbus::blocking::Connection,
+    renderer: &'static str,
+) -> Result<mpsc::Receiver<()>> {
     let ctx = |e: zbus::Error| Error::internal(format!("session-manager: {e}"));
     let state: Shared = Shared::default();
     let (tx, rx) = mpsc::channel();
@@ -300,6 +326,7 @@ pub fn serve(conn: &zbus::blocking::Connection) -> Result<mpsc::Receiver<()>> {
         Manager {
             state: Arc::clone(&state),
             logout: Mutex::new(tx),
+            renderer,
         },
     )
     .map_err(ctx)?;
@@ -418,6 +445,21 @@ mod tests {
     }
 
     #[test]
+    fn renderer_is_llvmpipe_in_a_software_session_only() {
+        let r = |vars: &[(&str, &str)]| {
+            let vars: HashMap<String, String> = vars
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            renderer(move |k| vars.get(k).cloned())
+        };
+        assert_eq!(r(&[("LIBGL_ALWAYS_SOFTWARE", "1")]), "llvmpipe");
+        assert_eq!(r(&[("GALLIUM_DRIVER", "llvmpipe")]), "llvmpipe");
+        assert_eq!(r(&[("LIBGL_ALWAYS_SOFTWARE", "0")]), "");
+        assert_eq!(r(&[]), "");
+    }
+
+    #[test]
     fn inhibits_and_logs_out_on_a_bus() {
         let _lock = crate::supervise::CHILD_LOCK
             .lock()
@@ -442,7 +484,7 @@ mod tests {
                 .unwrap()
         };
         let server = conn();
-        let logout = serve(&server).unwrap();
+        let logout = serve_with(&server, "llvmpipe").unwrap();
         assert_eq!(
             serve(&conn()).unwrap_err().kind,
             crate::error::ErrorKind::Locked,
@@ -452,6 +494,11 @@ mod tests {
         let app = conn();
         let all = crate::dbus_properties::get_all(&app, NAME, PATH);
         assert!(all.contains_key("SessionIsActive"), "{all:?}");
+        // in the GetAll Settings' proxy loads, so its About page doesn't run its GL helper (#303)
+        assert_eq!(
+            String::try_from(all["Renderer"].try_clone().unwrap()).unwrap(),
+            "llvmpipe"
+        );
         let cookie: u32 = call(
             &app,
             "Inhibit",
