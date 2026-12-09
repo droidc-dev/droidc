@@ -754,11 +754,27 @@ fn register_file_chooser(restart: bool) {
     if legacy {
         systemctl(&["daemon-reload"]);
     }
-    if systemctl(&["try-restart", "xdg-desktop-portal.service"]) {
+    if restart_portal(&systemctl) {
         eprintln!("host-link: file chooser: registered");
     } else {
         eprintln!("host-link: file chooser: registered; the portal sees it when it starts");
     }
+}
+
+/// The portal frontend, which `droidc supervise` gives no start limit (see its `PORTAL_FRONTEND`).
+const PORTAL: &str = "xdg-desktop-portal.service";
+
+/// Restarts a running portal so it reads what changed, and starts one that had failed: the portal
+/// exits when it starts before the document store (no document portal) and, as systemd sends no
+/// reply to the bus for a start that fails once its job runs, dbus-daemon keeps the activation
+/// pending and the apps that asked wait on it (#305). Starting it takes the name and answers them.
+/// `systemctl` says whether a `systemctl --user` command succeeded.
+fn restart_portal(systemctl: &dyn Fn(&[&str]) -> bool) -> bool {
+    if systemctl(&["is-failed", PORTAL]) {
+        systemctl(&["reset-failed", PORTAL]);
+        return systemctl(&["start", PORTAL]);
+    }
+    systemctl(&["try-restart", PORTAL])
 }
 
 /// Points an xdg-desktop-portal too old to read `$XDG_DATA_HOME` at a directory that includes droidc
@@ -973,6 +989,54 @@ pub fn run() -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    /// Runs [`restart_portal`] against a unit whose `is-failed` answers `failed` and whose other
+    /// commands all succeed (or all fail when `ok` is false); returns what it ran and its result.
+    fn portal_commands(failed: bool, ok: bool) -> (Vec<String>, bool) {
+        let ran = RefCell::new(Vec::new());
+        let result = restart_portal(&|args: &[&str]| {
+            ran.borrow_mut().push(args.join(" "));
+            if args[0] == "is-failed" {
+                failed
+            } else {
+                ok
+            }
+        });
+        (ran.into_inner(), result)
+    }
+
+    #[test]
+    fn a_running_portal_is_restarted_and_a_stopped_one_left_alone() {
+        let (ran, result) = portal_commands(false, true);
+        assert_eq!(
+            ran,
+            [
+                "is-failed xdg-desktop-portal.service",
+                "try-restart xdg-desktop-portal.service"
+            ]
+        );
+        assert!(result);
+        assert!(
+            !portal_commands(false, false).1,
+            "no systemd: not restarted"
+        );
+    }
+
+    #[test]
+    fn a_failed_portal_is_cleared_and_started() {
+        // The start limit counts against a start until the failure is reset.
+        let (ran, result) = portal_commands(true, true);
+        assert_eq!(
+            ran,
+            [
+                "is-failed xdg-desktop-portal.service",
+                "reset-failed xdg-desktop-portal.service",
+                "start xdg-desktop-portal.service"
+            ]
+        );
+        assert!(result);
+    }
 
     #[test]
     fn accents_map_to_the_nearest_gnome_accent() {

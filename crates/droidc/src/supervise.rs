@@ -594,6 +594,19 @@ const PORTAL_BACKENDS: [&str; 2] = [
     "xdg-desktop-portal-gtk.service",
 ];
 
+/// The portal frontend. It exits with status 1 when the document portal can't answer (host-link, which
+/// serves it without FUSE, is not up yet), and each client call for it activates it again. At
+/// systemd's default of five starts in ten seconds the unit then gives up for good, and no later call
+/// can start it: every GTK app waits out its 25 s D-Bus call timeout on each portal call during init
+/// (#305). With no limit a start after host-link is up works; host-link also starts a failed portal
+/// itself (see `host_link::restart_portal`), as systemd tells the bus nothing of a start that fails once
+/// its job runs, so dbus-daemon would hold the activation for the apps that asked.
+const PORTAL_FRONTEND: &str = "xdg-desktop-portal.service";
+
+const PORTAL_FRONTEND_DROPIN: &str = "droidc-no-start-limit.conf";
+
+const PORTAL_FRONTEND_UNIT: &str = "[Unit]\nStartLimitIntervalSec=0\n";
+
 /// A keeper also serves headless terminals. D-Bus activation must skip display-dependent backends
 /// until a session supplies its display, and stop them when that session ends.
 fn configure_user_units(
@@ -645,6 +658,10 @@ fn configure_user_units(
         )
         .context(at.display())?;
     }
+    let dropin = dest.join(format!("{PORTAL_FRONTEND}.d"));
+    fs::create_dir_all(&dropin).context(dropin.display())?;
+    let at = dropin.join(PORTAL_FRONTEND_DROPIN);
+    fs::write(&at, PORTAL_FRONTEND_UNIT).context(at.display())?;
     Ok(())
 }
 
@@ -2438,6 +2455,29 @@ mod tests {
             );
         }
         configure_user_units(d.path(), true, false).unwrap();
+    }
+
+    #[test]
+    fn the_portal_frontend_has_no_start_limit() {
+        let d = tempfile::tempdir().unwrap();
+        for _ in 0..2 {
+            configure_user_units(d.path(), true, false).unwrap();
+            let at = d.path().join(format!(
+                "systemd/user/{PORTAL_FRONTEND}.d/{PORTAL_FRONTEND_DROPIN}"
+            ));
+            let body = fs::read_to_string(at).unwrap();
+            let mut section = "";
+            let mut limit = None;
+            for line in body.lines() {
+                if line.starts_with('[') {
+                    section = line;
+                } else if let Some(v) = line.strip_prefix("StartLimitIntervalSec=") {
+                    limit = Some((section, v));
+                }
+            }
+            // Zero disables the limit, and systemd reads the key in [Unit] only.
+            assert_eq!(limit, Some(("[Unit]", "0")));
+        }
     }
 
     #[test]
