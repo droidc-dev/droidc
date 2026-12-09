@@ -231,6 +231,67 @@ Reuses what `cgroups.rs` and `supervise.rs` already learned, without the fake fi
 
 The same hole as today remains: a daemon that clears its environment and double-forks escapes.
 
+### Reaping orphans nobody claims (open, to decide before wiring)
+
+What exists (verified, `rookery::track` on `main` after #306 and #307): the tracker reaps only the
+pids it tracks, each with `waitpid(pid, WNOHANG)`, never `waitpid(-1)`. A process re-parented to the
+subreaper that it never claims stays a zombie for as long as the manager lives. That covers an
+orphan without the unit's `$INVOCATION_ID` (the escape above) and one that was already a zombie when
+the tracker first looked, since only live processes are claimed. Each such zombie holds a pid and a
+process-table slot, and a long session can pile them up.
+
+The opposite problem is in the engine today (verified, `supervise.rs` `wait_for_any` and
+`reap_until`): `droidc supervise` reaps with `wait(-1)`. If the runner ran in that process, the
+supervisor would take the exit status of the tracker's own children first. The tracker would then
+report them as exited with no code, and the lifecycle would count a clean exit as a failure. So the
+answer depends on which process the manager runs in.
+
+**Option A: a dedicated manager process.** The stand-in runs as its own process, for example
+`droidc` started by `argv[0]` or a subcommand, which is what the shim image's
+`/usr/lib/systemd/systemd` bind needs anyway. `supervise` starts it as one child. The manager
+process is the subreaper for everything below it, and nothing else in it spawns children it waits
+for. That makes it safe to reap everything:
+
+- each poll first peeks at every waitable child with `waitid(P_ALL, WEXITED | WNOHANG | WNOWAIT)`;
+- a tracked pid is left to the tracker, which takes it with `waitpid(pid)`, so the status reaches
+  the lifecycle unchanged;
+- any other pid is reaped by that pid and its status discarded, with a debug line.
+
+The peek sees a child whatever state it was in when the tracker first looked, so zombies found on
+arrival are handled too. Costs:
+
+- one more long-lived process;
+- requests have to cross a process boundary, which `systemd1` on D-Bus needs anyway (plan step 4);
+- a manager crash no longer takes down the session supervisor; whether that is a cost or a benefit
+  depends on what `supervise` then does.
+
+**Option B: share the engine's process and reap unknown zombies by pid.** On each poll, the tracker
+lists the manager's children from `/proc/<manager>/task/*/children`. It reaps by pid those that are
+not tracked and are already zombies (`State: Z`), or peeks with `WNOWAIT` first. The problem is that
+the tracker can't tell a re-parented orphan from a direct child that another part of droidc
+started with `std::process::Command` and will `wait()` on. `broker.rs`, `boot.rs`, `audio.rs` and
+`bridge.rs` all do this, and any of them that shares the manager's process is exposed. Reaping one
+of those children makes its owner's `wait()` fail, and the pid may belong to someone else by then. Making this safe needs one of two things:
+
+- a registry every spawner in the engine writes to; or
+- **option B′**: one reaper for the whole process. `supervise`'s `wait(-1)` loop stays the only
+  reaper and routes each status by pid: to the tracker, through a new `Tracker::reaped(pid, code,
+  signal)` that `poll` consumes before its own `waitpid`, to `supervise`'s `Services`, or to
+  nobody. This matches how `supervise` already works, since its `Child` handles are only used to
+  kill. But it ties the stand-in to `supervise`'s loop, and its blocking `wait(-1)` has to become a
+  poll that also serves the runner's timers, pidfds and notify socket.
+
+Either way, the subreaper setting needs checking under proot on a device (`supervise` relies on it
+already; inferred to work, not verified for this tracker), and so does the Android build:
+`waitid(..., WNOWAIT)` through rustix's `use-libc` backend (inferred available, unchecked).
+
+**Recommendation: option A.** It is the shape the design already aims at: the stand-in becomes the
+system instance's manager and, later, `user@.service` (plan steps 4 and 6), where it is the only
+reaper in its process anyway. Its reaping rule fits in a few lines that can be tested with
+processes the test starts itself. B′ is the fallback if step 4 has to run the stand-in inside
+`supervise` first; it should be built as a routing layer that A can drop later, not as a second
+reaping policy inside the tracker. Plain B is not recommended.
+
 ## Writing it: Rust in droidc, not an adopted project
 
 **Prior art** (none of it runs unmodified GNOME here):
