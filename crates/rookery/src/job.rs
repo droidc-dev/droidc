@@ -37,8 +37,10 @@
 //! goes out as `try-reload` along `PropagatesReloadTo=`/`ReloadPropagatedFrom=` to units that can
 //! reload, as wanted ones. `reload` needs a service with `ExecReload=` or `Type=notify-reload`
 //! ([`crate::service::can_reload`]) that is up or being started in the same transaction;
-//! `reload-or-restart` on one that can't reload is a `restart`. A restart is refused by
-//! `RefuseManualStart=` or `RefuseManualStop=`, a reload by neither. Jobs on one unit merge
+//! `reload-or-restart` on one that can't reload is a `restart`, and on one that can is a reload
+//! when the unit is active and a start (refused by `RefuseManualStart=`, propagating no reload)
+//! when it isn't. A restart is refused by `RefuseManualStart=` or `RefuseManualStop=`, a reload
+//! by neither. Jobs on one unit merge
 //! ([`JobType::merge`]).
 //!
 //! Not here yet: the `lenient`, `replace-irreversibly`, `flush`,
@@ -146,8 +148,11 @@ impl JobType {
     /// when one is a stop and the other isn't. Each part takes the stronger of the two: start beats
     /// skip beats nothing for a unit that is down, restart beats reload beats nothing for one that
     /// is up (so a start and a reload become a reload-or-restart, a start and a try-restart a
-    /// restart). A check merged with any other job becomes that job: a start does what the check
-    /// would, and a try-restart or try-reload loses the check (a choice; nothing plans both).
+    /// restart). A check merged with a job that may start the unit becomes that job, which does what
+    /// the check would. Merged with a try-restart or try-reload, it stays a check: those do nothing
+    /// to a unit that is down, where the check must fail what needs it (nothing plans both in one
+    /// transaction; [`crate::executor`] keeps both when they meet in its queue). Merged with a
+    /// reload it becomes the reload, which skips a unit that is down, as systemd's merge does.
     #[must_use]
     pub fn merge(self, other: JobType) -> Option<JobType> {
         if self == other {
@@ -158,10 +163,14 @@ impl JobType {
         }
         let (Some((down_a, up_a)), Some((down_b, up_b))) = (self.actions(), other.actions()) else {
             // One of them is a check.
-            return Some(if self == JobType::VerifyActive {
+            let other = if self == JobType::VerifyActive {
                 other
             } else {
                 self
+            };
+            return Some(match other {
+                JobType::TryRestart | JobType::TryReload => JobType::VerifyActive,
+                other => other,
             });
         };
         Some(JobType::from_actions(down_a.max(down_b), up_a.max(up_b)))
@@ -358,10 +367,16 @@ impl Transaction {
                 needed_by: None,
             })));
         }
-        // A restart is a stop and a start, so either setting refuses it; a reload is neither.
+        let reloadable = found.is_some_and(can_reload);
+        // A restart is a stop and a start, so either setting refuses it; a reload is neither. A
+        // reload-or-restart is what it becomes: a reload of a unit that can reload and is active, a
+        // start of one that can and isn't, a restart of one that can't (as systemd's collapse to
+        // start or reload).
         let refuse_keys: &[&str] = match ty {
             JobType::Stop => &["RefuseManualStop"],
             JobType::Start | JobType::VerifyActive => &["RefuseManualStart"],
+            JobType::ReloadOrRestart if reloadable && state.active.contains(&id) => &[],
+            JobType::ReloadOrRestart if reloadable => &["RefuseManualStart"],
             JobType::Restart | JobType::TryRestart | JobType::ReloadOrRestart => {
                 &["RefuseManualStart", "RefuseManualStop"]
             }
@@ -373,7 +388,6 @@ impl Transaction {
         {
             return Err(TransactionError::Refused { unit: id, ty });
         }
-        let reloadable = found.is_some_and(can_reload);
         let ty = match ty {
             JobType::Reload | JobType::TryReload if !reloadable => {
                 return Err(TransactionError::NotReloadable(id));
@@ -582,7 +596,8 @@ impl Planner<'_> {
                 pulls.extend(self.pulls(&(unit.clone(), JobType::Start)));
                 if *ty == JobType::Restart {
                     restarts(&mut pulls);
-                } else {
+                } else if up {
+                    // Down, it is a start, which reloads nothing.
                     reloads(&mut pulls);
                 }
             }
@@ -1822,7 +1837,10 @@ mod tests {
             (ReloadOrRestart, Reload, Some(ReloadOrRestart)),
             (VerifyActive, Start, Some(Start)),
             (VerifyActive, Restart, Some(Restart)),
-            (VerifyActive, TryRestart, Some(TryRestart)),
+            (VerifyActive, TryRestart, Some(VerifyActive)),
+            (VerifyActive, TryReload, Some(VerifyActive)),
+            (VerifyActive, Reload, Some(Reload)),
+            (VerifyActive, ReloadOrRestart, Some(ReloadOrRestart)),
             (Stop, Stop, Some(Stop)),
             (Stop, Start, None),
             (Restart, Stop, None),
@@ -2085,6 +2103,29 @@ mod tests {
             jobs(&t),
             ["r.service reload-or-restart!", "req.service start!"]
         );
+        // Up, it reloads along PropagatesReloadTo=; down, it is a start, which reloads nothing.
+        let u = Units::new(&[
+            (
+                "r.service",
+                "PropagatesReloadTo=p.service\n[Service]\nExecStart=/bin/r\nExecReload=/bin/r\n",
+            ),
+            (
+                "p.service",
+                "[Service]\nExecStart=/bin/p\nExecReload=/bin/p\n",
+            ),
+        ]);
+        let g = u.graph(&["r.service", "p.service"]);
+        let ty = JobType::ReloadOrRestart;
+        let s = snapshot(&["r.service", "p.service"]);
+        assert_eq!(
+            jobs(&plan(&g, &s, "r.service", ty, JobMode::Replace)),
+            ["p.service try-reload", "r.service reload-or-restart!"]
+        );
+        let s = snapshot(&["p.service"]);
+        assert_eq!(
+            jobs(&plan(&g, &s, "r.service", ty, JobMode::Replace)),
+            ["r.service reload-or-restart!"]
+        );
     }
 
     #[test]
@@ -2102,21 +2143,50 @@ mod tests {
         let g = u.graph(&["no-start.service", "no-stop.service"]);
         let s = snapshot(&["no-start.service", "no-stop.service"]);
         for unit in ["no-start.service", "no-stop.service"] {
-            for ty in [
-                JobType::Restart,
-                JobType::TryRestart,
-                JobType::ReloadOrRestart,
-            ] {
+            for ty in [JobType::Restart, JobType::TryRestart] {
                 assert_eq!(
                     error(&g, &s, unit, ty, JobMode::Replace),
                     TransactionError::Refused { unit: n(unit), ty }
                 );
             }
-            assert_eq!(
-                jobs(&plan(&g, &s, unit, JobType::Reload, JobMode::Replace)).len(),
-                1
-            );
+            // Active, a reload-or-restart is a reload, which neither refuses.
+            for ty in [JobType::Reload, JobType::ReloadOrRestart] {
+                assert_eq!(jobs(&plan(&g, &s, unit, ty, JobMode::Replace)).len(), 1);
+            }
         }
+        // Inactive, it is a start, which only RefuseManualStart= refuses.
+        let down = snapshot(&[]);
+        let ty = JobType::ReloadOrRestart;
+        assert_eq!(
+            error(&g, &down, "no-start.service", ty, JobMode::Replace),
+            TransactionError::Refused {
+                unit: n("no-start.service"),
+                ty
+            }
+        );
+        assert_eq!(
+            jobs(&plan(&g, &down, "no-stop.service", ty, JobMode::Replace)),
+            ["no-stop.service reload-or-restart!"]
+        );
+        // One that can't reload is a restart, which either refuses.
+        let plain = Units::new(&[(
+            "plain.service",
+            "RefuseManualStop=yes\n[Service]\nExecStart=/bin/a\n",
+        )]);
+        let pg = plain.graph(&["plain.service"]);
+        assert_eq!(
+            error(
+                &pg,
+                &snapshot(&["plain.service"]),
+                "plain.service",
+                ty,
+                JobMode::Replace
+            ),
+            TransactionError::Refused {
+                unit: n("plain.service"),
+                ty
+            }
+        );
         // Isolating is for starts only.
         assert_eq!(
             error(&g, &s, "no-stop.service", JobType::Reload, JobMode::Isolate),

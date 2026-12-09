@@ -45,13 +45,16 @@
 //!   restart on a unit that is up and done at once on one that is down. `reload` runs the
 //!   lifecycle's reload on a service that is up, is done at once on a target or another unit that
 //!   runs nothing, and ends `skipped`, with a log line, on a unit no longer up. `try-reload` is a
-//!   reload on a unit that is up and done otherwise; `reload-or-restart` reloads a unit that is up
-//!   and starts one that is down. A restart checks `Condition*=`/`Assert*=` before it stops: if
+//!   reload on a unit that is up and done otherwise; `reload-or-restart` reloads a unit that is
+//!   active or reloading and is a start otherwise (joining a start under way, or starting a
+//!   service waiting to restart on its own), as systemd's collapse to start or reload. A restart checks `Condition*=`/`Assert*=` before it stops: if
 //!   the start is ruled out the unit is still stopped, and the job ends done (condition) or failed
 //!   (assert).
 //! - A job on a unit that already has one merges with it when it is still waiting (a start and a
 //!   reload become `reload-or-restart`, [`crate::job::JobType::merge`]), joins it when it runs and
-//!   the merge adds nothing, and otherwise waits behind it. A stop replaces any other job.
+//!   the merge adds nothing, and otherwise waits behind it. A stop replaces any other job. A
+//!   `Requisite=` check merged into a job that doesn't start the unit (a try-restart, a reload)
+//!   stays with it: the job fails, failing what needs the unit, if the unit isn't up when it runs.
 //! - `JobTimeoutSec=` runs from when a job is queued, `JobRunningTimeoutSec=` from when it starts
 //!   running ([`crate::limits::JobTimeouts`]). When one expires the job ends `timeout` and the
 //!   unit is left as it is (`systemd.unit(5)`): a service carries on with whatever it was doing,
@@ -245,9 +248,32 @@ struct Job {
     /// A restart whose start won't happen (a `Condition*=` or `Assert*=` not met): the result
     /// to end with once the stop is done.
     after_stop: Option<JobResult>,
+    /// A check (`Requisite=`) merged into a job that doesn't start the unit (a try-restart, a
+    /// reload): the job fails, as the check would, if the unit isn't active when it runs.
+    check: bool,
 }
 
 impl Job {
+    /// Merges a job of type `ty` into this one. A check stays with a job that doesn't start the
+    /// unit as [`Job::check`], so that neither is lost: [`JobType::merge`] alone would keep only
+    /// the check over a try-restart or try-reload.
+    fn merge(&mut self, ty: JobType) {
+        let check = self.check || self.ty == JobType::VerifyActive || ty == JobType::VerifyActive;
+        let rest = [self.ty, ty]
+            .into_iter()
+            .filter(|&t| t != JobType::VerifyActive)
+            .reduce(|a, b| a.merge(b).expect("neither is a stop"));
+        (self.ty, self.check) = match rest {
+            None => (JobType::VerifyActive, false),
+            Some(t) => (t, check && !t.may_start()),
+        };
+    }
+
+    /// Whether a failure of this job fails what needs the unit and waits for it.
+    fn brings_up(&self) -> bool {
+        self.check || brings_up(self.ty)
+    }
+
     fn info(&self, unit: &UnitName) -> JobInfo {
         JobInfo {
             id: self.id,
@@ -419,6 +445,7 @@ impl Executor {
             then: None,
             deadline,
             after_stop: None,
+            check: false,
         }
     }
 
@@ -507,7 +534,7 @@ impl Executor {
             let merged = front_ty.merge(ty).expect("neither is a stop");
             let front = self.jobs.get_mut(unit).expect("queued");
             if front_state == JobState::Waiting {
-                front.ty = merged;
+                front.merge(ty);
                 front.unordered &= unordered;
                 return front.info(unit);
             }
@@ -530,7 +557,7 @@ impl Executor {
     ) -> JobInfo {
         let front = self.jobs.get_mut(unit).expect("queued");
         if let Some(then) = front.then.as_mut() {
-            then.ty = then.ty.merge(ty).expect("neither is a stop");
+            then.merge(ty);
             then.unordered &= unordered;
             return then.info(unit);
         }
@@ -620,18 +647,26 @@ impl Executor {
             state,
             ActiveState::Inactive | ActiveState::Failed | ActiveState::Deactivating
         );
+        // Types the stand-in doesn't run never fail a check: sockets, mounts and devices count as
+        // active, and a skipped unit doesn't fail what needs it.
+        let checked = up
+            || matches!(
+                self.units.get(unit),
+                Some(Kind::Assumed { .. } | Kind::Skipped { .. })
+            );
+        if self.jobs[unit].check && !checked {
+            self.log(format!(
+                "{unit}: {ty} job failed: it is {}, not active",
+                state.as_str()
+            ));
+            self.finish(unit, JobResult::Failed, now);
+            return;
+        }
         match ty {
             JobType::VerifyActive => {
-                // Types the stand-in doesn't run never fail a check: sockets, mounts and devices
-                // count as active, and a skipped unit doesn't fail what needs it.
-                let ok = up
-                    || matches!(
-                        self.units.get(unit),
-                        Some(Kind::Assumed { .. } | Kind::Skipped { .. })
-                    );
                 self.finish(
                     unit,
-                    if ok {
+                    if checked {
                         JobResult::Done
                     } else {
                         JobResult::Failed
@@ -644,7 +679,9 @@ impl Executor {
             JobType::Restart => self.run_restart(unit, now),
             JobType::TryRestart if down => self.finish(unit, JobResult::Done, now),
             JobType::TryRestart => self.run_restart(unit, now),
-            JobType::ReloadOrRestart if down => self.run_start(unit, now),
+            // As systemd's collapse: a reload of a unit that is active or reloading, otherwise a
+            // start, which joins one under way (activating, or waiting to restart on its own).
+            JobType::ReloadOrRestart if !up => self.run_start(unit, now),
             JobType::ReloadOrRestart => {
                 if self.graph.unit(unit).is_some_and(can_reload) {
                     self.run_reload(unit, now);
@@ -825,7 +862,7 @@ impl Executor {
         if let Some(then) = job.then.take() {
             self.jobs.insert(unit.clone(), *then);
         }
-        if brings_up(job.ty)
+        if job.brings_up()
             && matches!(
                 result,
                 JobResult::Failed | JobResult::Dependency | JobResult::Timeout
@@ -865,7 +902,7 @@ impl Executor {
                 .expect("found");
             self.log(format!("{unit}: {} job timed out", then.ty));
             self.report(&unit, &then, JobResult::Timeout);
-            if brings_up(then.ty) {
+            if then.brings_up() {
                 self.fail_dependents(&unit, now);
             }
             self.dispatch(now);
@@ -892,7 +929,7 @@ impl Executor {
             .filter(|then| {
                 self.jobs
                     .get(then)
-                    .is_some_and(|j| j.state == JobState::Waiting && brings_up(j.ty))
+                    .is_some_and(|j| j.state == JobState::Waiting && j.brings_up())
                     && [
                         DependencyKind::Requires,
                         DependencyKind::BindsTo,
@@ -2044,6 +2081,117 @@ mod tests {
                 "a.service kill Unit 15",
                 "a.service kill Unit 18"
             ]
+        );
+    }
+
+    #[test]
+    fn a_check_merged_into_a_waiting_try_restart_still_fails_on_a_unit_that_is_down() {
+        let mut t = units(&[
+            (
+                "c.service",
+                "[Service]\nExecStartPre=/bin/pre\nExecStart=/bin/c\n",
+            ),
+            (
+                "b.service",
+                "After=c.service\n[Service]\nExecStart=/bin/b\n",
+            ),
+            ("a.target", "Requisite=b.service\nAfter=b.service\n"),
+        ]);
+        t.request("c.service", JobType::Start);
+        t.spawned("c.service", Role::Control, 10);
+        // b's try-restart waits for c's start; a's check of b merges into it.
+        assert_eq!(
+            t.request("b.service", JobType::TryRestart),
+            [] as [String; 0]
+        );
+        let id = t.job_id("b.service");
+        assert_eq!(t.request("a.target", JobType::Start), [] as [String; 0]);
+        assert_eq!(t.job_id("b.service"), id);
+        // b is down when it runs: the try-restart does nothing, and the check fails a.
+        t.exit("c.service", 10, 0);
+        let effects = t.spawned("c.service", Role::Main, 11);
+        assert_eq!(
+            effects[effects.len() - 4..],
+            [
+                "log b.service: try-restart job failed: it is inactive, not active",
+                "b.service try-restart failed",
+                "log a.target: dependency failed: b.service",
+                "a.target start dependency"
+            ]
+        );
+        assert_eq!(t.state("a.target"), "inactive");
+        assert_eq!(t.state("b.service"), "inactive");
+    }
+
+    #[test]
+    fn a_check_merged_into_a_try_restart_of_a_unit_that_is_up_restarts_it() {
+        let mut t = units(&[
+            (
+                "c.service",
+                "[Service]\nExecStartPre=/bin/pre\nExecStart=/bin/c\n",
+            ),
+            (
+                "b.service",
+                "After=c.service\n[Service]\nExecStart=/bin/b\n",
+            ),
+            ("a.target", "Requisite=b.service\nAfter=b.service\n"),
+        ]);
+        t.up("b.service", 20);
+        t.request("c.service", JobType::Start);
+        t.spawned("c.service", Role::Control, 10);
+        t.request("b.service", JobType::TryRestart);
+        t.request("a.target", JobType::Start);
+        // Up, b is restarted, and a starts once it is.
+        t.exit("c.service", 10, 0);
+        let effects = t.spawned("c.service", Role::Main, 11);
+        assert!(effects.contains(&"b.service kill Unit 15".to_string()));
+        t.ex.exited(&n("b.service"), 20, None, Some(15), t.now);
+        t.ex.processes_gone(&n("b.service"), t.now);
+        assert_eq!(
+            t.spawned("b.service", Role::Main, 21),
+            [
+                "b.service timer off",
+                "b.service try-restart done",
+                "a.target start done"
+            ]
+        );
+    }
+
+    #[test]
+    fn reload_or_restart_of_a_service_on_its_way_up_is_a_start() {
+        let file = "[Service]\nExecStartPre=/bin/pre\nExecStart=/bin/r\nExecReload=/bin/reload\n\
+                    Restart=always\n";
+        let mut t = units(&[("r.service", file)]);
+        t.request("r.service", JobType::Start);
+        t.spawned("r.service", Role::Control, 9);
+        t.exit("r.service", 9, 0);
+        t.spawned("r.service", Role::Main, 10);
+        t.exit("r.service", 10, 0);
+        // Waiting to restart on its own: the job starts it now.
+        assert_eq!(t.state("r.service"), "activating");
+        let effects = t.request("r.service", JobType::ReloadOrRestart);
+        assert_eq!(effects.last().unwrap(), "r.service spawn Control /bin/pre");
+        t.spawned("r.service", Role::Control, 11);
+        t.exit("r.service", 11, 0);
+        assert_eq!(
+            t.spawned("r.service", Role::Main, 12),
+            ["r.service timer off", "r.service reload-or-restart done"]
+        );
+        assert_eq!(t.state("r.service"), "active");
+        // In the middle of starting (here an automatic restart): the job joins that start.
+        t.exit("r.service", 12, 0);
+        let later = t.now + std::time::Duration::from_secs(1);
+        t.ex.timer(&n("r.service"), later);
+        assert_eq!(t.state("r.service"), "activating");
+        assert_eq!(
+            t.request("r.service", JobType::ReloadOrRestart),
+            [] as [String; 0]
+        );
+        t.spawned("r.service", Role::Control, 13);
+        t.exit("r.service", 13, 0);
+        assert_eq!(
+            t.spawned("r.service", Role::Main, 14),
+            ["r.service timer off", "r.service reload-or-restart done"]
         );
     }
 

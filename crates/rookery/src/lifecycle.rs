@@ -206,6 +206,17 @@ pub enum Action {
     JobFinished(JobResult),
 }
 
+/// What a `Type=notify-reload` service said while its `ExecReload=` commands ran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReloadNotified {
+    /// Nothing yet: it gets `ReloadSignal=` once they are done.
+    None,
+    /// `RELOADING=1`: no signal, wait for `READY=1`.
+    Reloading,
+    /// `RELOADING=1` then `READY=1`: it has reloaded already (systemd's `NOTIFY_RELOAD_READY`).
+    Ready,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Job {
     /// A start job, or a restart's (whose stop runs first, with no job of its own).
@@ -243,8 +254,9 @@ pub struct Service {
     start_queued: bool,
     /// The stop under way is a restart's, which signals with `RestartKillSignal=`.
     restarting: bool,
-    /// `RELOADING=1` arrived while `ExecReload=` ran, so `Type=notify-reload` sends no signal.
-    reload_notified: bool,
+    /// What arrived while `ExecReload=` ran: `RELOADING=1` means `Type=notify-reload` sends no
+    /// signal, and a `READY=1` after it means the reload is done once the commands are.
+    reload_notified: ReloadNotified,
     /// Whether the service was `exited` (`RemainAfterExit=yes`, nothing running) before a reload.
     reload_from_exited: bool,
     /// How often a start began, automatic restarts included.
@@ -274,7 +286,7 @@ impl Service {
             started: false,
             start_queued: false,
             restarting: false,
-            reload_notified: false,
+            reload_notified: ReloadNotified::None,
             reload_from_exited: false,
             activations: 0,
             status: None,
@@ -461,7 +473,7 @@ impl Service {
         }
         self.job = Some(Job::Reload);
         self.reload_from_exited = self.state == SubState::Exited;
-        self.reload_notified = false;
+        self.reload_notified = ReloadNotified::None;
         self.state = SubState::Reload;
         self.arm(now, self.config.timeout_start);
         let commands = self.config.exec_reload.clone();
@@ -612,7 +624,7 @@ impl Service {
                     self.arm(now, self.config.timeout_start);
                 }
                 // Before `ExecReload=` finished: no signal is needed.
-                SubState::Reload => self.reload_notified = true,
+                SubState::Reload => self.reload_notified = ReloadNotified::Reloading,
                 SubState::ReloadSignal => self.state = SubState::ReloadNotify,
                 _ => {}
             }
@@ -621,6 +633,10 @@ impl Service {
             match self.state {
                 SubState::Start => self.enter_start_post(now),
                 SubState::ReloadNotify => self.reload_done(JobResult::Done),
+                // Reloaded before `ExecReload=` finished: done as soon as it is.
+                SubState::Reload if self.reload_notified == ReloadNotified::Reloading => {
+                    self.reload_notified = ReloadNotified::Ready;
+                }
                 _ => {}
             }
         }
@@ -810,11 +826,13 @@ impl Service {
     }
 
     /// `ExecReload=` is done: `Type=notify-reload` signals the main process unless it already said
-    /// `RELOADING=1`, anything else has reloaded.
+    /// `RELOADING=1` (and waits for `READY=1` unless that came too), anything else has reloaded.
     fn after_reload_commands(&mut self) {
-        if self.config.service_type != ServiceType::NotifyReload {
+        if self.config.service_type != ServiceType::NotifyReload
+            || self.reload_notified == ReloadNotified::Ready
+        {
             self.reload_done(JobResult::Done);
-        } else if self.reload_notified {
+        } else if self.reload_notified == ReloadNotified::Reloading {
             self.state = SubState::ReloadNotify;
         } else if self.main_pid.is_some() {
             self.state = SubState::ReloadSignal;
@@ -2052,6 +2070,24 @@ mod tests {
         assert_eq!(t.exit(102, 0), [] as [String; 0]);
         assert_eq!(t.state(), "reload-notify");
         assert_eq!(t.notify(100, "READY=1"), ["timer off", "job Done"]);
+        // RELOADING=1 and READY=1 both before ExecReload= exits: done when it does, in separate
+        // messages or in one.
+        for messages in [&["RELOADING=1", "READY=1"][..], &["RELOADING=1\nREADY=1"]] {
+            t.reload();
+            t.spawned(Role::Control, 103);
+            for m in messages {
+                assert_eq!(t.notify(100, m), [] as [String; 0]);
+            }
+            assert_eq!(t.state(), "reload");
+            assert_eq!(t.exit(103, 0), ["timer off", "job Done"]);
+            assert_eq!(t.state(), "running");
+        }
+        // READY=1 alone during ExecReload= doesn't count: the signal still goes.
+        t.reload();
+        t.spawned(Role::Control, 104);
+        t.notify(100, "READY=1");
+        assert_eq!(t.exit(104, 0), ["kill Main 1"]);
+        assert_eq!(t.state(), "reload-signal");
         // A plain notify service may announce a reload of its own too; another type may not.
         let mut t = service("Type=notify\nExecStart=/bin/main\n");
         t.up(100);
