@@ -662,6 +662,9 @@ impl Executor {
             self.finish(unit, JobResult::Failed, now);
             return;
         }
+        // Passed: what the job does from here fails nothing that needs the unit unless its type
+        // would (a failed reload leaves the unit up).
+        self.jobs.get_mut(unit).expect("running").check = false;
         match ty {
             JobType::VerifyActive => {
                 self.finish(
@@ -2152,6 +2155,41 @@ mod tests {
             [
                 "b.service timer off",
                 "b.service try-restart done",
+                "a.target start done"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_reload_with_a_passed_check_fails_nothing() {
+        let mut t = units(&[
+            (
+                "c.service",
+                "[Service]\nExecStartPre=/bin/pre\nExecStart=/bin/c\n",
+            ),
+            (
+                "b.service",
+                "After=c.service\n[Service]\nExecStart=/bin/b\nExecReload=/bin/reload\n",
+            ),
+            ("a.target", "Requisite=b.service\nAfter=b.service\n"),
+        ]);
+        t.up("b.service", 20);
+        t.request("c.service", JobType::Start);
+        t.spawned("c.service", Role::Control, 10);
+        t.request("b.service", JobType::Reload);
+        t.request("a.target", JobType::Start);
+        // The planner leaves out a check of a unit that is up; one planned while b was down
+        // would have merged into the reload like this.
+        t.ex.jobs.get_mut(&n("b.service")).unwrap().check = true;
+        t.exit("c.service", 10, 0);
+        t.spawned("c.service", Role::Main, 11);
+        t.spawned("b.service", Role::Control, 21);
+        // b is up, so the check passed; its reload fails, and b runs on, so a starts.
+        assert_eq!(
+            t.exit("b.service", 21, 1),
+            [
+                "b.service timer off",
+                "b.service reload failed",
                 "a.target start done"
             ]
         );

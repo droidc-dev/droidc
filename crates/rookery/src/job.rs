@@ -738,11 +738,16 @@ impl Planner<'_> {
             if types.len() < 2 {
                 continue;
             }
+            // A check of a unit that is up passes, so it gives way to any other job there (a
+            // try-restart then restarts it), as systemd collapses try- jobs by the unit's state
+            // before merging; on a unit that is down the merge keeps the check.
+            let up = self.state.active.contains(&unit);
             let merged = types
                 .iter()
                 .copied()
+                .filter(|&t| !(up && t == JobType::VerifyActive))
                 .reduce(|a, b| a.merge(b).expect("neither is a stop"))
-                .expect("two or more");
+                .unwrap_or(JobType::VerifyActive);
             for ty in types {
                 if ty != merged {
                     renamed.insert((unit.clone(), ty), (unit.clone(), merged));
@@ -1979,6 +1984,29 @@ mod tests {
         );
         assert_eq!(t.anchor(), &n("a.service"));
         assert_eq!(jobs(&t), ["a.service restart!", "b.service restart!"]);
+    }
+
+    #[test]
+    fn a_check_and_a_try_restart_of_one_unit_merge_by_its_state() {
+        let u = Units::new(&[
+            (
+                "a.service",
+                "Requisite=b.service\n[Service]\nExecStart=/bin/a\n",
+            ),
+            (
+                "b.service",
+                "PartOf=a.service\n[Service]\nExecStart=/bin/b\n",
+            ),
+        ]);
+        let g = u.graph(&["a.service", "b.service"]);
+        // Up, b's check passes and its try-restart stays.
+        let s = snapshot(&["a.service", "b.service"]);
+        let t = plan(&g, &s, "a.service", JobType::Restart, JobMode::Replace);
+        assert_eq!(jobs(&t), ["a.service restart!", "b.service try-restart!"]);
+        // Down, the try-restart would do nothing, and the check stays to fail a's start.
+        let s = snapshot(&["a.service"]);
+        let t = plan(&g, &s, "a.service", JobType::Restart, JobMode::Replace);
+        assert_eq!(jobs(&t), ["a.service restart!", "b.service verify-active!"]);
     }
 
     #[test]
