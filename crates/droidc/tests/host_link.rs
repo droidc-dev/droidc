@@ -275,6 +275,16 @@ fn next_json(out: &mut impl BufRead) -> serde_json::Value {
     serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))
 }
 
+/// The next line of `kind`, skipping others (keep-awake, notifications).
+fn next_of(out: &mut impl BufRead, kind: &str) -> serde_json::Value {
+    loop {
+        let v = next_json(out);
+        if v["kind"] == kind {
+            return v;
+        }
+    }
+}
+
 #[test]
 fn droidc_adb_pair_gets_the_code_from_the_host_and_pairs() {
     let dir = tempfile::tempdir().unwrap();
@@ -329,8 +339,7 @@ fn droidc_adb_pair_gets_the_code_from_the_host_and_pairs() {
         .spawn()
         .unwrap();
 
-    let req = next_json(&mut out);
-    assert_eq!(req["kind"], "adb-pair", "{req}");
+    let req = next_of(&mut out, "adb-pair");
     let id = req["id"].as_u64().unwrap();
     writeln!(
         to_link,
@@ -343,8 +352,7 @@ fn droidc_adb_pair_gets_the_code_from_the_host_and_pairs() {
     )
     .unwrap();
 
-    let req = next_json(&mut out);
-    assert_eq!(req["kind"], "adb-port", "{req}");
+    let req = next_of(&mut out, "adb-port");
     let id = req["id"].as_u64().unwrap();
     writeln!(
         to_link,
@@ -453,15 +461,6 @@ fn open_and_save_dialogs_go_to_androids_picker() {
         writeln!(stdin, "{line}").unwrap();
         stdin.flush().unwrap();
     };
-    /// The next line of `kind`, skipping others (keep-awake, notifications).
-    fn next_of(out: &mut impl BufRead, kind: &str) -> serde_json::Value {
-        loop {
-            let v = next_json(out);
-            if v["kind"] == kind {
-                return v;
-            }
-        }
-    }
     assert_eq!(next_of(&mut out, "ready")["kind"], "ready");
 
     // Registered the XDG way.
@@ -653,14 +652,6 @@ fn simulated_flatpak_registration_gets_picks_through_the_document_store() {
         writeln!(stdin, "{line}").unwrap();
         stdin.flush().unwrap();
     };
-    fn next_of(out: &mut impl BufRead, kind: &str) -> serde_json::Value {
-        loop {
-            let v = next_json(out);
-            if v["kind"] == kind {
-                return v;
-            }
-        }
-    }
     assert_eq!(next_of(&mut out, "ready")["kind"], "ready");
     let conn = zbus::blocking::connection::Builder::address(bus.address.as_str())
         .unwrap()
