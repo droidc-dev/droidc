@@ -2997,6 +2997,8 @@ mod tests {
             format!("unix:path={}", bus.display()),
         );
         std::env::set_var("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent");
+        let previous = ["DISPLAY", "WAYLAND_DISPLAY"].map(|name| (name, std::env::var_os(name)));
+        std::env::remove_var("DISPLAY");
         std::env::set_var("WAYLAND_DISPLAY", "wayland-0");
         std::env::set_var("DROIDC_X11_TMP", d.path().join("tmp"));
         // The real stand-ins would run this test binary, and stopping it as a session ends can cut
@@ -3391,5 +3393,12 @@ mod tests {
                 .kind,
             crate::error::ErrorKind::NotFound
         );
+
+        for (name, value) in previous {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
     }
 }
