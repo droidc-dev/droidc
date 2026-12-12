@@ -135,7 +135,18 @@ the host already owns the process, so there is no peer to check and nothing to l
   bound Android's shared storage into the guest. host-link writes those dirs to
   `$XDG_CONFIG_HOME/user-dirs.dirs` and a GTK bookmark per volume, keeping the guest's own values in
   `$XDG_STATE_HOME/droidc/storage.json` and putting them back when the host stops sending them (an
-  empty `storage` line means no access). Paths must be clean absolute directories (see `storage.rs`).
+  empty `storage` line means no access). The line is input from the app, so host-link checks it
+  before writing anything (see `storage.rs`): every path must be absolute, without `.`, `..`, empty
+  parts, `:` or control characters; no path may be at or under `/bin`, `/boot`, `/dev`, `/etc`,
+  `/lib*`, `/proc`, `/run/droidc`, `/sbin`, `/sys` or `/usr`, and no volume may hold one of them (so
+  not `/run`); each path must be an existing directory with no symlink anywhere on it, checked by
+  opening it one component at a time with `O_PATH | O_DIRECTORY | O_NOFOLLOW` and `fstat`ing each
+  step; and each user dir must be at or under a volume accepted from the same line, opened from that
+  volume's descriptor, so a folder bound on its own is sent as a volume too. Anything else is skipped
+  with a warning on stderr. host-link never creates or removes anything at those paths, only its own
+  config and state files, each through a fresh temporary file (`O_EXCL | O_NOFOLLOW`). The binds themselves are the host's: `-b HOST:GUEST` to proot,
+  `--bind HOST:/GUEST` to `droidc enter` (chroot), and a `bwrap` sandbox may bind what those binds
+  show; a guest path can't contain `:`.
 - Guest commands: the link listens on `/run/droidc-host-link.sock` (`DROIDC_HOST_LINK_SOCKET`) and passes
   one request line per connection to the host with an `id`; the host answers with `progress` lines and one
   `reply` carrying that `id`, which go back to that command. Only `adb-pair` and `adb-port` are passed on.

@@ -77,14 +77,7 @@ pub fn plan(root: &Root, opts: &EnterOpts) -> Result<(Plan, Vec<String>)> {
     let rootfs = fs::canonicalize(&spec.rootfs).context(&spec.rootfs)?;
     let mut binds = spec.binds;
     for b in &opts.binds {
-        let (host, guest) = b
-            .rsplit_once(':')
-            .filter(|(h, g)| !h.is_empty() && g.starts_with('/'))
-            .ok_or_else(|| Error::invalid(format!("--bind '{b}': expected HOST:/GUEST")))?;
-        binds.push(Bind {
-            host: host.into(),
-            guest: guest.into(),
-        });
+        binds.push(parse_bind(b)?);
     }
     let mut env = spec.env;
     for e in &opts.env {
@@ -108,6 +101,18 @@ pub fn plan(root: &Root, opts: &EnterOpts) -> Result<(Plan, Vec<String>)> {
         },
         warnings,
     ))
+}
+
+/// One `--bind HOST:/GUEST`. The guest path is after the last `:`, so it can't contain one.
+fn parse_bind(b: &str) -> Result<Bind> {
+    let (host, guest) = b
+        .rsplit_once(':')
+        .filter(|(h, g)| !h.is_empty() && g.starts_with('/'))
+        .ok_or_else(|| Error::invalid(format!("--bind '{b}': expected HOST:/GUEST")))?;
+    Ok(Bind {
+        host: host.into(),
+        guest: guest.into(),
+    })
 }
 
 /// Parent side: returns the command's exit status.
@@ -568,6 +573,26 @@ mod tests {
             fs::read_link(d.path().join("dev/ptmx")).unwrap(),
             Path::new("pts/ptmx")
         );
+    }
+
+    #[test]
+    fn storage_binds_parse_with_spaces_and_refuse_a_colon_in_the_guest_path() {
+        // As Selkie binds Android's storage for droidc#78.
+        let b = parse_bind("/storage/emulated/0:/run/media/root/Internal storage").unwrap();
+        assert_eq!(
+            (b.host.as_str(), b.guest.as_str()),
+            ("/storage/emulated/0", "/run/media/root/Internal storage")
+        );
+        let b = parse_bind("/storage/1A2B-3C4D:/run/media/root/SD card").unwrap();
+        assert_eq!(b.guest, "/run/media/root/SD card");
+        for bad in [
+            "/storage/emulated/0:/run/media/root/a:b",
+            "/storage/emulated/0",
+            ":/x",
+            "/a:relative",
+        ] {
+            assert!(parse_bind(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

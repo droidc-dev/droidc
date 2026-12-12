@@ -2045,6 +2045,51 @@ mod tests {
         assert!(!argv.iter().any(|a| a.contains(ENV_EXEC)));
     }
 
+    /// Android storage the host bound into the guest (droidc#78) reaches a Flatpak sandbox, as
+    /// `--filesystem=xdg-download` asks, through the launcher's own bind; a symlink in that storage
+    /// can't take a sandbox bind anywhere the guest doesn't see.
+    #[test]
+    fn storage_binds_reach_a_sandbox_and_stay_inside_it() {
+        let d = tempfile::tempdir().unwrap();
+        let d = std::fs::canonicalize(d.path()).unwrap();
+        let rootfs = d.join("rootfs");
+        let android = d.join("storage/emulated/0");
+        let secret = d.join("secret");
+        for p in [&rootfs, &android.join("Download"), &secret] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::os::unix::fs::symlink(&secret, android.join("Escape")).unwrap();
+        let vol = "/run/media/root/Internal storage";
+        let launcher: Vec<String> = [
+            "proot".to_string(),
+            "-r".into(),
+            rootfs.display().to_string(),
+            "-b".into(),
+            format!("{}:{vol}", android.display()),
+        ]
+        .into();
+        let sandbox = |src: &str| crate::bwrap::Sandbox {
+            ops: vec![crate::bwrap::Op::Bind {
+                src: src.into(),
+                dest: format!("{vol}/Download"),
+            }],
+            fds: vec![],
+            root: false,
+        };
+        let r = req(&["true"]);
+        let (argv, _, _s) =
+            sandbox_argv(&launcher, &r, &sandbox(&format!("{vol}/Download"))).unwrap();
+        let want = format!("{}:{vol}/Download", android.join("Download").display());
+        assert!(
+            argv.windows(2).any(|w| w[0] == "-b" && w[1] == want),
+            "{argv:?}"
+        );
+        let Err(err) = sandbox_argv(&launcher, &r, &sandbox(&format!("{vol}/Escape"))) else {
+            panic!("a symlink out of the storage was bound");
+        };
+        assert!(err.to_string().contains("outside the guest"), "{err}");
+    }
+
     /// A `bwrap` request through a real proot, where one is installed: the sandbox's root, binds, data
     /// files and descriptors, and its staging directory is gone afterwards.
     #[test]

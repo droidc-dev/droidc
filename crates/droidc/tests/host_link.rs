@@ -976,8 +976,10 @@ fn a_link_ending_leaves_the_socket_to_the_links_still_running() {
 #[test]
 fn storage_from_the_host_becomes_xdg_user_dirs_and_bookmarks() {
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
-    let vol = dir.path().join("media/Internal storage");
+    // As the guest sees it: storage paths with a symlink on them are refused.
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let home = root.join("home");
+    let vol = root.join("media/Internal storage");
     std::fs::create_dir_all(vol.join("Download")).unwrap();
     std::fs::create_dir_all(home.join(".config")).unwrap();
     std::fs::write(
