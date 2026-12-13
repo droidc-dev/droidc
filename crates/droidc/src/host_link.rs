@@ -148,6 +148,8 @@ pub enum HostMsg {
     /// Android's storage volumes as the host bound them, and which of their folders are the guest's
     /// XDG user dirs (see [`crate::storage`]). Empty when the guest has no access.
     Storage(crate::storage::Storage),
+    /// Obtain the current desktop's AT-SPI address on demand.
+    AccessibilityBus,
 }
 
 /// One line to the host.
@@ -173,6 +175,8 @@ pub enum GuestMsg {
     FileSaved { id: String, path: String },
     /// The sensors something in the guest reads: listen to these and send `sensors` lines.
     SensorsWanted(crate::sensors::Wanted),
+    /// A guest-runtime socket address, or null if the desktop has no usable AT-SPI bus.
+    AccessibilityBus { address: Option<String> },
 }
 
 /// GNOME's accent colors (libadwaita 1.6 / GNOME 47), in `accent-color`'s spelling, with their
@@ -564,6 +568,7 @@ pub struct Link {
     pub chooser: Option<Arc<crate::file_chooser::Chooser>>,
     /// Where the guest's user dirs and bookmarks are, for `storage` lines; none without a home.
     pub storage: Option<crate::storage::Files>,
+    send: Option<SendLine>,
 }
 
 impl Link {
@@ -579,6 +584,7 @@ impl Link {
             clients: None,
             chooser: None,
             storage: crate::storage::Files::from_env(),
+            send: None,
         }
     }
 
@@ -675,6 +681,14 @@ impl Link {
                 }
             }
             Ok(HostMsg::Storage(st)) => self.storage(&st),
+            Ok(HostMsg::AccessibilityBus) => {
+                if let Some(send) = &self.send {
+                    let address = crate::accessibility::desktop_address();
+                    if let Err(e) = send(&GuestMsg::AccessibilityBus { address }) {
+                        eprintln!("host-link: warn: accessibility: {e}");
+                    }
+                }
+            }
             Err(e) => eprintln!("host-link: warn: skipped a line from the host: {e}"),
         }
     }
@@ -882,6 +896,7 @@ pub fn run() -> Result<i32> {
             emit(&mut *o, m)
         })
     };
+    link.send = Some(send.clone());
     let sink: crate::open::Sink = {
         let send = send.clone();
         Arc::new(move |uri: &str| {

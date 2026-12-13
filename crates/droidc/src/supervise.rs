@@ -1776,6 +1776,10 @@ fn announce_session_display(
                 if let Some(s) = &gsd {
                     start_gsd(s, false, &gsd_vars);
                 }
+                drop(_active);
+                // The image activates its own AT-SPI services. Don't hold session teardown up
+                // while an optional service or bus answers.
+                crate::accessibility::enable(&dir);
                 return;
             }
             std::thread::sleep(Duration::from_millis(250));

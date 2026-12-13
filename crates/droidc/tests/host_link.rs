@@ -270,6 +270,126 @@ fn next_of(out: &mut impl BufRead, kind: &str) -> serde_json::Value {
 }
 
 #[test]
+fn accessibility_address_is_requested_for_a_live_desktop() {
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use zbus::blocking::connection::Builder;
+
+    struct AccessibilityBus(Arc<Mutex<Option<String>>>);
+
+    #[zbus::interface(name = "org.a11y.Bus")]
+    impl AccessibilityBus {
+        fn get_address(&self) -> zbus::fdo::Result<String> {
+            self.0
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| zbus::fdo::Error::ServiceUnknown("AT-SPI is unavailable".to_owned()))
+        }
+    }
+
+    struct AccessibilityStatus(Arc<AtomicBool>);
+
+    #[zbus::interface(name = "org.a11y.Status")]
+    impl AccessibilityStatus {
+        #[zbus(property)]
+        fn is_enabled(&self) -> bool {
+            self.0.load(Ordering::Relaxed)
+        }
+
+        #[zbus(property)]
+        fn set_is_enabled(&self, enabled: bool) {
+            self.0.store(enabled, Ordering::Relaxed);
+        }
+    }
+
+    struct Registry;
+
+    #[zbus::interface(name = "org.a11y.atspi.Registry")]
+    impl Registry {
+        fn get_registered_events(&self) {}
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let Some(session) = Bus::session_at(&dir.path().join("bus")) else {
+        eprintln!("skipped: no dbus-daemon");
+        return;
+    };
+    let atspi_dir = dir.path().join("at-spi");
+    std::fs::create_dir(&atspi_dir).unwrap();
+    let atspi = Bus::session_at(&atspi_dir.join("bus")).unwrap();
+    let _registry = Builder::address(atspi.address.as_str())
+        .unwrap()
+        .name("org.a11y.atspi.Registry")
+        .unwrap()
+        .serve_at("/org/a11y/atspi/registry", Registry)
+        .unwrap()
+        .build()
+        .unwrap();
+    let enabled = Arc::new(AtomicBool::new(false));
+    let address = Arc::new(Mutex::new(Some(atspi.address.clone())));
+    let _launcher = Builder::address(session.address.as_str())
+        .unwrap()
+        .name("org.a11y.Bus")
+        .unwrap()
+        .serve_at("/org/a11y/bus", AccessibilityBus(address.clone()))
+        .unwrap()
+        .serve_at("/org/a11y/bus", AccessibilityStatus(enabled.clone()))
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut link = droidc_in(dir.path())
+        .arg("host-link")
+        .env("DBUS_SESSION_BUS_ADDRESS", &session.address)
+        .env(
+            "DBUS_SYSTEM_BUS_ADDRESS",
+            format!("unix:path={}/no-bus", dir.path().display()),
+        )
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .env("DROIDC_HOST_LINK_SOCKET", dir.path().join("link.sock"))
+        .env("DROIDC_FILES_DIR", dir.path().join("files"))
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join("config"))
+        .env("XDG_DATA_HOME", dir.path().join("data"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(link.stdout.take().unwrap());
+    assert_eq!(next_json(&mut out)["kind"], "ready");
+    let mut to_link = link.stdin.take().unwrap();
+    let mut query = || {
+        writeln!(to_link, r#"{{"kind":"accessibility-bus"}}"#).unwrap();
+        next_of(&mut out, "accessibility-bus")
+    };
+
+    assert!(query()["address"].is_null());
+    assert!(!enabled.load(Ordering::Relaxed));
+
+    let wayland = UnixListener::bind(dir.path().join("wayland-1")).unwrap();
+    droidc::session_env::write(
+        dir.path(),
+        123,
+        &[("WAYLAND_DISPLAY", "wayland-1".to_owned())],
+    )
+    .unwrap();
+    assert_eq!(query()["address"], atspi.address);
+    assert!(enabled.load(Ordering::Relaxed));
+
+    *address.lock().unwrap() = None;
+    assert!(query()["address"].is_null());
+    *address.lock().unwrap() = Some(atspi.address.clone());
+
+    // The host link survives the desktop stopping and must stop advertising its address.
+    drop(wayland);
+    assert!(query()["address"].is_null());
+    drop(to_link);
+    assert!(link.wait().unwrap().success());
+}
+
+#[test]
 fn droidc_adb_pair_gets_the_code_from_the_host_and_pairs() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("link.sock");

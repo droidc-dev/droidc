@@ -105,17 +105,9 @@ fn x_socket(display: &str, x_tmp: &Path) -> Option<PathBuf> {
 /// the recorded Wayland socket. `DISPLAY` only while its X socket under `x_tmp` answers, `XAUTHORITY`
 /// only while that file is there.
 pub fn live(runtime: &Path, x_tmp: &Path) -> Vec<(String, String)> {
-    let Ok(text) = fs::read_to_string(path(runtime)) else {
+    let Some((_, vars)) = live_record(runtime) else {
         return Vec::new();
     };
-    let (_, vars) = parse(&text);
-    let wayland = vars.iter().find(|(k, _)| k == "WAYLAND_DISPLAY");
-    // A name only: the socket in this runtime dir, as libwayland resolves it.
-    let alive = wayland
-        .is_some_and(|(_, v)| !v.contains('/') && crate::displays::socket_live(&runtime.join(v)));
-    if !alive {
-        return Vec::new();
-    }
     let x_alive = vars.iter().any(|(k, v)| {
         k == "DISPLAY" && x_socket(v, x_tmp).is_some_and(|s| crate::displays::socket_live(&s))
     });
@@ -126,6 +118,25 @@ pub fn live(runtime: &Path, x_tmp: &Path) -> Vec<(String, String)> {
             _ => true,
         })
         .collect()
+}
+
+type LiveRecord = (Option<u32>, Vec<(String, String)>);
+
+fn live_record(runtime: &Path) -> Option<LiveRecord> {
+    let text = fs::read_to_string(path(runtime)).ok()?;
+    let (owner, vars) = parse(&text);
+    let (_, wayland) = vars.iter().find(|(k, _)| k == "WAYLAND_DISPLAY")?;
+    // A name only: the socket in this runtime dir, as libwayland resolves it.
+    (!wayland.contains('/') && crate::displays::socket_live(&runtime.join(wayland)))
+        .then_some((owner, vars))
+}
+
+/// Identifies the live desktop across updates to its recorded environment. A display name may
+/// be reused by the next supervisor, so include the record's writer without probing its pid.
+pub(crate) fn live_session(runtime: &Path) -> Option<(u32, String)> {
+    let (owner, vars) = live_record(runtime)?;
+    let (_, wayland) = vars.into_iter().find(|(k, _)| k == "WAYLAND_DISPLAY")?;
+    Some((owner?, wayland))
 }
 
 /// What a plain command (no `--session`) should get from the running session: nothing when it has a
