@@ -237,7 +237,6 @@ pub fn run() -> Result<i32> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use std::process::{Command, Stdio};
     use zbus::zvariant::Value;
 
     fn which(name: &str) -> Option<PathBuf> {
@@ -288,19 +287,11 @@ mod tests {
         }
         let d = tempfile::tempdir().unwrap();
         let sock = d.path().join("bus");
-        let mut bus = Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address=1"])
-            .arg(format!("--address=unix:path={}", sock.display()))
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut addr = String::new();
-        std::io::BufRead::read_line(
-            &mut std::io::BufReader::new(bus.stdout.take().unwrap()),
-            &mut addr,
-        )
-        .unwrap();
-        let addr = addr.trim().to_string();
+        let Some(bus) = crate::test_support::BusGuard::session_at(&sock) else {
+            eprintln!("skipping: no dbus-daemon");
+            return;
+        };
+        let addr = bus.address.clone();
         let me = rustix::process::getuid().as_raw();
         let _server = serve(&addr, me).unwrap();
         assert_eq!(
@@ -361,7 +352,5 @@ mod tests {
         assert!(!check(&c, ("no-such-kind", HashMap::new())).0);
         let all = crate::dbus_properties::get_all(&c, NAME, AUTHORITY_PATH);
         assert!(all.contains_key("BackendName"), "{all:?}");
-        let _ = bus.kill();
-        let _ = bus.wait();
     }
 }

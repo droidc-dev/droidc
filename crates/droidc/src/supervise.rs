@@ -2341,7 +2341,8 @@ mod tests {
             eprintln!("skipping activation: no dbus-daemon");
             return;
         };
-        let (addr, mut bus) = start_dbus(&sock, &bin, &config, "DBUS_SYSTEM_BUS_ADDRESS").unwrap();
+        let (addr, bus) = start_dbus(&sock, &bin, &config, "DBUS_SYSTEM_BUS_ADDRESS").unwrap();
+        let _bus = crate::test_support::ChildGuard(bus);
         let c = zbus::blocking::connection::Builder::address(addr.as_str())
             .unwrap()
             .build()
@@ -2374,8 +2375,6 @@ mod tests {
             got.starts_with(&addr) && got.trim_end().ends_with(&uid),
             "the helper's service ran with {got:?}"
         );
-        let _ = bus.kill();
-        let _ = bus.wait();
     }
 
     #[test]
@@ -2845,17 +2844,19 @@ mod tests {
         };
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("bus");
-        let mut daemon = Command::new(bin)
-            .args(["--session", "--nofork", "--nopidfile"])
-            .arg(format!("--address=unix:path={}", path.display()))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let _daemon = crate::test_support::BusGuard::spawn_program(
+            &bin,
+            [
+                std::ffi::OsString::from("--session"),
+                "--nofork".into(),
+                "--nopidfile".into(),
+                format!("--address=unix:path={}", path.display()).into(),
+            ],
+            false,
+        )
+        .unwrap();
         let up = wait_for_socket(&path, Duration::from_secs(10));
         let answered = up && bus_answers(&path, Duration::from_secs(10));
-        let _ = daemon.kill();
-        let _ = daemon.wait();
         assert!(up && answered);
     }
 

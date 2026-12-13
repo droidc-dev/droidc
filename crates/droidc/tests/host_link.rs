@@ -20,7 +20,7 @@ fn appearance_from_the_host_reaches_gsettings() {
     .unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_droidc"))
+    let mut child = droidc_in(dir.path())
         .arg("host-link")
         .env("DROIDC_GSETTINGS", &fake)
         .env("HOME", dir.path())
@@ -78,39 +78,24 @@ fn appearance_from_the_host_reaches_gsettings() {
     );
 }
 
-/// A private session bus, or `None` when `dbus-daemon` isn't installed.
-struct Bus {
-    child: std::process::Child,
-    address: String,
-}
+use droidc::test_support::BusGuard as Bus;
 
-impl Bus {
-    fn start() -> Option<Bus> {
-        let mut child = Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let mut line = String::new();
-        BufReader::new(child.stdout.take()?)
-            .read_line(&mut line)
-            .ok()?;
-        let address = line.trim().to_string();
-        (!address.is_empty()).then_some(Bus { child, address })
-    }
-}
-
-impl Drop for Bus {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
+/// `droidc` with a session of its own: `host-link` restarts `xdg-desktop-portal.service` through
+/// `systemctl --user`, which must never reach the developer's real user manager (#318). Tests that run
+/// a bus set `DBUS_SESSION_BUS_ADDRESS` after this, which wins.
+fn droidc_in(dir: &std::path::Path) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_droidc"));
+    droidc::test_support::private_session(
+        &mut c,
+        &dir.join("private-run"),
+        &format!("unix:path={}/no-bus", dir.display()),
+    );
+    c
 }
 
 #[test]
 fn links_opened_in_the_guest_reach_the_host() {
-    let Some(bus) = Bus::start() else {
+    let Some(bus) = Bus::session() else {
         eprintln!("skipped: no dbus-daemon");
         return;
     };
@@ -123,7 +108,6 @@ fn links_opened_in_the_guest_reach_the_host() {
         "[Default Applications]\nx-scheme-handler/https=org.mozilla.firefox.desktop\n",
     )
     .unwrap();
-    let droidc = env!("CARGO_BIN_EXE_droidc");
     let env = |c: &mut Command| {
         // One private bus stands in for both the session bus and the system bus.
         c.env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
@@ -134,7 +118,7 @@ fn links_opened_in_the_guest_reach_the_host() {
             .env("DROIDC_GSETTINGS", "/bin/true");
     };
 
-    let mut cmd = Command::new(droidc);
+    let mut cmd = droidc_in(dir.path());
     env(&mut cmd);
     let mut link = cmd
         .arg("host-link")
@@ -149,7 +133,7 @@ fn links_opened_in_the_guest_reach_the_host() {
     assert!(line.contains(r#""kind":"ready""#), "{line}");
 
     let open = |uri: &str| {
-        let mut c = Command::new(droidc);
+        let mut c = droidc_in(dir.path());
         env(&mut c);
         c.args(["open", uri]).output().unwrap()
     };
@@ -305,7 +289,7 @@ fn droidc_adb_pair_gets_the_code_from_the_host_and_pairs() {
     .unwrap();
     std::fs::set_permissions(bin.join("adb"), std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let mut link = Command::new(env!("CARGO_BIN_EXE_droidc"))
+    let mut link = droidc_in(dir.path())
         .arg("host-link")
         .env("DROIDC_HOST_LINK_SOCKET", &socket)
         .env("DROIDC_GSETTINGS", "/bin/true")
@@ -328,7 +312,7 @@ fn droidc_adb_pair_gets_the_code_from_the_host_and_pairs() {
         assert_eq!(reply["ok"], false, "{reply}");
     }
 
-    let pair = Command::new(env!("CARGO_BIN_EXE_droidc"))
+    let pair = droidc_in(dir.path())
         .args(["adb", "pair"])
         .env("DROIDC_HOST_LINK_SOCKET", &socket)
         .env("HOME", dir.path())
@@ -389,7 +373,7 @@ fn droidc_adb_pair_gets_the_code_from_the_host_and_pairs() {
 #[test]
 fn droidc_adb_says_why_without_a_link() {
     let dir = tempfile::tempdir().unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_droidc"))
+    let out = droidc_in(dir.path())
         .args(["adb", "pair"])
         .env("DROIDC_HOST_LINK_SOCKET", dir.path().join("none.sock"))
         .output()
@@ -433,13 +417,13 @@ fn call_chooser(
 #[test]
 fn open_and_save_dialogs_go_to_androids_picker() {
     use zbus::zvariant::Value;
-    let Some(bus) = Bus::start() else {
+    let Some(bus) = Bus::session() else {
         eprintln!("skipped: no dbus-daemon");
         return;
     };
     let dir = tempfile::tempdir().unwrap();
     let files = dir.path().join("run/droidc-files");
-    let mut link = Command::new(env!("CARGO_BIN_EXE_droidc"))
+    let mut link = droidc_in(dir.path())
         .arg("host-link")
         .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
         .env_remove("DBUS_SYSTEM_BUS_ADDRESS")
@@ -617,7 +601,7 @@ fn open_and_save_dialogs_go_to_androids_picker() {
 fn simulated_flatpak_registration_gets_picks_through_the_document_store() {
     use std::os::fd::AsFd;
     use zbus::zvariant::{Fd, OwnedValue, Value};
-    let Some(bus) = Bus::start() else {
+    let Some(bus) = Bus::session() else {
         eprintln!("skipped: no dbus-daemon");
         return;
     };
@@ -625,7 +609,7 @@ fn simulated_flatpak_registration_gets_picks_through_the_document_store() {
     let files = dir.path().join("run/droidc-files");
     let runtime = dir.path().join("rt");
     std::fs::create_dir_all(&runtime).unwrap();
-    let mut link = Command::new(env!("CARGO_BIN_EXE_droidc"))
+    let mut link = droidc_in(dir.path())
         .arg("host-link")
         .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
         .env_remove("DBUS_SYSTEM_BUS_ADDRESS")
@@ -812,7 +796,7 @@ fn link_at(
     socket: &std::path::Path,
     dir: &std::path::Path,
 ) -> (std::process::Child, BufReader<std::process::ChildStdout>) {
-    let mut link = Command::new(env!("CARGO_BIN_EXE_droidc"))
+    let mut link = droidc_in(dir)
         .arg("host-link")
         .env("DROIDC_HOST_LINK_SOCKET", socket)
         .env("DROIDC_GSETTINGS", "/bin/true")
@@ -843,7 +827,7 @@ fn open_from_terminal(
     dir: &std::path::Path,
     uri: &str,
 ) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_droidc"))
+    droidc_in(dir)
         .args(["open", uri])
         .env("DROIDC_HOST_LINK_SOCKET", socket)
         .env(
@@ -988,7 +972,7 @@ fn storage_from_the_host_becomes_xdg_user_dirs_and_bookmarks() {
     )
     .unwrap();
     let run = |line: &str| {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_droidc"))
+        let mut child = droidc_in(dir.path())
             .arg("host-link")
             .env("DROIDC_GSETTINGS", "true")
             .env("HOME", &home)

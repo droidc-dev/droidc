@@ -411,7 +411,6 @@ fn watch_holders(conn: &zbus::blocking::Connection, state: Shared) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::BufRead;
 
     #[test]
     fn android_the_guest_and_holds_pick_the_profile() {
@@ -450,19 +449,11 @@ mod tests {
 
     #[test]
     fn serves_the_profiles_on_a_bus() {
-        let Ok(mut daemon) = std::process::Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address"])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        else {
+        let Some(daemon) = crate::test_support::BusGuard::session() else {
             eprintln!("skipped: no dbus-daemon");
             return;
         };
-        let mut addr = String::new();
-        std::io::BufReader::new(daemon.stdout.take().unwrap())
-            .read_line(&mut addr)
-            .unwrap();
+        let addr = daemon.address.clone();
         let conn = |a: &str| {
             zbus::blocking::connection::Builder::address(a)
                 .unwrap()
@@ -546,8 +537,5 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert_eq!(server.active(), BALANCED, "the hold went with its holder");
-
-        let _ = daemon.kill();
-        let _ = daemon.wait();
     }
 }

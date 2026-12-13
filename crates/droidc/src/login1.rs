@@ -716,7 +716,7 @@ pub fn run() -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
     fn id() -> Identity {
         Identity {
@@ -776,25 +776,22 @@ mod tests {
             eprintln!("skipping: no dbus-daemon");
             return;
         }
+        // loginctl refuses to run where systemd is not PID 1 (a container), whatever bus it is given.
+        if !std::path::Path::new("/run/systemd/system").is_dir() {
+            eprintln!("skipping: not booted with systemd");
+            return;
+        }
         // supervise's tests reap any child (waitpid(-1)); keep our bus and clients ours to wait for.
         let _lock = crate::supervise::CHILD_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let d = tempfile::tempdir().unwrap();
         let sock = d.path().join("bus");
-        let mut bus = Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address=1"])
-            .arg(format!("--address=unix:path={}", sock.display()))
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut addr = String::new();
-        std::io::BufRead::read_line(
-            &mut std::io::BufReader::new(bus.stdout.take().unwrap()),
-            &mut addr,
-        )
-        .unwrap();
-        let addr = addr.trim().to_string();
+        let Some(bus) = crate::test_support::BusGuard::session_at(&sock) else {
+            eprintln!("skipping: no dbus-daemon");
+            return;
+        };
+        let addr = bus.address.clone();
         let _server = serve(&addr, id()).unwrap();
         // a second login1 does not take the name over
         assert_eq!(
@@ -994,8 +991,6 @@ mod tests {
         assert_client(&addr, "loginctl", &["show-user", "1000"], "Name=kepler");
         assert_client(&addr, "loginctl", &["show-seat", "seat0"], "Id=seat0");
         assert_client(&addr, "systemd-inhibit", &["--list"], "No inhibitors.");
-        let _ = bus.kill();
-        let _ = bus.wait();
     }
 
     fn assert_client(addr: &str, client: &str, args: &[&str], expected: &str) {

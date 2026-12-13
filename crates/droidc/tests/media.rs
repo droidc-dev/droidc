@@ -95,16 +95,10 @@ fn a_player_on_the_bus_is_listed_and_takes_commands() {
     }
     let dir = tempfile::tempdir().unwrap();
     let addr = format!("unix:path={}", dir.path().join("bus").display());
-    let mut daemon = Command::new("dbus-daemon")
-        .args(["--session", "--nofork", "--nopidfile"])
-        .arg(format!("--address={addr}"))
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !dir.path().join("bus").exists() {
-        assert!(Instant::now() < deadline, "dbus-daemon did not start");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let Some(_daemon) = droidc::test_support::BusGuard::session_at(&dir.path().join("bus")) else {
+        eprintln!("skipped: no dbus-daemon");
+        return;
+    };
 
     let status = Arc::new(Mutex::new("Paused".to_string()));
     let _player = zbus::blocking::connection::Builder::address(addr.as_str())
@@ -123,9 +117,10 @@ fn a_player_on_the_bus_is_listed_and_takes_commands() {
         .build()
         .unwrap();
 
-    let mut media = Command::new(env!("CARGO_BIN_EXE_droidc"))
+    let mut media = Command::new(env!("CARGO_BIN_EXE_droidc"));
+    droidc::test_support::private_session(&mut media, &dir.path().join("run"), &addr);
+    let mut media = media
         .args(["media", "--timeout", "10", "--poll", "200"])
-        .env("DBUS_SESSION_BUS_ADDRESS", &addr)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -152,6 +147,4 @@ fn a_player_on_the_bus_is_listed_and_takes_commands() {
     drop(lines);
     let _ = media.kill();
     let _ = media.wait();
-    let _ = daemon.kill();
-    let _ = daemon.wait();
 }

@@ -13,6 +13,7 @@ fn have(bin: &str) -> bool {
 }
 
 fn droidc(run: &Path) -> Command {
+    droidc::test_support::assert_private_runtime(run);
     let mut c = Command::new(env!("CARGO_BIN_EXE_droidc"));
     c.env("XDG_RUNTIME_DIR", run)
         .env("DROIDC_USER_LINGER", "1")

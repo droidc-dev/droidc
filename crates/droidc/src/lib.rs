@@ -62,6 +62,8 @@ pub mod status;
 pub mod storage;
 pub mod supervise;
 pub mod system_settings;
+#[doc(hidden)]
+pub mod test_support;
 pub mod unpack;
 pub mod upower;
 pub mod usersvc;

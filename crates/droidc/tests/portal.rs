@@ -88,6 +88,8 @@ impl Guest {
     }
 
     fn droidc(&self, documents: &str) -> Command {
+        // host-link runs `systemctl --user`: never against the developer's own session (#318).
+        droidc::test_support::assert_private_runtime(&self.run);
         let mut c = Command::new(env!("CARGO_BIN_EXE_droidc"));
         c.env("XDG_RUNTIME_DIR", &self.run)
             .env("HOME", &self.root)
