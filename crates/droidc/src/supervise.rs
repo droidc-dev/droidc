@@ -600,7 +600,10 @@ const PORTAL_BACKENDS: [&str; 2] = [
 /// can start it: every GTK app waits out its 25 s D-Bus call timeout on each portal call during init
 /// (#305). With no limit a start after host-link is up works; host-link also starts a failed portal
 /// itself (see `host_link::restart_portal`), as systemd tells the bus nothing of a start that fails once
-/// its job runs, so dbus-daemon would hold the activation for the apps that asked.
+/// its job runs, so dbus-daemon would hold the activation for the apps that asked. Where droidc's store
+/// stands in for the document portal, the keeper serves it before any session starts (see
+/// [`UserServices::serve_documents`]), so the frontend can start before host-link too; these remain
+/// for a keeper that could not.
 const PORTAL_FRONTEND: &str = "xdg-desktop-portal.service";
 
 const PORTAL_FRONTEND_DROPIN: &str = "droidc-no-start-limit.conf";
@@ -1059,6 +1062,10 @@ pub(crate) struct UserServices {
     pub systemd: bool,
     pub bus: String,
     pub system_bus: Option<String>,
+    /// The early document store (see [`UserServices::serve_documents`]); dropping it gives the name up.
+    documents: Option<zbus::blocking::Connection>,
+    /// Whether [`UserServices::retry_documents`] should try once more: serving failed after a restart.
+    documents_retry: bool,
 }
 
 impl UserServices {
@@ -1118,7 +1125,55 @@ impl UserServices {
         };
         self.children.push(child);
         self.owner = Some(self.children.len() - 1);
+        // The old connection went with the bus. A bus the user manager activates may take a while.
+        self.documents_retry = !self.serve_documents(dir, BUS_ANSWER_TIMEOUT);
         Ok(())
+    }
+
+    /// Tries once more to serve the early document store when that failed after the bus restarted
+    /// (see [`UserServices::restart_owner`]); the keeper calls it on each turn of its loop. Only one
+    /// retry: after that the portal waits for host-link, as it did before #305's fix.
+    pub fn retry_documents(&mut self, dir: &std::path::Path) {
+        if std::mem::take(&mut self.documents_retry) {
+            self.serve_documents(dir, Duration::from_secs(5));
+        }
+    }
+
+    /// Answers for the document portal from the start where droidc's store stands in for it, so
+    /// `xdg-desktop-portal` can start before host-link does (#305; see [`crate::documents::serve_early`]).
+    /// Before the keeper says it is ready: no session can start ahead of it.
+    ///
+    /// Only once the bus answers (within `wait`): a socket `systemd --user` holds for a bus unit that
+    /// failed accepts a connection and never replies, and connecting to it would hang the keeper.
+    /// Returns false when the store is wanted and could not be served.
+    pub fn serve_documents(&mut self, dir: &std::path::Path, wait: Duration) -> bool {
+        self.documents = None;
+        if !crate::documents::wanted() {
+            return true;
+        }
+        if !bus_answers(&dir.join("bus"), wait) {
+            eprintln!(
+                "warn: documents: no bus answers on {}; the desktop portal can't start before \
+                 host-link",
+                dir.join("bus").display()
+            );
+            return false;
+        }
+        match crate::documents::serve_early(dir) {
+            Ok((conn, owner)) => {
+                if owner {
+                    eprintln!(
+                        "note: documents: answering for the document portal until host-link does"
+                    );
+                }
+                self.documents = Some(conn);
+                true
+            }
+            Err(e) => {
+                eprintln!("warn: documents: {e}; the desktop portal can't start before host-link");
+                false
+            }
+        }
     }
 
     pub fn stop(&mut self) {
@@ -1126,6 +1181,8 @@ impl UserServices {
         stop_all(&pids, Duration::from_secs(3));
         self.children.clear();
         self.owner = None;
+        self.documents = None;
+        self.documents_retry = false;
         self.journal = None;
         self.journal_forwarder = None;
     }
@@ -1169,6 +1226,8 @@ pub(crate) fn start_user_services(
         systemd: false,
         bus: String::new(),
         system_bus: None,
+        documents: None,
+        documents_retry: false,
     };
     // Both buses can activate programs that log, even without a user manager.
     if let Some(child) = crate::journal::start_services(dir, true) {
@@ -2478,6 +2537,24 @@ mod tests {
             // Zero disables the limit, and systemd reads the key in [Unit] only.
             assert_eq!(limit, Some(("[Unit]", "0")));
         }
+        // The systemd stand-in reads it the same way (rookery's start limits): over an image unit
+        // with a limit of its own, the drop-in turns it off.
+        let image = d.path().join("image");
+        fs::create_dir_all(&image).unwrap();
+        fs::write(
+            image.join(PORTAL_FRONTEND),
+            "[Unit]\nStartLimitIntervalSec=10\nStartLimitBurst=5\n[Service]\nExecStart=/bin/true\n",
+        )
+        .unwrap();
+        let loader = rookery::Loader::new(rookery::SearchPath::from_dirs([
+            d.path().join("systemd/user"),
+            image,
+        ]));
+        let unit = loader.load_str(PORTAL_FRONTEND).unwrap();
+        assert_eq!(unit.dropins.len(), 1, "{:?}", unit.dropins);
+        let (limit, warnings) = rookery::limits::StartLimit::read(&unit);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!limit.enabled(), "{limit:?}");
     }
 
     #[test]
@@ -2551,6 +2628,8 @@ mod tests {
             systemd: false,
             bus: String::new(),
             system_bus: None,
+            documents: None,
+            documents_retry: false,
         };
         assert!(!svc.reaped(follower_pid));
         assert_eq!(svc.journal_forwarder, None);

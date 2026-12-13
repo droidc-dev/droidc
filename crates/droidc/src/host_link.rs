@@ -833,8 +833,16 @@ fn start_documents(
         crate::documents::serve(s)
     });
     match store {
-        Ok(conn) => {
+        Ok((conn, true)) => {
             eprintln!("host-link: documents: serving picks to Flatpak apps without FUSE");
+            Some(conn)
+        }
+        Ok((conn, false)) => {
+            eprintln!(
+                "host-link: warn: documents: another document portal keeps {}; this one answers \
+                 if it goes",
+                crate::documents::BUS_NAME
+            );
             Some(conn)
         }
         Err(e) => {
@@ -942,6 +950,8 @@ pub fn run() -> Result<i32> {
     chooser.prune();
     // Before the portal restarts: a document portal without FUSE, so Flatpak apps see the picks.
     let documents_bus = start_documents(&chooser);
+    // Also when the store only waits in line: a portal that failed before any document portal
+    // answered is started again either way.
     let restart = documents_bus.is_some();
     let _chooser_bus = match crate::file_chooser::serve(Arc::clone(&chooser)) {
         Ok(c) => {

@@ -19,7 +19,9 @@
 //! Permissions aren't enforced: an app sees every document registered for it, read and write.
 //!
 //! The store serves only where FUSE can't be used (no `/dev/fuse`), so a guest with a working
-//! document portal keeps it. [`MODE_ENV`] overrides that (`on` or `off`).
+//! document portal keeps it. [`MODE_ENV`] overrides that (`on` or `off`). The container's user-services
+//! keeper serves it from the start and host-link takes the name over (see [`serve_early`]), so the
+//! portal frontend, which won't start without a document portal, never waits for host-link.
 
 use crate::error::{Error, Result};
 use std::collections::HashMap;
@@ -130,10 +132,7 @@ impl Store {
             Some(rt) => match link_mount(&rt.join("doc"), &root) {
                 Ok(m) => m,
                 Err(e) => {
-                    eprintln!(
-                        "host-link: warn: documents: {e}; apps see picks at {}",
-                        root.display()
-                    );
+                    eprintln!("warn: documents: {e}; apps see picks at {}", root.display());
                     root.clone()
                 }
             },
@@ -578,10 +577,33 @@ fn named(parent: &OwnedFd, filename: &[u8]) -> Result<PathBuf> {
         .map_err(|e| Error::invalid(format!("{} isn't an existing pick: {e}", path.display())))
 }
 
-/// Serves the store as `org.freedesktop.portal.Documents`. When another document portal holds the name,
-/// this one waits in line, so it takes over if that one can't mount FUSE and quits; one that can may
-/// replace it.
-pub fn serve(store: Arc<Store>) -> Result<zbus::blocking::Connection> {
+/// Serves the store as `org.freedesktop.portal.Documents` for host-link, taking the name from whoever
+/// holds it: the user-services keeper's early store (see [`serve_early`]), or a document portal that
+/// allows replacement (`xdg-document-portal` does; where this store is wanted it can't mount FUSE, or
+/// [`MODE_ENV`] asked for this one). Returns the connection and whether it got the name.
+pub fn serve(store: Arc<Store>) -> Result<(zbus::blocking::Connection, bool)> {
+    serve_with(store, true)
+}
+
+/// Serves the store from the container's user-services keeper, before any session or host-link starts
+/// (#305). `xdg-desktop-portal` exits with status 1 when nothing answers for the document portal, and
+/// under `systemd --user` the bus is never told, so every app that asked for the portal in the time
+/// before host-link came up waited out its 25 s call timeout. This store answers from the start: the
+/// mount point (the same `$XDG_RUNTIME_DIR/doc` host-link's store answers), and documents already
+/// registered. Picks only come through host-link, which takes the name over when it starts; the keeper
+/// waits in line and answers again if host-link goes.
+pub fn serve_early(runtime: &Path) -> Result<(zbus::blocking::Connection, bool)> {
+    let store = Store::new(
+        &crate::file_chooser::files_dir(),
+        Some(runtime),
+        Box::new(|_, _| {}),
+    )?;
+    serve_with(store, false)
+}
+
+/// `take`: replace the name's owner rather than wait in line behind it.
+fn serve_with(store: Arc<Store>, take: bool) -> Result<(zbus::blocking::Connection, bool)> {
+    use zbus::fdo::RequestNameFlags as F;
     let ctx = |e: zbus::Error| Error::internal(format!("session bus: {e}"));
     let conn = zbus::blocking::connection::Builder::session()
         .map_err(ctx)?
@@ -590,12 +612,17 @@ pub fn serve(store: Arc<Store>) -> Result<zbus::blocking::Connection> {
         .build()
         .map_err(ctx)?;
     crate::dbus_properties::cover::<Portal, _>(&conn.object_server(), OBJECT_PATH).map_err(ctx)?;
-    conn.request_name_with_flags(
-        BUS_NAME,
-        zbus::fdo::RequestNameFlags::AllowReplacement.into(),
-    )
-    .map_err(ctx)?;
-    Ok(conn)
+    let flags = if take {
+        F::AllowReplacement | F::ReplaceExisting
+    } else {
+        F::AllowReplacement.into()
+    };
+    let reply = conn.request_name_with_flags(BUS_NAME, flags).map_err(ctx)?;
+    let owner = matches!(
+        reply,
+        zbus::fdo::RequestNameReply::PrimaryOwner | zbus::fdo::RequestNameReply::AlreadyOwner
+    );
+    Ok((conn, owner))
 }
 
 #[cfg(test)]
