@@ -40,6 +40,13 @@
       "matchUpdateTypes": ["minor", "patch"],
       "groupName": "rust crates (non-major)",
       "automerge": true
+    },
+    {
+      "description": "rookery is a git dependency pinned by rev (git-refs digest): propose each bump of its main as its own PR for review. Git refs carry no release timestamp, so skip the release-age wait.",
+      "matchManagers": ["cargo"],
+      "matchDepNames": ["rookery"],
+      "minimumReleaseAge": null,
+      "automerge": false
     }
   ]
 }

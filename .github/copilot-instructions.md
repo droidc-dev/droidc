@@ -5,15 +5,18 @@ proot, without root. Selkie (droidc-dev/selkie, Kotlin) is the Android app that 
 contract is `docs/design-mvp.md`; Selkie parses the CLI output and NDJSON events it defines.
 
 Before you start, read the parts of `docs/` and `docs/design/` that cover the code you're changing
-(for example `docs/design/systemd-standin.md` for Rookery, `docs/systemd-on-proot.md` for
+(for example `docs/design/systemd-standin.md` for launching Rookery, `docs/systemd-on-proot.md` for
 supervise), and follow what they specify.
 
 ## Workspace
 
 - `crates/droidc`: the engine and CLI (pull, verify, unpack, deploy, rollback, supervise, session).
 - `crates/droidc-verify`: offline cosign signature verification against a trust policy.
-- `crates/rookery`: the systemd stand-in (unit loading without cgroups or namespaces), see
-  `docs/design/systemd-standin.md`.
+- `rookery`, the systemd stand-in (unit loading without cgroups or namespaces), is not in this
+  workspace: it lives in [droidc-dev/rookery](https://github.com/droidc-dev/rookery) and
+  `crates/droidc` pins it by git `rev`. Its design is in that repository's
+  [`docs/design.md`](https://github.com/droidc-dev/rookery/blob/main/docs/design.md); how droidc
+  launches it is in `docs/design/systemd-standin.md`. Change rookery there, then bump the pin here.
 - `crates/cgshim`, `crates/ifshim`, `crates/usbshim`: glibc `LD_PRELOAD` shims for the guest. Keep
   `unsafe` inside their `ffi` modules and the logic in safe, unit-tested Rust.
 - `fuzz/`: cargo-fuzz targets, run nightly. `tests/`: integration scripts used by CI.
