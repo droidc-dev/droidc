@@ -339,7 +339,6 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::BufRead;
 
     fn bat(percent: f64, status: &str, plugged: bool) -> Battery {
         Battery {
@@ -398,19 +397,11 @@ mod tests {
 
     #[test]
     fn serves_the_battery_on_a_bus() {
-        let Ok(mut daemon) = std::process::Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address"])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        else {
+        let Some(daemon) = crate::test_support::BusGuard::session() else {
             eprintln!("skipped: no dbus-daemon");
             return;
         };
-        let mut addr = String::new();
-        std::io::BufReader::new(daemon.stdout.take().unwrap())
-            .read_line(&mut addr)
-            .unwrap();
+        let addr = daemon.address.clone();
         let conn = |a: &str| {
             zbus::blocking::connection::Builder::address(a)
                 .unwrap()
@@ -473,8 +464,5 @@ mod tests {
             devices,
             vec![OwnedObjectPath::try_from(BATTERY_PATH).unwrap()]
         );
-
-        let _ = daemon.kill();
-        let _ = daemon.wait();
     }
 }

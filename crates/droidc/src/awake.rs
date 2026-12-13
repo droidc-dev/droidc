@@ -126,7 +126,6 @@ pub fn watch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::BufRead;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -164,20 +163,11 @@ mod tests {
     /// Against a private bus: a fake gnome-session's idle inhibitor turns keep-awake on and off.
     #[test]
     fn follows_the_session_managers_idle_inhibitor() {
-        let Ok(mut daemon) = std::process::Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address"])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        else {
+        let Some(daemon) = crate::test_support::BusGuard::session() else {
             eprintln!("skipped: no dbus-daemon");
             return;
         };
-        let mut addr = String::new();
-        std::io::BufReader::new(daemon.stdout.take().unwrap())
-            .read_line(&mut addr)
-            .unwrap();
-        let addr = addr.trim().to_string();
+        let addr = daemon.address.clone();
 
         let sm = zbus::blocking::connection::Builder::address(addr.as_str())
             .unwrap()
@@ -222,8 +212,5 @@ mod tests {
         // gnome-session goes away: the screen may sleep again.
         drop(sm);
         assert!(!next(), "session manager gone");
-
-        let _ = daemon.kill();
-        let _ = daemon.wait();
     }
 }

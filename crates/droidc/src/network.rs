@@ -1126,7 +1126,6 @@ fn remove_link(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::BufRead;
 
     fn net(validated: bool, metered: bool, transport: &str) -> Network {
         Network {
@@ -1215,18 +1214,10 @@ mod tests {
         assert!(ManagerState::default().link.is_none());
     }
 
-    fn private_bus() -> Option<(std::process::Child, String)> {
-        let mut daemon = std::process::Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address"])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .ok()?;
-        let mut addr = String::new();
-        std::io::BufReader::new(daemon.stdout.take()?)
-            .read_line(&mut addr)
-            .ok()?;
-        Some((daemon, addr.trim().to_string()))
+    fn private_bus() -> Option<(crate::test_support::BusGuard, String)> {
+        let daemon = crate::test_support::BusGuard::session()?;
+        let addr = daemon.address.clone();
+        Some((daemon, addr))
     }
 
     fn get(conn: &zbus::blocking::Connection, prop: &str) -> zbus::zvariant::OwnedValue {
@@ -1245,7 +1236,7 @@ mod tests {
     /// On a private bus: the manager's properties follow the host, and a second one is refused.
     #[test]
     fn serves_connectivity_on_a_bus() {
-        let Some((mut daemon, addr)) = private_bus() else {
+        let Some((_daemon, addr)) = private_bus() else {
             eprintln!("skipped: no dbus-daemon");
             return;
         };
@@ -1285,8 +1276,6 @@ mod tests {
 
         assert!(Server::serve(connect()).is_err(), "the name is taken");
         drop(server);
-        let _ = daemon.kill();
-        let _ = daemon.wait();
     }
     fn managed(conn: &zbus::blocking::Connection) -> zbus::fdo::ManagedObjects {
         conn.call_method(
@@ -1312,7 +1301,7 @@ mod tests {
     /// while there is a network, and a new device when the network changes.
     #[test]
     fn serves_an_object_tree_on_a_bus() {
-        let Some((mut daemon, addr)) = private_bus() else {
+        let Some((_daemon, addr)) = private_bus() else {
             eprintln!("skipped: no dbus-daemon");
             return;
         };
@@ -1406,8 +1395,6 @@ mod tests {
         );
 
         drop(server);
-        let _ = daemon.kill();
-        let _ = daemon.wait();
     }
 
     /// libnm's own view, through `nmcli`, where it is installed.
@@ -1422,7 +1409,7 @@ mod tests {
                 .filter(|o| o.status.success())
                 .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         };
-        let Some((mut daemon, addr)) = private_bus() else {
+        let Some((_daemon, addr)) = private_bus() else {
             eprintln!("skipped: no dbus-daemon");
             return;
         };
@@ -1432,8 +1419,6 @@ mod tests {
             .is_err()
         {
             eprintln!("skipped: no nmcli");
-            let _ = daemon.kill();
-            let _ = daemon.wait();
             return;
         }
         let conn = zbus::blocking::connection::Builder::address(addr.as_str())
@@ -1480,7 +1465,5 @@ mod tests {
         assert!(nmcli(&addr, &["device", "disconnect", "wlan0"]).is_none());
 
         drop(server);
-        let _ = daemon.kill();
-        let _ = daemon.wait();
     }
 }

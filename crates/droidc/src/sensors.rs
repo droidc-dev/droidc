@@ -373,7 +373,6 @@ fn watch_claimants(conn: &zbus::blocking::Connection, state: Shared, notify: Not
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::BufRead;
 
     #[test]
     fn readings_change_only_what_they_say() {
@@ -434,19 +433,11 @@ mod tests {
 
     #[test]
     fn serves_the_sensors_on_a_bus() {
-        let Ok(mut daemon) = std::process::Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address"])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        else {
+        let Some(daemon) = crate::test_support::BusGuard::session() else {
             eprintln!("skipped: no dbus-daemon");
             return;
         };
-        let mut addr = String::new();
-        std::io::BufReader::new(daemon.stdout.take().unwrap())
-            .read_line(&mut addr)
-            .unwrap();
+        let addr = daemon.address.clone();
         let conn = |a: &str| {
             zbus::blocking::connection::Builder::address(a)
                 .unwrap()
@@ -531,7 +522,5 @@ mod tests {
                 Wanted::default(),
             ]
         );
-        let _ = daemon.kill();
-        let _ = daemon.wait();
     }
 }

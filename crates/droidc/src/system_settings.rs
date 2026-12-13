@@ -1247,6 +1247,11 @@ mod tests {
             eprintln!("skipped: no dbus-daemon or busctl");
             return;
         }
+        // hostnamectl and friends refuse to run where systemd is not PID 1 (a container).
+        if !std::path::Path::new("/run/systemd/system").is_dir() {
+            eprintln!("skipped: not booted with systemd");
+            return;
+        }
         let d = tempfile::tempdir().unwrap();
         let sock = d.path().join("bus");
         let conf = d.path().join("bus.conf");
@@ -1261,18 +1266,16 @@ mod tests {
         )
         .unwrap();
         // Stopped however the test ends, so a failed assertion doesn't leave it running.
-        struct Bus(std::process::Child);
-        impl Drop for Bus {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
-        let _bus = Bus(std::process::Command::new("dbus-daemon")
-            .arg(format!("--config-file={}", conf.display()))
-            .arg("--nofork")
-            .spawn()
-            .unwrap());
+        let Some(_bus) = crate::test_support::BusGuard::spawn(
+            [
+                format!("--config-file={}", conf.display()),
+                "--nofork".to_string(),
+            ],
+            false,
+        ) else {
+            eprintln!("skipped: no dbus-daemon");
+            return;
+        };
         let address = format!("unix:path={}", sock.display());
         for _ in 0..100 {
             if sock.exists() {

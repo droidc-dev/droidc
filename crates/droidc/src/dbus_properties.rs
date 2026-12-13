@@ -346,7 +346,6 @@ pub(crate) fn get_all(conn: &zbus::blocking::Connection, name: &str, path: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::BufRead;
 
     struct First;
 
@@ -411,25 +410,17 @@ mod tests {
         }
     }
 
-    fn private_bus() -> Option<(std::process::Child, String)> {
-        let mut daemon = std::process::Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address"])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .ok()?;
-        let mut addr = String::new();
-        std::io::BufReader::new(daemon.stdout.take()?)
-            .read_line(&mut addr)
-            .ok()?;
-        Some((daemon, addr.trim().to_string()))
+    fn private_bus() -> Option<(crate::test_support::BusGuard, String)> {
+        let daemon = crate::test_support::BusGuard::session()?;
+        let addr = daemon.address.clone();
+        Some((daemon, addr))
     }
 
     /// Every interface covered answers for an empty interface name, and a named one answers
     /// as zbus's own `Properties` does.
     #[test]
     fn an_empty_interface_name_means_all_of_them() {
-        let Some((mut daemon, addr)) = private_bus() else {
+        let Some((_daemon, addr)) = private_bus() else {
             eprintln!("skipped: no dbus-daemon");
             return;
         };
@@ -522,7 +513,5 @@ mod tests {
         let all = get_all(&client, &name, PATH);
         assert_eq!(all.len(), 2);
         assert!(call("GetAll", &("org.example.Second",)).is_err());
-        let _ = daemon.kill();
-        let _ = daemon.wait();
     }
 }

@@ -139,12 +139,10 @@ fn guest_notifications_reach_the_host_and_its_taps_come_back() {
     }
     let dir = tempfile::tempdir().unwrap();
     let addr = format!("unix:path={}", dir.path().join("bus").display());
-    let mut daemon = Command::new("dbus-daemon")
-        .args(["--session", "--nofork", "--nopidfile"])
-        .arg(format!("--address={addr}"))
-        .spawn()
-        .unwrap();
-    wait_until("dbus-daemon", || dir.path().join("bus").exists());
+    let Some(_daemon) = droidc::test_support::BusGuard::session_at(&dir.path().join("bus")) else {
+        eprintln!("skipped: no dbus-daemon");
+        return;
+    };
 
     let shell_log: Log = Arc::default();
     let shell = zbus::blocking::connection::Builder::address(addr.as_str())
@@ -184,9 +182,11 @@ fn guest_notifications_reach_the_host_and_its_taps_come_back() {
         .build()
         .unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_droidc"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_droidc"));
+    // host-link restarts xdg-desktop-portal through `systemctl --user`: keep it off the real session.
+    droidc::test_support::private_session(&mut child, &dir.path().join("run"), &addr);
+    let mut child = child
         .arg("host-link")
-        .env("DBUS_SESSION_BUS_ADDRESS", &addr)
         .env("DROIDC_GSETTINGS", "true")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -349,6 +349,4 @@ fn guest_notifications_reach_the_host_and_its_taps_come_back() {
     drop(stdin);
     let status = child.wait().unwrap();
     assert!(status.success(), "{}", stderr.lock().unwrap());
-    let _ = daemon.kill();
-    let _ = daemon.wait();
 }

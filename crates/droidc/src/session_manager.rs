@@ -414,7 +414,6 @@ pub fn run() -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::BufRead;
     use std::time::Duration;
 
     fn call<R: serde::de::DeserializeOwned + zbus::zvariant::Type>(
@@ -464,19 +463,11 @@ mod tests {
         let _lock = crate::supervise::CHILD_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let Ok(mut daemon) = std::process::Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address"])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        else {
+        let Some(daemon) = crate::test_support::BusGuard::session() else {
             eprintln!("skipped: no dbus-daemon");
             return;
         };
-        let mut addr = String::new();
-        std::io::BufReader::new(daemon.stdout.take().unwrap())
-            .read_line(&mut addr)
-            .unwrap();
+        let addr = daemon.address.clone();
         let conn = || {
             zbus::blocking::connection::Builder::address(addr.trim())
                 .unwrap()
@@ -558,7 +549,5 @@ mod tests {
         assert!(logout.recv_timeout(Duration::from_secs(5)).is_ok());
 
         drop(server);
-        let _ = daemon.kill();
-        let _ = daemon.wait();
     }
 }
