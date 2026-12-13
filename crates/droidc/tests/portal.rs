@@ -10,12 +10,17 @@
 //! user manager's activation.
 
 use std::io::{BufRead, BufReader};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 const FRONTEND: &str = "/usr/libexec/xdg-desktop-portal";
 const DOCUMENTS: &str = "org.freedesktop.portal.Documents";
+const DESKTOP: &str = "org.freedesktop.portal.Desktop";
+/// How long host-link may take to say it is ready, or to quit once its stdin closes.
+const LINK_DEADLINE: Duration = Duration::from_secs(60);
 
 fn have(bin: &str) -> bool {
     std::env::var_os("PATH")
@@ -30,6 +35,7 @@ struct Guest {
     root: PathBuf,
     run: PathBuf,
     keeper: Option<Child>,
+    link: Option<Child>,
 }
 
 impl Guest {
@@ -58,7 +64,27 @@ impl Guest {
             root,
             run,
             keeper: None,
+            link: None,
         }
+    }
+
+    fn log(&self, name: &str) -> PathBuf {
+        self.root.join(format!("{name}.log"))
+    }
+
+    /// The end of the keeper's and host-link's stderr, for a failure message.
+    fn tail(&self) -> String {
+        let mut out = String::new();
+        for name in ["keeper", "host-link"] {
+            let text = std::fs::read_to_string(self.log(name)).unwrap_or_default();
+            let lines: Vec<&str> = text.lines().collect();
+            out += &format!("--- {name} stderr (end) ---\n");
+            for l in &lines[lines.len().saturating_sub(40)..] {
+                out += l;
+                out.push('\n');
+            }
+        }
+        out
     }
 
     fn droidc(&self, documents: &str) -> Command {
@@ -87,7 +113,6 @@ impl Guest {
 
     /// The keeper, once it says it is ready (what a supervisor waits for before it starts a session).
     fn start_keeper(&mut self, documents: &str) -> zbus::blocking::Connection {
-        use std::os::unix::process::CommandExt;
         let keeper = self
             .droidc(documents)
             .args(["user-services", "--stay"])
@@ -95,14 +120,18 @@ impl Guest {
             .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(self.log("keeper")).unwrap())
             .spawn()
             .unwrap();
         self.keeper = Some(keeper);
         let state = self.run.join("droidc/state.json");
         let deadline = Instant::now() + Duration::from_secs(15);
         while !state.exists() {
-            assert!(Instant::now() < deadline, "the keeper never got ready");
+            assert!(
+                Instant::now() < deadline,
+                "the keeper never got ready\n{}",
+                self.tail()
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
         zbus::blocking::connection::Builder::address(
@@ -115,14 +144,87 @@ impl Guest {
     }
 }
 
+impl Guest {
+    /// host-link on the keeper's bus, in its own process group. Returns its stdout's lines, read on a
+    /// thread so a host-link that stalls can't hang the test.
+    fn start_link(&mut self) -> Receiver<String> {
+        let mut link = self
+            .droidc("on")
+            .arg("host-link")
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("unix:path={}", self.run.join("bus").display()),
+            )
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(self.log("host-link")).unwrap())
+            .spawn()
+            .unwrap();
+        let out = BufReader::new(link.stdout.take().unwrap());
+        self.link = Some(link);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in out.lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        rx
+    }
+
+    /// Waits for host-link's `ready` line, within [`LINK_DEADLINE`].
+    fn wait_ready(&self, lines: &Receiver<String>) {
+        let deadline = Instant::now() + LINK_DEADLINE;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match lines.recv_timeout(left) {
+                Ok(line) if line.contains("\"ready\"") => return,
+                Ok(_) => {}
+                Err(e) => panic!("host-link never got ready ({e})\n{}", self.tail()),
+            }
+        }
+    }
+
+    /// Closes host-link's stdin, which stops it, and waits for it within [`LINK_DEADLINE`].
+    fn stop_link(&mut self) -> ExitStatus {
+        let link = self.link.as_mut().expect("no host-link");
+        drop(link.stdin.take());
+        let deadline = Instant::now() + LINK_DEADLINE;
+        loop {
+            if let Some(status) = self.link.as_mut().unwrap().try_wait().unwrap() {
+                self.link = None;
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "host-link did not quit\n{}",
+                self.tail()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// Kills `child`'s process group (it leads one) and reaps it.
+fn kill_group(mut child: Child) {
+    let _ = Command::new("kill")
+        .args(["-KILL", "--", &format!("-{}", child.id())])
+        .status();
+    let _ = child.wait();
+}
+
 impl Drop for Guest {
     fn drop(&mut self) {
-        if let Some(mut k) = self.keeper.take() {
+        // Also on a failed assertion, so nothing outlives the test.
+        if let Some(link) = self.link.take() {
+            kill_group(link);
+        }
+        if let Some(k) = self.keeper.take() {
             // The keeper's group: it, the bus, and the frontend, which also quits with its bus.
-            let _ = Command::new("kill")
-                .args(["--", &format!("-{}", k.id())])
-                .status();
-            let _ = k.wait();
+            kill_group(k);
         }
     }
 }
@@ -204,11 +306,28 @@ fn without_a_document_portal_the_frontend_does_not_start() {
     }
     let mut guest = Guest::new();
     let conn = guest.start_keeper("off");
-    // It takes its name, fails to start its portals and exits with status 1.
+    // It takes its name and answers, but starts none of its portals, then exits with status 1.
     let (r, _) = portals(&conn);
+    let served = r.unwrap_or_else(|e| panic!("the frontend did not answer: {e}\n{}", guest.tail()));
     assert!(
-        r.as_ref().map_or(true, Vec::is_empty),
-        "the frontend served {r:?} with no document portal"
+        served.is_empty(),
+        "the frontend served {served:?} with no document portal"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while owner(&conn, DESKTOP).is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "the frontend kept running\n{}",
+            guest.tail()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // For that reason (its stderr goes to the bus's, which is the keeper's), not another.
+    let log = std::fs::read_to_string(guest.log("keeper")).unwrap();
+    assert!(
+        log.contains("Starting portals failed: No document portal"),
+        "the frontend went for another reason\n{}",
+        guest.tail()
     );
 }
 
@@ -228,33 +347,14 @@ fn the_frontend_answers_before_host_link_and_host_link_takes_the_documents_over(
     // asks for first, comes from a desktop's backend, which this bus has none of.)
     let (r, took) = portals(&conn);
     let served = r.expect("the frontend did not start");
-    let frontend = owner(&conn, "org.freedesktop.portal.Desktop").expect("no frontend");
+    let frontend = owner(&conn, DESKTOP).expect("no frontend");
     assert!(!served.is_empty(), "the frontend serves no portals");
     assert!(took < Duration::from_secs(10), "the call took {took:?}");
     assert!(version(&conn, &served[0]) > 0);
 
     // host-link comes up late and takes the document portal over, at the same mount point.
-    let mut link = guest
-        .droidc("on")
-        .arg("host-link")
-        .env(
-            "DBUS_SESSION_BUS_ADDRESS",
-            format!("unix:path={}", guest.run.join("bus").display()),
-        )
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut out = BufReader::new(link.stdout.take().unwrap());
-    let mut line = String::new();
-    loop {
-        line.clear();
-        assert!(out.read_line(&mut line).unwrap() > 0, "host-link quit");
-        if line.contains("\"ready\"") {
-            break;
-        }
-    }
+    let lines = guest.start_link();
+    guest.wait_ready(&lines);
     let now = owner(&conn, DOCUMENTS).expect("nobody answers for the document portal");
     assert_ne!(
         now, early,
@@ -264,9 +364,10 @@ fn the_frontend_answers_before_host_link_and_host_link_takes_the_documents_over(
     // The same frontend, still serving what it did (it may add portals it exports later, such as
     // Secret).
     assert_eq!(
-        owner(&conn, "org.freedesktop.portal.Desktop").as_deref(),
+        owner(&conn, DESKTOP).as_deref(),
         Some(frontend.as_str()),
-        "the frontend went"
+        "the frontend went\n{}",
+        guest.tail()
     );
     let now = portals(&conn).0.unwrap();
     assert!(
@@ -275,8 +376,8 @@ fn the_frontend_answers_before_host_link_and_host_link_takes_the_documents_over(
     );
 
     // When host-link goes, the keeper answers again.
-    drop(link.stdin.take());
-    assert!(link.wait().unwrap().success());
+    let status = guest.stop_link();
+    assert!(status.success(), "host-link: {status}\n{}", guest.tail());
     let deadline = Instant::now() + Duration::from_secs(5);
     while owner(&conn, DOCUMENTS).as_deref() != Some(early.as_str()) {
         assert!(Instant::now() < deadline, "the keeper did not answer again");

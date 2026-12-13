@@ -455,6 +455,7 @@ pub fn run(mode: SystemdMode, root: Option<&crate::layout::Root>, stay: bool) ->
                 Err(_) => break, // ECHILD: nothing left to reap
             }
         }
+        svc.retry_documents(&run);
         if let Some(at) = restart_at {
             if Instant::now() >= at {
                 match svc.restart_owner(&run) {

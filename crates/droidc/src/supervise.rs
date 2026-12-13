@@ -1064,6 +1064,8 @@ pub(crate) struct UserServices {
     pub system_bus: Option<String>,
     /// The early document store (see [`UserServices::serve_documents`]); dropping it gives the name up.
     documents: Option<zbus::blocking::Connection>,
+    /// Whether [`UserServices::retry_documents`] should try once more: serving failed after a restart.
+    documents_retry: bool,
 }
 
 impl UserServices {
@@ -1124,8 +1126,17 @@ impl UserServices {
         self.children.push(child);
         self.owner = Some(self.children.len() - 1);
         // The old connection went with the bus. A bus the user manager activates may take a while.
-        self.serve_documents(dir, BUS_ANSWER_TIMEOUT);
+        self.documents_retry = !self.serve_documents(dir, BUS_ANSWER_TIMEOUT);
         Ok(())
+    }
+
+    /// Tries once more to serve the early document store when that failed after the bus restarted
+    /// (see [`UserServices::restart_owner`]); the keeper calls it on each turn of its loop. Only one
+    /// retry: after that the portal waits for host-link, as it did before #305's fix.
+    pub fn retry_documents(&mut self, dir: &std::path::Path) {
+        if std::mem::take(&mut self.documents_retry) {
+            self.serve_documents(dir, Duration::from_secs(5));
+        }
     }
 
     /// Answers for the document portal from the start where droidc's store stands in for it, so
@@ -1134,10 +1145,11 @@ impl UserServices {
     ///
     /// Only once the bus answers (within `wait`): a socket `systemd --user` holds for a bus unit that
     /// failed accepts a connection and never replies, and connecting to it would hang the keeper.
-    pub fn serve_documents(&mut self, dir: &std::path::Path, wait: Duration) {
+    /// Returns false when the store is wanted and could not be served.
+    pub fn serve_documents(&mut self, dir: &std::path::Path, wait: Duration) -> bool {
         self.documents = None;
         if !crate::documents::wanted() {
-            return;
+            return true;
         }
         if !bus_answers(&dir.join("bus"), wait) {
             eprintln!(
@@ -1145,7 +1157,7 @@ impl UserServices {
                  host-link",
                 dir.join("bus").display()
             );
-            return;
+            return false;
         }
         match crate::documents::serve_early(dir) {
             Ok((conn, owner)) => {
@@ -1155,9 +1167,11 @@ impl UserServices {
                     );
                 }
                 self.documents = Some(conn);
+                true
             }
             Err(e) => {
-                eprintln!("warn: documents: {e}; the desktop portal can't start before host-link")
+                eprintln!("warn: documents: {e}; the desktop portal can't start before host-link");
+                false
             }
         }
     }
@@ -1168,6 +1182,7 @@ impl UserServices {
         self.children.clear();
         self.owner = None;
         self.documents = None;
+        self.documents_retry = false;
         self.journal = None;
         self.journal_forwarder = None;
     }
@@ -1212,6 +1227,7 @@ pub(crate) fn start_user_services(
         bus: String::new(),
         system_bus: None,
         documents: None,
+        documents_retry: false,
     };
     // Both buses can activate programs that log, even without a user manager.
     if let Some(child) = crate::journal::start_services(dir, true) {
@@ -2613,6 +2629,7 @@ mod tests {
             bus: String::new(),
             system_bus: None,
             documents: None,
+            documents_retry: false,
         };
         assert!(!svc.reaped(follower_pid));
         assert_eq!(svc.journal_forwarder, None);
