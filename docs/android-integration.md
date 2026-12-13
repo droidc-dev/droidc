@@ -152,7 +152,9 @@ the host already owns the process, so there is no peer to check and nothing to l
   `address: null` when there is no desktop or the image cannot provide the bus. The graphical
   supervisor activates the image's AT-SPI launcher and registry through D-Bus after the display
   is up. The host resolves the socket inside that container's runtime directory and requests
-  the address again after a desktop restart. Selkie's TalkBack adapter is a separate integration.
+  the address again after a desktop restart. Send one request at a time. Discovery times out
+  after three seconds and concurrent requests can be coalesced. Selkie's TalkBack adapter is a
+  separate integration.
 - Guest commands: the link listens on `/run/droidc-host-link.sock` (`DROIDC_HOST_LINK_SOCKET`) and passes
   one request line per connection to the host with an `id`; the host answers with `progress` lines and one
   `reply` carrying that `id`, which go back to that command. Only `adb-pair`, `adb-port`, `usb-list` and `usb-ask` are passed on.

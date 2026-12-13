@@ -271,9 +271,10 @@ fn next_of(out: &mut impl BufRead, kind: &str) -> serde_json::Value {
 
 #[test]
 fn accessibility_address_is_requested_for_a_live_desktop() {
-    use std::os::unix::net::UnixListener;
+    use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::{Duration, Instant};
     use zbus::blocking::connection::Builder;
 
     struct AccessibilityBus(Arc<Mutex<Option<String>>>);
@@ -385,8 +386,77 @@ fn accessibility_address_is_requested_for_a_live_desktop() {
     // The host link survives the desktop stopping and must stop advertising its address.
     drop(wayland);
     assert!(query()["address"].is_null());
+
+    // A new desktop answers, but its accessibility socket leaves D-Bus authentication hanging.
+    std::fs::remove_file(dir.path().join("wayland-1")).unwrap();
+    let _wayland = UnixListener::bind(dir.path().join("wayland-1")).unwrap();
+    let silent_path = atspi_dir.join("silent");
+    let silent = UnixListener::bind(&silent_path).unwrap();
+    silent.set_nonblocking(true).unwrap();
+    *address.lock().unwrap() = Some(format!("unix:path={}", silent_path.display()));
+
+    let result = (|| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        writeln!(to_link, r#"{{"kind":"accessibility-bus"}}"#)?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let _silent_peer = loop {
+            match silent.accept() {
+                Ok((peer, _)) => break peer,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(format!("waiting for the AT-SPI client: {e}").into()),
+            }
+        };
+
+        // The stdin dispatcher must still pass a reply back to a command in the guest.
+        let mut command = UnixStream::connect(dir.path().join("link.sock"))?;
+        command.set_read_timeout(Some(Duration::from_secs(2)))?;
+        writeln!(command, r#"{{"kind":"adb-port"}}"#)?;
+        let (messages, received) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in out.lines().map_while(Result::ok) {
+                if messages.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let receive = |kind, timeout| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                let line =
+                    received.recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+                let message: serde_json::Value = serde_json::from_str(&line)?;
+                if message["kind"] == kind {
+                    return Ok(message);
+                }
+            }
+        };
+        let request = receive("adb-port", Duration::from_secs(2))?;
+        let id = request["id"]
+            .as_u64()
+            .ok_or("ADB request is missing its ID")?;
+        writeln!(to_link, r#"{{"kind":"reply","id":{id},"ok":true}}"#)?;
+        let mut reply = String::new();
+        BufReader::new(command).read_line(&mut reply)?;
+        if serde_json::from_str::<serde_json::Value>(&reply)?["ok"] != true {
+            return Err(format!("host-link did not route the ADB reply: {reply}").into());
+        }
+
+        receive("accessibility-bus", Duration::from_secs(5))
+    })();
     drop(to_link);
-    assert!(link.wait().unwrap().success());
+    if result.is_err() {
+        let _ = link.kill();
+    }
+    let status = link.wait().unwrap();
+    let response = result.unwrap();
+    assert_eq!(
+        response,
+        serde_json::json!({"kind": "accessibility-bus", "address": null})
+    );
+    assert!(status.success());
 }
 
 #[test]

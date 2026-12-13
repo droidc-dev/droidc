@@ -1,16 +1,18 @@
 //! Start the guest image's accessibility bus using standard D-Bus activation.
 
+use std::future::{poll_fn, Future};
 use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
+use std::pin::pin;
+use std::task::Poll;
 use std::time::Duration;
 use zbus::address::transport::{Transport, UnixSocket};
-use zbus::blocking::{connection::Builder, Connection, Proxy};
-use zbus::Address;
+use zbus::{connection::Builder, Address, Connection, Proxy};
 
 const BUS: &str = "org.a11y.Bus";
 const PATH: &str = "/org/a11y/bus";
 const REGISTRY: &str = "org.a11y.atspi.Registry";
-const CALL_TIMEOUT: Duration = Duration::from_secs(3);
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Accept only filesystem sockets in the given runtime tree. D-Bus also supports transports such
 /// as TCP and unixexec. Never connect to those or hand them to the host as a guest bus address.
@@ -36,23 +38,32 @@ fn scoped_address(address: &str, directory: &Path) -> Option<Address> {
     Some(address)
 }
 
-fn connect(address: Address) -> Option<Connection> {
-    Builder::address(address)
-        .ok()?
-        .method_timeout(CALL_TIMEOUT)
-        .build()
-        .ok()
+async fn connect(address: Address) -> Option<Connection> {
+    Builder::address(address).ok()?.build().await.ok()
 }
 
 /// D-Bus activates the image's launcher on the session bus. GetAddress starts its dedicated bus,
 /// and calling its registry activates the image's registry daemon there. The user services own both.
 pub(crate) fn enable(runtime: &Path) -> Option<String> {
+    // A socket may accept a connection and never finish the D-Bus authentication handshake.
+    // Apply one deadline to both handshakes and the requests that follow.
+    let mut deadline = pin!(async_io::Timer::after(DISCOVERY_TIMEOUT));
+    let mut activation = pin!(activate(runtime));
+    async_io::block_on(poll_fn(|cx| {
+        if deadline.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        activation.as_mut().poll(cx)
+    }))
+}
+
+async fn activate(runtime: &Path) -> Option<String> {
     let session = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok()?;
-    let session = connect(scoped_address(&session, runtime)?)?;
-    let bus = Proxy::new(&session, BUS, PATH, BUS).ok()?;
-    let address: String = bus.call("GetAddress", &()).ok()?;
+    let session = connect(scoped_address(&session, runtime)?).await?;
+    let bus = Proxy::new(&session, BUS, PATH, BUS).await.ok()?;
+    let address: String = bus.call("GetAddress", &()).await.ok()?;
     let address = scoped_address(&address, runtime)?;
-    let accessibility = connect(address.clone())?;
+    let accessibility = connect(address.clone()).await?;
     accessibility
         .call_method(
             Some(REGISTRY),
@@ -61,10 +72,13 @@ pub(crate) fn enable(runtime: &Path) -> Option<String> {
             "Ping",
             &(),
         )
+        .await
         .ok()?;
     Proxy::new(&session, BUS, PATH, "org.a11y.Status")
+        .await
         .ok()?
         .set_property("IsEnabled", true)
+        .await
         .ok()?;
     Some(address.to_string())
 }
