@@ -272,8 +272,8 @@ fn descend(
 }
 
 /// Why `path` can't be a storage path, or a descriptor (`O_PATH`) of the directory it is: clean
-/// ([`clean`]), without a `:`, and an existing directory reached from `/` with no symlink anywhere on
-/// it ([`descend`]).
+/// (`clean`), without a `:`, and an existing directory reached from `/` with no symlink anywhere on
+/// it (`descend`).
 pub fn check(path: &str) -> std::result::Result<rustix::fd::OwnedFd, String> {
     use rustix::fs::{open, Mode, OFlags};
     syntax(path)?;
@@ -929,7 +929,10 @@ mod tests {
             path: "/run".into(),
             ..Default::default()
         };
-        let fd = check("/run").unwrap();
+        // Any directory descriptor: the system tree is refused before it is used (so the test doesn't
+        // depend on the machine's own /run).
+        let g = guest();
+        let fd = check(&g.vol).unwrap();
         let vols = [(&run, fd)];
         let err = user_dir("/run/droidc", &vols).unwrap_err();
         assert!(err.contains("/run/droidc"), "{err}");
