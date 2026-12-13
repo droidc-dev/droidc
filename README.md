@@ -41,6 +41,32 @@ cargo ndk -t arm64-v8a -t x86_64 --platform 26 build --release -p droidc
 `zig cc` is the C compiler for `ring` and `zstd-sys`; it needs no musl-gcc packages and no NDK, and
 works the same on x86_64 and arm64 GitHub runners (see `.github/workflows/ci.yml`).
 
+### Working on rookery alongside droidc
+
+[rookery](https://github.com/droidc-dev/rookery), the systemd stand-in, is a separate repository.
+`crates/droidc/Cargo.toml` pins it as a git dependency by `rev`, and Renovate proposes bumps of that
+pin as pull requests. To build droidc against a local checkout instead (here a sibling directory,
+`../rookery`, next to this repository), override the git source without editing `Cargo.toml`, either
+per command:
+
+```sh
+cargo test -p droidc \
+  --config 'patch."https://github.com/droidc-dev/rookery".rookery.path="../rookery/crates/rookery"'
+```
+
+(a relative path given with `--config` resolves against the current directory, so run that from the
+repository root), or for every command, in an untracked `.cargo/config.toml` (relative paths there
+resolve against the directory holding `.cargo/`):
+
+```toml
+[patch."https://github.com/droidc-dev/rookery"]
+rookery = { path = "../rookery/crates/rookery" }
+```
+
+The path is the crate inside the rookery workspace, not the repository root. `cargo tree -p rookery`
+shows which source is in use. A patch rewrites `Cargo.lock`: don't commit that. To ship a rookery
+change, merge it in rookery, then move the `rev` here (`cargo update -p rookery` after editing it).
+
 ## Usage
 
 ```sh
@@ -87,6 +113,8 @@ Try a deployment under proot: `proot -r <root>/current/rootfs -w / /usr/bin/cat 
 - `wayland-client` (pure Rust backend) + `wayland-protocols` (xdg-shell): `droidc bridge` as a
   Wayland client of the host compositor.
 - `droidc-verify` (workspace crate) offline cosign verification (keyless and key).
+- `rookery` (git dependency on [droidc-dev/rookery](https://github.com/droidc-dev/rookery), pinned by
+  `rev`) the systemd stand-in; droidc uses its tmpfiles.d merge and unit loader.
 - dev: `tempfile`.
 
 ## Layout of the code

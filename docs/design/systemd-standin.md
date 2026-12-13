@@ -1,5 +1,12 @@
 # A systemd stand-in for droidc, shipped as a shim image
 
+> Status, 2026-12-13: the `rookery` crate has moved out of this workspace to
+> [droidc-dev/rookery](https://github.com/droidc-dev/rookery), which droidc pins as a git dependency
+> (droidc-dev/rookery#28). The engine design is maintained there in
+> [`docs/design.md`](https://github.com/droidc-dev/rookery/blob/main/docs/design.md); splitting this
+> note into the parts that stay here and the parts that move is droidc-dev/rookery#27. Mentions of
+> `crates/rookery` below are historical.
+
 Design note, 2026-11-28. Status: accepted the same day (see "Decisions"); building, starting with the
 unit loader. It follows on from
 [`docs/systemd-on-proot.md`](../systemd-on-proot.md) (the evaluation, "Option B") and replaces that
