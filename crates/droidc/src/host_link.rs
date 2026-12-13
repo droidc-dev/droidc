@@ -684,7 +684,7 @@ impl Link {
             eprintln!("host-link: warn: storage: HOME is not set; user dirs left alone");
             return;
         };
-        match crate::storage::apply(files, line, &|p| p.is_dir()) {
+        match crate::storage::apply(files, line) {
             Ok(a) => {
                 for w in &a.warnings {
                     eprintln!("host-link: warn: storage: {w}");
