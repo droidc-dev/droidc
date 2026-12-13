@@ -382,6 +382,9 @@ pub fn run(mode: SystemdMode, root: Option<&crate::layout::Root>, stay: bool) ->
     // session is a property of the deployment, whichever supervisor comes first.
     let spec = root.and_then(|r| crate::session::resolve(r).ok().flatten().map(|(s, _)| s));
     let mut svc = supervise::start_user_services(&run, mode, spec.as_ref())?;
+    // Before the state below, which supervisors wait for: the portal can start before host-link (#305).
+    // The bus answered as it started (or, with nothing to fall back to, may never: see #194).
+    svc.serve_documents(&run, Duration::from_secs(5));
     let state = State {
         pid: std::process::id(),
         systemd: svc.systemd,
