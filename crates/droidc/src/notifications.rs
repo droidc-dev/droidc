@@ -18,16 +18,26 @@
 //!   desktop.
 //! - **A dismissal** (`notification-closed`) withdraws the notification from the shell too.
 //!
+//! What a `notify` line carries beyond the text (all optional, so older hosts skip them):
+//!
+//! - **progress** (`value` hint), **ongoing** (`resident`), **timeout_ms** (`expire_timeout`),
+//!   **transient**, **silent** (`suppress-sound`, the portal's `sound` of `silent`), **reply_placeholder**,
+//!   **show_as_new**, and **body_markup** (`markup-body`, or a body that has markup in it);
+//! - **stack tags** (`x-dunst-stack-tag`, `x-canonical-private-synchronous`) make the key
+//!   `tag:<app>/<tag>`, so a script that never keeps the id still updates one notification;
+//! - the portal's `display-hint` gives `lock_screen`, `transient` and `show_as_new`.
+//!
 //! Known gaps: a notification the user closes in GNOME's own list sends nothing on the bus for
 //! `GNotification`s, so it stays on Android until the app withdraws it or the user dismisses it there;
-//! notifications already showing when the link starts aren't seen; images sent as bytes are dropped.
+//! notifications already showing when the link starts aren't seen; images sent as bytes are dropped, and
+//! `number`, `job` and the `console` origin have no source yet.
 
 use crate::notification_settings::LockScreen;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zbus::message::Type as MsgType;
 use zbus::zvariant::{OwnedValue, Value};
 
@@ -37,6 +47,14 @@ const GTK: &str = "org.gtk.Notifications";
 const GTK_PATH: &str = "/org/gtk/Notifications";
 const APP: &str = "org.freedesktop.Application";
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// The `ready` line's `capabilities` for notifications: the `notify` fields and `notification-closed`
+/// reasons this build understands, so the host knows what to expect from an older guest droidc.
+pub const CAPABILITIES: &[&str] = &[
+    "notify-progress",
+    "notify-tags",
+    "notify-timeout",
+    "notify-closed-reason",
+];
 /// Notify calls waiting for their reply (which carries the id). Replies come within milliseconds,
 /// so a short queue is plenty; the oldest is dropped if a reply never comes.
 const PENDING_MAX: usize = 64;
@@ -243,6 +261,28 @@ fn as_u8(v: &Value) -> Option<u8> {
     }
 }
 
+fn as_bool(v: &Value) -> Option<bool> {
+    match v {
+        Value::Bool(b) => Some(*b),
+        Value::Value(v) => as_bool(v),
+        _ => None,
+    }
+}
+
+fn as_i64(v: &Value) -> Option<i64> {
+    match v {
+        Value::U8(n) => Some(i64::from(*n)),
+        Value::I16(n) => Some(i64::from(*n)),
+        Value::U16(n) => Some(i64::from(*n)),
+        Value::I32(n) => Some(i64::from(*n)),
+        Value::U32(n) => Some(i64::from(*n)),
+        Value::I64(n) => Some(*n),
+        Value::U64(n) => i64::try_from(*n).ok(),
+        Value::Value(v) => as_i64(v),
+        _ => None,
+    }
+}
+
 fn unwrap<'a>(v: &'a Value<'a>) -> &'a Value<'a> {
     match v {
         Value::Value(inner) => unwrap(inner),
@@ -303,29 +343,69 @@ pub type FdoNotify = (
 
 /// A notification from `Notify`. Its actions are left out: only the server can invoke them.
 pub fn from_fdo(id: u32, call: &FdoNotify) -> Notification {
-    let (app_name, _replaces, app_icon, summary, body, _actions, hints, _timeout) = call;
+    let (app_name, _replaces, app_icon, summary, body, _actions, hints, timeout) = call;
     let hint = |k: &str| hints.get(k).map(|v| &**v);
     let priority = match hint("urgency").and_then(as_u8) {
         Some(0) => "low",
         Some(2) => "urgent",
         _ => "normal",
     };
-    let icon = ["image-path", "image_path"]
+    let image_path = ["image-path", "image_path"]
         .iter()
         .find_map(|k| hint(k).and_then(as_str))
-        .and_then(|s| icon_from_str(&s))
-        .or_else(|| icon_from_str(app_icon));
+        .and_then(|s| icon_from_str(&s));
+    let image = match &image_path {
+        Some(Icon::Path(p)) => Some(Image { path: p.clone() }),
+        _ => None,
+    };
+    let icon = image_path.or_else(|| icon_from_str(app_icon));
+    let flag = |k: &str| hint(k).and_then(as_bool).unwrap_or(false);
+    let app_id = hint("desktop-entry")
+        .and_then(as_str)
+        .map(|s| s.trim_end_matches(".desktop").to_string())
+        .filter(|s| !s.is_empty());
+    let app_name = Some(app_name.clone()).filter(|s| !s.is_empty());
+    // A sender that keeps a tag, not the id, still updates one notification.
+    let tag = ["x-dunst-stack-tag", "x-canonical-private-synchronous"]
+        .iter()
+        .find_map(|k| hint(k).and_then(as_str).filter(|t| !t.is_empty()));
+    let key = match tag {
+        Some(t) => format!(
+            "tag:{}/{t}",
+            app_id
+                .as_deref()
+                .or(app_name.as_deref())
+                .unwrap_or_default()
+        ),
+        None => format!("fdo:{id}"),
+    };
+    let progress = hint("value")
+        .and_then(as_i64)
+        .filter(|v| *v >= 0)
+        .and_then(|v| u8::try_from(v.min(100)).ok())
+        .map(|v| Progress {
+            value: Some(v),
+            state: ProgressState::Normal,
+        });
     Notification {
-        app_id: hint("desktop-entry")
-            .and_then(as_str)
-            .map(|s| s.trim_end_matches(".desktop").to_string())
-            .filter(|s| !s.is_empty()),
-        app_name: Some(app_name.clone()).filter(|s| !s.is_empty()),
+        app_id,
+        app_name,
         body: body.clone(),
         icon,
         priority,
         category: hint("category").and_then(as_str).filter(|s| !s.is_empty()),
-        ..Notification::new(format!("fdo:{id}"), summary.clone())
+        progress,
+        ongoing: flag("resident"),
+        timeout_ms: u32::try_from(*timeout).ok().filter(|t| *t > 0),
+        transient: flag("transient"),
+        silent: flag("suppress-sound"),
+        // GNOME Shell reads markup in every body.
+        body_markup: body.contains(['<', '&']),
+        image,
+        reply_placeholder: hint("x-kde-reply-placeholder-text")
+            .and_then(as_str)
+            .filter(|s| !s.is_empty()),
+        ..Notification::new(key, summary.clone())
     }
 }
 
@@ -335,6 +415,15 @@ fn gaction(name: Option<String>, target: Option<&Value>) -> Option<GAction> {
         name,
         target: target.and_then(|t| unwrap(t).try_to_owned().ok()),
     })
+}
+
+/// The portal's `display-hint`: an array of strings (a lone string is read too).
+fn display_hints(v: Option<&Value>) -> Vec<String> {
+    match v.map(unwrap) {
+        Some(Value::Array(a)) => a.iter().filter_map(as_str).collect(),
+        Some(v) => as_str(v).into_iter().collect(),
+        None => Vec::new(),
+    }
 }
 
 /// A notification from `AddNotification`, with what's needed to run its actions later.
@@ -374,13 +463,33 @@ fn from_gtk(app_id: &str, id: &str, n: &HashMap<String, OwnedValue>) -> (Notific
             buttons.push(action);
         }
     }
+    let hints = display_hints(get("display-hint"));
+    let has = |h: &str| hints.iter().any(|x| x == h);
+    let portal_lock = if has("hide-on-lock-screen") {
+        Some(LockScreen::Hide)
+    } else if has("hide-content-on-lock-screen") {
+        Some(LockScreen::HideContent)
+    } else {
+        None
+    };
+    // The portal's `markup-body` replaces `body` when both are there.
+    let markup = get("markup-body")
+        .and_then(as_str)
+        .filter(|s| !s.is_empty());
+    let body_markup = markup.is_some();
+    let silent = get("sound").and_then(as_str).as_deref() == Some("silent");
     let note = Notification {
         app_id: Some(app_id.to_string()).filter(|s| !s.is_empty()),
-        body: get("body").and_then(as_str).unwrap_or_default(),
+        body: markup.unwrap_or_else(|| get("body").and_then(as_str).unwrap_or_default()),
         icon: get("icon").and_then(icon_from_gicon),
         priority,
         category: get("category").and_then(as_str).filter(|s| !s.is_empty()),
         actions,
+        transient: has("transient"),
+        silent,
+        lock_screen: portal_lock,
+        show_as_new: has("show-as-new"),
+        body_markup,
         ..Notification::new(
             format!("gtk:{app_id}/{id}"),
             get("title").and_then(as_str).unwrap_or_default(),
@@ -411,14 +520,41 @@ pub fn app_path(app_id: &str) -> String {
 }
 
 /// Reads the bus traffic a monitor sees and turns it into changes for the host.
-#[derive(Default)]
 struct Tracker {
     /// `(caller, serial)` of `Notify` calls awaiting their reply.
     pending: VecDeque<((String, u32), FdoNotify)>,
     shown: HashMap<String, Source>,
+    /// The key each `org.freedesktop.Notifications` id stands for now, so a tagged notification's
+    /// older ids don't take down its newest one when they go.
+    ids: HashMap<u32, String>,
+    /// When each key with progress was first seen, Unix ms.
+    started: HashMap<String, u64>,
+    now_ms: fn() -> u64,
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+impl Default for Tracker {
+    fn default() -> Self {
+        Tracker::new()
+    }
 }
 
 impl Tracker {
+    fn new() -> Self {
+        Tracker {
+            pending: VecDeque::new(),
+            shown: HashMap::new(),
+            ids: HashMap::new(),
+            started: HashMap::new(),
+            now_ms: unix_ms,
+        }
+    }
+
     fn on_message(&mut self, msg: &zbus::Message) -> Option<Change> {
         let h = msg.header();
         match h.message_type() {
@@ -438,14 +574,13 @@ impl Tracker {
                     }
                     (FDO, "CloseNotification") => {
                         let (id,): (u32,) = msg.body().deserialize().ok()?;
-                        self.close(format!("fdo:{id}"))
+                        self.close_fdo(id)
                     }
                     (GTK, "AddNotification") => {
                         let (app_id, id, n): (String, String, HashMap<String, OwnedValue>) =
                             msg.body().deserialize().ok()?;
                         let (note, src) = from_gtk(&app_id, &id, &n);
-                        self.shown.insert(note.key.clone(), src);
-                        Some(Change::Show(Box::new(note)))
+                        self.show(note, src)
                     }
                     (GTK, "RemoveNotification") => {
                         let (app_id, id): (String, String) = msg.body().deserialize().ok()?;
@@ -466,24 +601,58 @@ impl Tracker {
                     .position(|((c, s), _)| *s == serial && *c == to)?;
                 let (_, call) = self.pending.remove(at)?;
                 let (id,): (u32,) = msg.body().deserialize().ok()?;
-                let note = from_fdo(id, &call);
-                self.shown.insert(note.key.clone(), Source::Fdo(id));
-                Some(Change::Show(Box::new(note)))
+                self.show(from_fdo(id, &call), Source::Fdo(id))
             }
             MsgType::Signal => {
                 if h.interface()?.as_str() != FDO || h.member()?.as_str() != "NotificationClosed" {
                     return None;
                 }
                 let (id, _reason): (u32, u32) = msg.body().deserialize().ok()?;
-                self.close(format!("fdo:{id}"))
+                self.close_fdo(id)
             }
             _ => None,
         }
     }
 
+    /// Records the notification, with when it started and which id it stands for.
+    fn show(&mut self, mut note: Notification, src: Source) -> Option<Change> {
+        if note.progress.is_some() {
+            let now = (self.now_ms)();
+            note.started_at = Some(*self.started.entry(note.key.clone()).or_insert(now));
+        } else {
+            self.started.remove(&note.key);
+        }
+        if let Source::Fdo(id) = src {
+            if let Some(Source::Fdo(old)) = self.shown.get(&note.key) {
+                if *old != id {
+                    self.ids.remove(old);
+                }
+            }
+            self.ids.insert(id, note.key.clone());
+        }
+        self.shown.insert(note.key.clone(), src);
+        Some(Change::Show(Box::new(note)))
+    }
+
+    /// Takes a key out of the books. The source it had, if it was shown.
+    fn forget(&mut self, key: &str) -> Option<Source> {
+        self.started.remove(key);
+        self.ids.retain(|_, k| k != key);
+        self.shown.remove(key)
+    }
+
     /// Forgets a notification; only one the host was told about is worth a line.
     fn close(&mut self, key: String) -> Option<Change> {
-        self.shown.remove(&key).map(|_| Change::Close(key))
+        self.forget(&key).map(|_| Change::Close(key))
+    }
+
+    /// An `org.freedesktop.Notifications` id went away. Only the id a key stands for now closes it.
+    fn close_fdo(&mut self, id: u32) -> Option<Change> {
+        let key = self.ids.remove(&id)?;
+        match self.shown.get(&key) {
+            Some(Source::Fdo(current)) if *current == id => self.close(key),
+            _ => None,
+        }
     }
 }
 
@@ -496,7 +665,7 @@ pub struct Mirror {
 impl Mirror {
     fn new() -> Self {
         Mirror {
-            tracker: Mutex::new(Tracker::default()),
+            tracker: Mutex::new(Tracker::new()),
             conn: OnceLock::new(),
         }
     }
@@ -575,13 +744,19 @@ impl Mirror {
         res.map(|_| ()).map_err(|e| format!("{app_id}: {e}"))
     }
 
-    /// The user dismissed it on Android: withdraw it from the shell too.
-    pub fn dismiss(&self, key: &str) -> Result<(), String> {
+    /// Android took it down. `reason` is the host's: `dismissed` (the user swiped it, also when
+    /// absent) withdraws it from the shell too; `expired` (Android's timeout) and `app` (the host
+    /// answering our own `close-notification`) only forget it, since the shell has its own timeout
+    /// and the app already withdrew the latter.
+    pub fn dismiss(&self, key: &str, reason: Option<&str>) -> Result<(), String> {
         let src = {
             let mut t = self.tracker.lock().map_err(|e| e.to_string())?;
-            t.shown.remove(key)
+            t.forget(key)
         };
         let Some(src) = src else { return Ok(()) };
+        if matches!(reason, Some("expired" | "app")) {
+            return Ok(());
+        }
         let conn = self.conn()?;
         match src {
             Source::Fdo(id) => {
@@ -666,7 +841,7 @@ fn watch(mirror: &Mirror, out: &Arc<Mutex<dyn Write + Send>>) -> Result<(), Stri
         };
         let Ok(line) = line else { continue };
         let Ok(mut o) = out.lock() else { break };
-        if writeln!(o, "{line}").and_then(|_| o.flush()).is_err() {
+        if writeln!(o, "{line}").and_then(|()| o.flush()).is_err() {
             break;
         }
     }
@@ -741,7 +916,7 @@ mod tests {
         assert_eq!(n.app_name, None);
         assert_eq!(
             serde_json::to_value(&n).unwrap(),
-            serde_json::json!({"key":"fdo:1","origin":"desktop","title":"T","icon":{"path":"/tmp/a.png"},"priority":"normal"})
+            serde_json::json!({"key":"fdo:1","origin":"desktop","title":"T","icon":{"path":"/tmp/a.png"},"priority":"normal","image":{"path":"/tmp/a.png"}})
         );
     }
 
@@ -801,40 +976,266 @@ mod tests {
         );
     }
 
+    fn call(hints: &[(&str, OwnedValue)], timeout: i32) -> FdoNotify {
+        (
+            "App".into(),
+            0,
+            String::new(),
+            "Title".into(),
+            "Body".into(),
+            vec![],
+            hints
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), v.try_clone().unwrap()))
+                .collect(),
+            timeout,
+        )
+    }
+
     #[test]
-    fn a_bare_notification_has_only_its_basics_on_the_line() {
-        let n = Notification::new("fdo:1", "T");
-        assert_eq!(
-            serde_json::to_value(&n).unwrap(),
-            serde_json::json!({"key": "fdo:1", "origin": "desktop", "title": "T", "priority": "normal"})
+    fn hints_become_fields() {
+        let n = from_fdo(
+            3,
+            &call(
+                &[
+                    ("value", ov(42i32)),
+                    ("resident", ov(true)),
+                    ("transient", ov(true)),
+                    ("suppress-sound", ov(true)),
+                    ("x-kde-reply-placeholder-text", ov("Reply to Ada")),
+                ],
+                5000,
+            ),
         );
-        let mut n = n;
-        n.progress = Some(Progress {
-            value: None,
-            state: ProgressState::Paused,
-        });
-        n.lock_screen = Some(LockScreen::HideContent);
-        n.number = Some(3);
-        n.job = Some(Job {
-            source: "unit",
-            user_initiated: true,
-        });
-        n.image = Some(Image {
-            path: "/p.png".into(),
-        });
-        n.origin = Origin::Console;
+        assert_eq!(n.key, "fdo:3");
+        assert_eq!(
+            n.progress,
+            Some(Progress {
+                value: Some(42),
+                state: ProgressState::Normal
+            })
+        );
+        assert!(n.ongoing && n.transient && n.silent);
+        assert_eq!(n.timeout_ms, Some(5000));
+        assert_eq!(n.reply_placeholder.as_deref(), Some("Reply to Ada"));
+        assert!(!n.show_as_new && !n.body_markup);
+        assert_eq!(n.origin, Origin::Desktop);
         let json = serde_json::to_value(&n).unwrap();
         assert_eq!(
             json["progress"],
-            serde_json::json!({"value": null, "state": "paused"})
+            serde_json::json!({"value": 42, "state": "normal"})
         );
-        assert_eq!(json["lock_screen"], "hide-content");
-        assert_eq!(json["number"], 3);
-        assert_eq!(
-            json["job"],
-            serde_json::json!({"source": "unit", "user_initiated": true})
+        assert_eq!(json["timeout_ms"], 5000);
+        assert_eq!(json["origin"], "desktop");
+
+        // Nothing set: none of it is on the line.
+        let n = from_fdo(4, &call(&[], -1));
+        let json = serde_json::to_value(&n).unwrap();
+        for k in [
+            "progress",
+            "ongoing",
+            "timeout_ms",
+            "transient",
+            "silent",
+            "lock_screen",
+            "show_as_new",
+            "body_markup",
+            "image",
+            "number",
+            "reply_placeholder",
+            "job",
+            "started_at",
+        ] {
+            assert!(json.get(k).is_none(), "{k}");
+        }
+        assert_eq!(from_fdo(4, &call(&[], 0)).timeout_ms, None);
+        assert_eq!(from_fdo(4, &call(&[], 1)).timeout_ms, Some(1));
+        // A hint of the wrong type is ignored.
+        let n = from_fdo(
+            4,
+            &call(&[("resident", ov("yes")), ("value", ov("half"))], -1),
         );
-        assert_eq!(json["image"], serde_json::json!({"path": "/p.png"}));
-        assert_eq!(json["origin"], "console");
+        assert!(!n.ongoing && n.progress.is_none());
+    }
+
+    #[test]
+    fn progress_is_clamped_and_negative_means_none() {
+        let v = |x: i32| {
+            from_fdo(1, &call(&[("value", ov(x))], -1))
+                .progress
+                .map(|p| p.value)
+        };
+        assert_eq!(v(0), Some(Some(0)));
+        assert_eq!(v(100), Some(Some(100)));
+        assert_eq!(v(101), Some(Some(100)));
+        assert_eq!(v(i32::MAX), Some(Some(100)));
+        assert_eq!(v(-1), None);
+        // Other integer types, as some clients send.
+        let n = from_fdo(1, &call(&[("value", ov(7u8))], -1));
+        assert_eq!(n.progress.unwrap().value, Some(7));
+    }
+
+    #[test]
+    fn markup_in_a_libnotify_body_is_flagged() {
+        let with = |b: &str| {
+            let mut c = call(&[], -1);
+            c.4 = b.into();
+            from_fdo(1, &c).body_markup
+        };
+        assert!(with("<b>bold</b>"));
+        assert!(with("fish &amp; chips"));
+        assert!(!with("plain"));
+        assert!(!with(""));
+    }
+
+    #[test]
+    fn stack_tags_make_the_key() {
+        let n = from_fdo(
+            9,
+            &call(
+                &[
+                    ("x-dunst-stack-tag", ov("volume")),
+                    ("desktop-entry", ov("org.example.Mixer.desktop")),
+                ],
+                -1,
+            ),
+        );
+        assert_eq!(n.key, "tag:org.example.Mixer/volume");
+        // Without a desktop entry the app's name stands in.
+        let n = from_fdo(
+            9,
+            &call(&[("x-canonical-private-synchronous", ov("brightness"))], -1),
+        );
+        assert_eq!(n.key, "tag:App/brightness");
+        // An empty tag is no tag.
+        let n = from_fdo(9, &call(&[("x-dunst-stack-tag", ov(""))], -1));
+        assert_eq!(n.key, "fdo:9");
+        // The dunst tag wins when both are there.
+        let n = from_fdo(
+            9,
+            &call(
+                &[
+                    ("x-canonical-private-synchronous", ov("b")),
+                    ("x-dunst-stack-tag", ov("a")),
+                ],
+                -1,
+            ),
+        );
+        assert_eq!(n.key, "tag:App/a");
+    }
+
+    #[test]
+    fn portal_hints_become_fields() {
+        let mut n = HashMap::new();
+        n.insert("title".to_string(), ov("T"));
+        n.insert("body".to_string(), ov("plain"));
+        n.insert("markup-body".to_string(), ov("<b>rich</b>"));
+        n.insert(
+            "display-hint".to_string(),
+            ov(vec![
+                "transient",
+                "show-as-new",
+                "hide-content-on-lock-screen",
+            ]),
+        );
+        n.insert("sound".to_string(), ov("silent"));
+        let (note, _) = from_gtk("org.example.App", "1", &n);
+        assert_eq!(note.body, "<b>rich</b>");
+        assert!(note.body_markup && note.transient && note.show_as_new && note.silent);
+        assert_eq!(note.lock_screen, Some(LockScreen::HideContent));
+
+        n.insert(
+            "display-hint".to_string(),
+            ov(vec!["hide-on-lock-screen", "hide-content-on-lock-screen"]),
+        );
+        n.insert("sound".to_string(), ov("default"));
+        n.remove("markup-body");
+        let (note, _) = from_gtk("org.example.App", "1", &n);
+        assert_eq!(note.lock_screen, Some(LockScreen::Hide));
+        assert_eq!(note.body, "plain");
+        assert!(!note.body_markup && !note.transient && !note.show_as_new && !note.silent);
+
+        // A lone string hint is read too, and the sound can be a file (ignored).
+        n.insert("display-hint".to_string(), ov("tray"));
+        let (note, _) = from_gtk("org.example.App", "1", &n);
+        assert_eq!(note.lock_screen, None);
+        assert_eq!(display_hints(None), Vec::<String>::new());
+    }
+
+    fn fixed_clock() -> u64 {
+        1_000
+    }
+
+    fn tracker() -> Tracker {
+        let mut t = Tracker::new();
+        t.now_ms = fixed_clock;
+        t
+    }
+
+    fn shown(c: Option<Change>) -> Notification {
+        match c {
+            Some(Change::Show(n)) => *n,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn started_at_is_the_first_sighting_of_progress() {
+        let mut t = tracker();
+        let mut n = Notification::new("fdo:1", "T");
+        n.progress = Some(Progress {
+            value: Some(1),
+            state: ProgressState::Normal,
+        });
+        let first = shown(t.show(n.clone(), Source::Fdo(1)));
+        assert_eq!(first.started_at, Some(1_000));
+        t.now_ms = || 9_000;
+        let later = shown(t.show(n.clone(), Source::Fdo(1)));
+        assert_eq!(later.started_at, Some(1_000));
+        // No progress: none, and the clock starts over for the next run.
+        n.progress = None;
+        assert_eq!(shown(t.show(n.clone(), Source::Fdo(1))).started_at, None);
+        n.progress = Some(Progress {
+            value: None,
+            state: ProgressState::Normal,
+        });
+        assert_eq!(shown(t.show(n, Source::Fdo(1))).started_at, Some(9_000));
+    }
+
+    #[test]
+    fn a_tagged_key_follows_its_newest_id() {
+        let mut t = tracker();
+        let key = "tag:App/volume";
+        shown(t.show(Notification::new(key, "1"), Source::Fdo(5)));
+        shown(t.show(Notification::new(key, "2"), Source::Fdo(6)));
+        // The old id going away (the shell replaced it) says nothing about the live one.
+        assert_eq!(t.close_fdo(5), None);
+        assert!(t.shown.contains_key(key));
+        // The current id closes the key, and only once.
+        assert_eq!(t.close_fdo(6), Some(Change::Close(key.into())));
+        assert_eq!(t.close_fdo(6), None);
+        assert!(t.shown.is_empty() && t.ids.is_empty());
+        // Ids nobody knows are nothing.
+        assert_eq!(t.close_fdo(77), None);
+    }
+
+    #[test]
+    fn dismissing_forgets_a_key_and_its_ids() {
+        let mut t = tracker();
+        shown(t.show(Notification::new("fdo:3", "x"), Source::Fdo(3)));
+        assert!(matches!(t.forget("fdo:3"), Some(Source::Fdo(3))));
+        assert_eq!(t.close_fdo(3), None);
+        assert!(t.forget("fdo:3").is_none());
+    }
+
+    #[test]
+    fn an_image_path_from_the_sender_is_kept() {
+        let mut t = tracker();
+        let mut n = Notification::new("fdo:3", "x");
+        n.image = Some(Image {
+            path: "/tmp/p.png".into(),
+        });
+        let n = shown(t.show(n, Source::Fdo(3)));
+        assert_eq!(n.image.unwrap().path, "/tmp/p.png");
     }
 }
