@@ -270,6 +270,196 @@ fn next_of(out: &mut impl BufRead, kind: &str) -> serde_json::Value {
 }
 
 #[test]
+fn accessibility_address_is_requested_for_a_live_desktop() {
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use zbus::blocking::connection::Builder;
+
+    struct AccessibilityBus(Arc<Mutex<Option<String>>>);
+
+    #[zbus::interface(name = "org.a11y.Bus")]
+    impl AccessibilityBus {
+        fn get_address(&self) -> zbus::fdo::Result<String> {
+            self.0
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| zbus::fdo::Error::ServiceUnknown("AT-SPI is unavailable".to_owned()))
+        }
+    }
+
+    struct AccessibilityStatus(Arc<AtomicBool>);
+
+    #[zbus::interface(name = "org.a11y.Status")]
+    impl AccessibilityStatus {
+        #[zbus(property)]
+        fn is_enabled(&self) -> bool {
+            self.0.load(Ordering::Relaxed)
+        }
+
+        #[zbus(property)]
+        fn set_is_enabled(&self, enabled: bool) {
+            self.0.store(enabled, Ordering::Relaxed);
+        }
+    }
+
+    struct Registry;
+
+    #[zbus::interface(name = "org.a11y.atspi.Registry")]
+    impl Registry {
+        fn get_registered_events(&self) {}
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let Some(session) = Bus::session_at(&dir.path().join("bus")) else {
+        eprintln!("skipped: no dbus-daemon");
+        return;
+    };
+    let atspi_dir = dir.path().join("at-spi");
+    std::fs::create_dir(&atspi_dir).unwrap();
+    let atspi = Bus::session_at(&atspi_dir.join("bus")).unwrap();
+    let _registry = Builder::address(atspi.address.as_str())
+        .unwrap()
+        .name("org.a11y.atspi.Registry")
+        .unwrap()
+        .serve_at("/org/a11y/atspi/registry", Registry)
+        .unwrap()
+        .build()
+        .unwrap();
+    let enabled = Arc::new(AtomicBool::new(false));
+    let address = Arc::new(Mutex::new(Some(atspi.address.clone())));
+    let _launcher = Builder::address(session.address.as_str())
+        .unwrap()
+        .name("org.a11y.Bus")
+        .unwrap()
+        .serve_at("/org/a11y/bus", AccessibilityBus(address.clone()))
+        .unwrap()
+        .serve_at("/org/a11y/bus", AccessibilityStatus(enabled.clone()))
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut link = droidc_in(dir.path())
+        .arg("host-link")
+        .env("DBUS_SESSION_BUS_ADDRESS", &session.address)
+        .env(
+            "DBUS_SYSTEM_BUS_ADDRESS",
+            format!("unix:path={}/no-bus", dir.path().display()),
+        )
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .env("DROIDC_HOST_LINK_SOCKET", dir.path().join("link.sock"))
+        .env("DROIDC_FILES_DIR", dir.path().join("files"))
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join("config"))
+        .env("XDG_DATA_HOME", dir.path().join("data"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(link.stdout.take().unwrap());
+    assert_eq!(next_json(&mut out)["kind"], "ready");
+    let mut to_link = link.stdin.take().unwrap();
+    let mut query = || {
+        writeln!(to_link, r#"{{"kind":"accessibility-bus"}}"#).unwrap();
+        next_of(&mut out, "accessibility-bus")
+    };
+
+    assert!(query()["address"].is_null());
+    assert!(!enabled.load(Ordering::Relaxed));
+
+    let wayland = UnixListener::bind(dir.path().join("wayland-1")).unwrap();
+    droidc::session_env::write(
+        dir.path(),
+        123,
+        &[("WAYLAND_DISPLAY", "wayland-1".to_owned())],
+    )
+    .unwrap();
+    assert_eq!(query()["address"], atspi.address);
+    assert!(enabled.load(Ordering::Relaxed));
+
+    *address.lock().unwrap() = None;
+    assert!(query()["address"].is_null());
+    *address.lock().unwrap() = Some(atspi.address.clone());
+
+    // The host link survives the desktop stopping and must stop advertising its address.
+    drop(wayland);
+    assert!(query()["address"].is_null());
+
+    // A new desktop answers, but its accessibility socket leaves D-Bus authentication hanging.
+    std::fs::remove_file(dir.path().join("wayland-1")).unwrap();
+    let _wayland = UnixListener::bind(dir.path().join("wayland-1")).unwrap();
+    let silent_path = atspi_dir.join("silent");
+    let silent = UnixListener::bind(&silent_path).unwrap();
+    silent.set_nonblocking(true).unwrap();
+    *address.lock().unwrap() = Some(format!("unix:path={}", silent_path.display()));
+
+    let result = (|| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        writeln!(to_link, r#"{{"kind":"accessibility-bus"}}"#)?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let _silent_peer = loop {
+            match silent.accept() {
+                Ok((peer, _)) => break peer,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(format!("waiting for the AT-SPI client: {e}").into()),
+            }
+        };
+
+        // The stdin dispatcher must still pass a reply back to a command in the guest.
+        let mut command = UnixStream::connect(dir.path().join("link.sock"))?;
+        command.set_read_timeout(Some(Duration::from_secs(2)))?;
+        writeln!(command, r#"{{"kind":"adb-port"}}"#)?;
+        let (messages, received) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in out.lines().map_while(Result::ok) {
+                if messages.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let receive = |kind, timeout| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                let line =
+                    received.recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+                let message: serde_json::Value = serde_json::from_str(&line)?;
+                if message["kind"] == kind {
+                    return Ok(message);
+                }
+            }
+        };
+        let request = receive("adb-port", Duration::from_secs(2))?;
+        let id = request["id"]
+            .as_u64()
+            .ok_or("ADB request is missing its ID")?;
+        writeln!(to_link, r#"{{"kind":"reply","id":{id},"ok":true}}"#)?;
+        let mut reply = String::new();
+        BufReader::new(command).read_line(&mut reply)?;
+        if serde_json::from_str::<serde_json::Value>(&reply)?["ok"] != true {
+            return Err(format!("host-link did not route the ADB reply: {reply}").into());
+        }
+
+        receive("accessibility-bus", Duration::from_secs(5))
+    })();
+    drop(to_link);
+    if result.is_err() {
+        let _ = link.kill();
+    }
+    let status = link.wait().unwrap();
+    let response = result.unwrap();
+    assert_eq!(
+        response,
+        serde_json::json!({"kind": "accessibility-bus", "address": null})
+    );
+    assert!(status.success());
+}
+
+#[test]
 fn droidc_adb_pair_gets_the_code_from_the_host_and_pairs() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("link.sock");

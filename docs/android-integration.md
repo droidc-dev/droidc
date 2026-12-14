@@ -147,6 +147,14 @@ the host already owns the process, so there is no peer to check and nothing to l
   config and state files, each through a fresh temporary file (`O_EXCL | O_NOFOLLOW`). The binds themselves are the host's: `-b HOST:GUEST` to proot,
   `--bind HOST:/GUEST` to `droidc enter` (chroot), and a `bwrap` sandbox may bind what those binds
   show; a guest path can't contain `:`.
+- Send an `accessibility-bus` line with no fields to request the live guest desktop's AT-SPI bus.
+  The guest replies with `accessibility-bus` and an `address` under its `XDG_RUNTIME_DIR`, or
+  `address: null` when there is no desktop or the image cannot provide the bus. The graphical
+  supervisor activates the image's AT-SPI launcher and registry through D-Bus after the display
+  is up. The host resolves the socket inside that container's runtime directory and requests
+  the address again after a desktop restart. Send one request at a time. Discovery times out
+  after three seconds and concurrent requests can be coalesced. Selkie's TalkBack adapter is a
+  separate integration.
 - Guest commands: the link listens on `/run/droidc-host-link.sock` (`DROIDC_HOST_LINK_SOCKET`) and passes
   one request line per connection to the host with an `id`; the host answers with `progress` lines and one
   `reply` carrying that `id`, which go back to that command. Only `adb-pair`, `adb-port`, `usb-list` and `usb-ask` are passed on.

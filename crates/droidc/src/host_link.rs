@@ -148,6 +148,8 @@ pub enum HostMsg {
     /// Android's storage volumes as the host bound them, and which of their folders are the guest's
     /// XDG user dirs (see [`crate::storage`]). Empty when the guest has no access.
     Storage(crate::storage::Storage),
+    /// Obtain the current desktop's AT-SPI address on demand.
+    AccessibilityBus,
 }
 
 /// One line to the host.
@@ -173,6 +175,8 @@ pub enum GuestMsg {
     FileSaved { id: String, path: String },
     /// The sensors something in the guest reads: listen to these and send `sensors` lines.
     SensorsWanted(crate::sensors::Wanted),
+    /// A guest-runtime socket address, or null if the desktop has no usable AT-SPI bus.
+    AccessibilityBus { address: Option<String> },
 }
 
 /// GNOME's accent colors (libadwaita 1.6 / GNOME 47), in `accent-color`'s spelling, with their
@@ -564,6 +568,7 @@ pub struct Link {
     pub chooser: Option<Arc<crate::file_chooser::Chooser>>,
     /// Where the guest's user dirs and bookmarks are, for `storage` lines; none without a home.
     pub storage: Option<crate::storage::Files>,
+    accessibility_requests: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl Link {
@@ -579,6 +584,7 @@ impl Link {
             clients: None,
             chooser: None,
             storage: crate::storage::Files::from_env(),
+            accessibility_requests: None,
         }
     }
 
@@ -675,6 +681,11 @@ impl Link {
                 }
             }
             Ok(HostMsg::Storage(st)) => self.storage(&st),
+            Ok(HostMsg::AccessibilityBus) => {
+                if let Some(request) = &self.accessibility_requests {
+                    request();
+                }
+            }
             Err(e) => eprintln!("host-link: warn: skipped a line from the host: {e}"),
         }
     }
@@ -855,6 +866,34 @@ fn start_documents(
 /// Writes one line to the host, from any thread.
 pub type SendLine = Arc<dyn Fn(&GuestMsg) -> Result<()> + Send + Sync>;
 
+/// A separate worker for AT-SPI discovery keeps the stdin loop available for other host messages.
+fn accessibility_requests(send: SendLine) -> impl Fn() + Send + Sync {
+    use std::sync::mpsc::{sync_channel, TrySendError};
+
+    let (request, pending) = sync_channel(1);
+    let reply = move |address| {
+        if let Err(e) = send(&GuestMsg::AccessibilityBus { address }) {
+            eprintln!("host-link: warn: accessibility: {e}");
+        }
+    };
+    let worker_reply = reply.clone();
+    if let Err(e) = std::thread::Builder::new()
+        .name("host-link-at-spi".into())
+        .spawn(move || {
+            while pending.recv().is_ok() {
+                worker_reply(crate::accessibility::desktop_address());
+            }
+        })
+    {
+        eprintln!("host-link: warn: accessibility worker: {e}");
+    }
+    // One pending request is sufficient to refresh the address when a query is already running.
+    move || match request.try_send(()) {
+        Ok(()) | Err(TrySendError::Full(())) => (),
+        Err(TrySendError::Disconnected(())) => reply(None),
+    }
+}
+
 /// Runs the link until stdin closes. Returns the exit code.
 pub fn run() -> Result<i32> {
     // A closed stdout must surface as a write error, not kill us.
@@ -984,6 +1023,7 @@ pub fn run() -> Result<i32> {
             eprintln!("host-link: warn: keep-awake: {e}");
         }
     }
+    link.accessibility_requests = Some(Box::new(accessibility_requests(send)));
     eprintln!("host-link: ready");
     for line in std::io::stdin().lock().lines() {
         match line {

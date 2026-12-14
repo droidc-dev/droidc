@@ -10,6 +10,7 @@ pub fn git_rev() -> Option<&'static str> {
     Some(env!("DROIDC_GIT_REV")).filter(|r| !r.is_empty())
 }
 
+mod accessibility;
 pub mod adb;
 pub mod apps;
 pub mod artifact;
