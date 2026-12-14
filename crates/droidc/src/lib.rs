@@ -42,6 +42,7 @@ pub mod logcat;
 pub mod login1;
 pub mod media;
 pub mod network;
+pub mod notification_settings;
 pub mod notifications;
 pub mod notify_image;
 pub mod open;
