@@ -1015,3 +1015,290 @@ fn storage_from_the_host_becomes_xdg_user_dirs_and_bookmarks() {
     assert_eq!(dirs, "XDG_DOWNLOAD_DIR=\"$HOME/Downloads\"\n");
     assert!(!home.join(".local/state/droidc/storage.json").exists());
 }
+
+/// `droidc usb ARGS` from a terminal, with `--json` first when asked.
+fn usb_from_terminal(
+    socket: &std::path::Path,
+    dir: &std::path::Path,
+    json: bool,
+    args: &[&str],
+) -> std::process::Child {
+    let mut c = droidc_in(dir);
+    if json {
+        c.arg("--json");
+    }
+    c.arg("usb")
+        .args(args)
+        .env("DROIDC_HOST_LINK_SOCKET", socket)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+fn reply(to_link: &mut impl Write, id: u64, rest: &str) {
+    writeln!(to_link, r#"{{"kind":"reply","id":{id},{rest}}}"#).unwrap();
+}
+
+const PIXEL: &str = r#"{"bus":1,"dev":5,"vendor_id":6353,"product_id":20192,"manufacturer":"Google","product":"Pixel 9","serial":"ABC","allowed":false}"#;
+const HUB: &str = r#"{"bus":2,"dev":1,"vendor_id":7531,"product_id":2,"allowed":true}"#;
+const PHONE: &str = r#"{"bus":1,"dev":6,"vendor_id":4817,"product_id":4660,"allowed":false}"#;
+
+#[test]
+fn droidc_usb_list_prints_the_devices_the_host_reports() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("link.sock");
+    let (mut link, mut out) = link_at(&socket, dir.path());
+    let mut to_link = link.stdin.take().unwrap();
+
+    let usb = usb_from_terminal(&socket, dir.path(), false, &["list"]);
+    let req = next_of(&mut out, "usb-list");
+    assert_eq!(req.as_object().unwrap().len(), 2, "{req}");
+    reply(
+        &mut to_link,
+        req["id"].as_u64().unwrap(),
+        &format!(r#""ok":true,"devices":[{PIXEL},{HUB}]"#),
+    );
+    let done = usb.wait_with_output().unwrap();
+    assert!(done.status.success(), "{done:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&done.stdout),
+        "Bus 001 Device 005: ID 18d1:4ee0 Google Pixel 9 [not allowed]\n\
+         Bus 002 Device 001: ID 1d6b:0002 [allowed]\n"
+    );
+
+    // The same, as the result line.
+    let usb = usb_from_terminal(&socket, dir.path(), true, &["list"]);
+    let req = next_of(&mut out, "usb-list");
+    reply(
+        &mut to_link,
+        req["id"].as_u64().unwrap(),
+        &format!(r#""ok":true,"devices":[{PIXEL}]"#),
+    );
+    let done = usb.wait_with_output().unwrap();
+    assert!(done.status.success(), "{done:?}");
+    let stdout = String::from_utf8_lossy(&done.stdout);
+    let last: serde_json::Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(last["event"], "result");
+    assert_eq!(last["ok"], true);
+    assert_eq!(
+        last["data"]["devices"][0],
+        serde_json::from_str::<serde_json::Value>(PIXEL).unwrap()
+    );
+
+    // The host refusing is the command's error.
+    let usb = usb_from_terminal(&socket, dir.path(), false, &["list"]);
+    let req = next_of(&mut out, "usb-list");
+    reply(
+        &mut to_link,
+        req["id"].as_u64().unwrap(),
+        r#""ok":false,"error":"Android has no USB host here""#,
+    );
+    let done = usb.wait_with_output().unwrap();
+    assert!(!done.status.success());
+    assert!(
+        String::from_utf8_lossy(&done.stderr).contains("Android has no USB host here"),
+        "{done:?}"
+    );
+
+    drop(to_link);
+    assert!(link.wait().unwrap().success());
+}
+
+#[test]
+fn droidc_usb_ask_prompts_for_each_device_that_is_not_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("link.sock");
+    let (mut link, mut out) = link_at(&socket, dir.path());
+    let mut to_link = link.stdin.take().unwrap();
+
+    // By VID:PID, one match: the host is asked for that bus and device number, with progress between.
+    let usb = usb_from_terminal(&socket, dir.path(), false, &["ask", "18d1:4ee0"]);
+    let req = next_of(&mut out, "usb-list");
+    reply(
+        &mut to_link,
+        req["id"].as_u64().unwrap(),
+        &format!(r#""ok":true,"devices":[{PHONE},{PIXEL},{HUB}]"#),
+    );
+    let req = next_of(&mut out, "usb-ask");
+    assert_eq!(
+        (req["bus"].as_u64(), req["dev"].as_u64()),
+        (Some(1), Some(5)),
+        "{req}"
+    );
+    assert_eq!(req.as_object().unwrap().len(), 4, "{req}");
+    let id = req["id"].as_u64().unwrap();
+    writeln!(
+        to_link,
+        r#"{{"kind":"progress","id":{id},"message":"Tap Allow on the prompt."}}"#
+    )
+    .unwrap();
+    reply(&mut to_link, id, r#""ok":true,"allowed":true"#);
+    let done = usb.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&done.stdout);
+    let stderr = String::from_utf8_lossy(&done.stderr);
+    assert!(done.status.success(), "{stdout}{stderr}");
+    assert!(stderr.contains("Tap Allow on the prompt."), "{stderr}");
+    assert_eq!(
+        stdout,
+        "Bus 001 Device 005: ID 18d1:4ee0 Google Pixel 9 [allowed] (answered)\n"
+    );
+
+    // BUS:DEV for a device that is already allowed: nothing is asked of Android.
+    let usb = usb_from_terminal(&socket, dir.path(), false, &["ask", "2:1"]);
+    let req = next_of(&mut out, "usb-list");
+    reply(
+        &mut to_link,
+        req["id"].as_u64().unwrap(),
+        &format!(r#""ok":true,"devices":[{PIXEL},{HUB}]"#),
+    );
+    let done = usb.wait_with_output().unwrap();
+    assert!(done.status.success(), "{done:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&done.stdout),
+        "Bus 002 Device 001: ID 1d6b:0002 [allowed] (already allowed)\n"
+    );
+
+    // No selector: every device that isn't allowed, in turn; a refusal makes the exit status 1.
+    let usb = usb_from_terminal(&socket, dir.path(), true, &["ask"]);
+    let req = next_of(&mut out, "usb-list");
+    reply(
+        &mut to_link,
+        req["id"].as_u64().unwrap(),
+        &format!(r#""ok":true,"devices":[{PHONE},{HUB},{PIXEL}]"#),
+    );
+    let req = next_of(&mut out, "usb-ask");
+    assert_eq!(
+        (req["bus"].as_u64(), req["dev"].as_u64()),
+        (Some(1), Some(6)),
+        "{req}"
+    );
+    reply(
+        &mut to_link,
+        req["id"].as_u64().unwrap(),
+        r#""ok":true,"allowed":false"#,
+    );
+    let req = next_of(&mut out, "usb-ask");
+    assert_eq!(
+        (req["bus"].as_u64(), req["dev"].as_u64()),
+        (Some(1), Some(5)),
+        "{req}"
+    );
+    reply(
+        &mut to_link,
+        req["id"].as_u64().unwrap(),
+        r#""ok":true,"allowed":true"#,
+    );
+    let done = usb.wait_with_output().unwrap();
+    assert_eq!(done.status.code(), Some(1), "{done:?}");
+    let stdout = String::from_utf8_lossy(&done.stdout);
+    let last: serde_json::Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(last["ok"], true, "{last}");
+    let got: Vec<_> = last["data"]["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            (
+                d["bus"].as_u64().unwrap(),
+                d["dev"].as_u64().unwrap(),
+                d["allowed"].as_bool().unwrap(),
+                d["already"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (1, 6, false, false),
+            (2, 1, true, true),
+            (1, 5, true, false)
+        ]
+    );
+    assert!(
+        stdout
+            .lines()
+            .any(|l| l.contains(r#""event":"log""#) && l.contains("Asking Android")),
+        "{stdout}"
+    );
+
+    // A host error while the prompt is up is the command's error.
+    let usb = usb_from_terminal(&socket, dir.path(), false, &["ask", "1:5"]);
+    let req = next_of(&mut out, "usb-list");
+    reply(
+        &mut to_link,
+        req["id"].as_u64().unwrap(),
+        &format!(r#""ok":true,"devices":[{PIXEL}]"#),
+    );
+    let req = next_of(&mut out, "usb-ask");
+    reply(
+        &mut to_link,
+        req["id"].as_u64().unwrap(),
+        r#""ok":false,"error":"the device was unplugged""#,
+    );
+    let done = usb.wait_with_output().unwrap();
+    assert_eq!(done.status.code(), Some(1), "{done:?}");
+    assert!(
+        String::from_utf8_lossy(&done.stderr).contains("the device was unplugged"),
+        "{done:?}"
+    );
+
+    drop(to_link);
+    assert!(link.wait().unwrap().success());
+}
+
+#[test]
+fn droidc_usb_ask_for_a_device_that_is_not_there_fails_without_asking() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("link.sock");
+    let (mut link, mut out) = link_at(&socket, dir.path());
+    let mut to_link = link.stdin.take().unwrap();
+
+    let usb = usb_from_terminal(&socket, dir.path(), false, &["ask", "9:9"]);
+    let req = next_of(&mut out, "usb-list");
+    reply(
+        &mut to_link,
+        req["id"].as_u64().unwrap(),
+        &format!(r#""ok":true,"devices":[{PIXEL}]"#),
+    );
+    let done = usb.wait_with_output().unwrap();
+    assert_eq!(done.status.code(), Some(1), "{done:?}");
+    assert!(
+        String::from_utf8_lossy(&done.stderr).contains("no USB device 9:9"),
+        "{done:?}"
+    );
+
+    // A selector that isn't one never reaches the host.
+    let usb = usb_from_terminal(&socket, dir.path(), false, &["ask", "pixel"]);
+    let done = usb.wait_with_output().unwrap();
+    assert_eq!(done.status.code(), Some(1), "{done:?}");
+    assert!(
+        String::from_utf8_lossy(&done.stderr).contains("neither BUS:DEV"),
+        "{done:?}"
+    );
+
+    // Another client kind is still refused at the socket.
+    {
+        let mut s = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        writeln!(s, r#"{{"kind":"usb-open","bus":1,"dev":5}}"#).unwrap();
+        let mut r = String::new();
+        BufReader::new(&s).read_line(&mut r).unwrap();
+        let r: serde_json::Value = serde_json::from_str(&r).unwrap();
+        assert_eq!(r["ok"], false, "{r}");
+    }
+
+    drop(to_link);
+    assert!(link.wait().unwrap().success());
+}
+
+#[test]
+fn droidc_usb_says_why_without_a_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let usb = usb_from_terminal(&dir.path().join("none.sock"), dir.path(), false, &["list"]);
+    let done = usb.wait_with_output().unwrap();
+    assert!(!done.status.success());
+    assert!(
+        String::from_utf8_lossy(&done.stderr).contains("can't reach Selkie"),
+        "{done:?}"
+    );
+}

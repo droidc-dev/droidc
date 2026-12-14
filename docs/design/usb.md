@@ -109,9 +109,13 @@ Android's permission does not carry over: it asks again. Selkie:
   Android's prompt for a matching device then offers "Always open Selkie", which grants it on every
   attach, so a flash that reboots the target more than once does not stop at each step.
 
+## Asking from a shell
+
+`droidc usb list` shows every device Android reports and whether it is allowed, and `droidc usb ask
+[BUS:DEV | VID:PID]` brings the prompt up again after it was dismissed (#151). Both go over host-link to
+Selkie; the requests are in [android-integration.md](../android-integration.md).
+
 ## Not in this design
 
-- A `droidc usb` command (#151) to list or request devices from a guest shell (the request would go over
-  host-link to Selkie, which shows the prompt). Useful, not needed for the first flash.
 - Hotplug events for libusb (synthesised `uevent`s on the shim's stand-in socket).
 - Root mode: a guest running as root can open the real nodes, and the shim leaves those alone.

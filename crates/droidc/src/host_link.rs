@@ -29,7 +29,7 @@
 //! container's `/run` ([`SOCKET`], or `DROIDC_HOST_LINK_SOCKET`), and passes a client's one request line on
 //! with an `id`. The host answers with `progress` lines (shown to the user while it waits on them) and one
 //! `reply`, each carrying that `id`, which go back to that client. Only the kinds in [`CLIENT_KINDS`] are
-//! passed on. `droidc adb` is the first client ([`crate::adb`]). `open-uri` from `droidc open` is answered
+//! passed on. `droidc adb` is the first client ([`crate::adb`]), `droidc usb` another ([`crate::usb`]). `open-uri` from `droidc open` is answered
 //! by the link itself, once the line is written for the host, so links from terminals reach Android
 //! without the session bus ([`crate::open`]).
 //!
@@ -62,7 +62,7 @@ pub const SOCKET: &str = "/run/droidc-host-link.sock";
 /// Overrides [`SOCKET`] (tests).
 pub const SOCKET_ENV: &str = "DROIDC_HOST_LINK_SOCKET";
 /// Requests a guest command may send the host. Anything else is refused at the socket.
-pub const CLIENT_KINDS: [&str; 2] = ["adb-pair", "adb-port"];
+pub const CLIENT_KINDS: [&str; 4] = ["adb-pair", "adb-port", "usb-list", "usb-ask"];
 /// A link from a guest command for Android (`droidc open`): written for the host as an `open-uri` line
 /// and answered by the link itself.
 pub const OPEN_URI: &str = "open-uri";
