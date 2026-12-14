@@ -131,17 +131,31 @@ fn wait_for(
     }
 }
 
-#[test]
-fn guest_notifications_reach_the_host_and_its_taps_come_back() {
+/// A fake shell and app on a private bus, and a `droidc host-link` watching it.
+struct Rig {
+    _dir: tempfile::TempDir,
+    _daemon: droidc::test_support::BusGuard,
+    shell: zbus::blocking::Connection,
+    shell_log: Log,
+    app_log: Log,
+    _app: zbus::blocking::Connection,
+    child: std::process::Child,
+    lines: mpsc::Receiver<serde_json::Value>,
+    stderr: Arc<Mutex<String>>,
+    client: zbus::blocking::Connection,
+}
+
+/// `gsettings` is what host-link reads settings with (`DROIDC_GSETTINGS`). `None` without `dbus-daemon`.
+fn rig(gsettings: &std::path::Path) -> Option<Rig> {
     if !have("dbus-daemon") {
         eprintln!("skipped: no dbus-daemon");
-        return;
+        return None;
     }
     let dir = tempfile::tempdir().unwrap();
     let addr = format!("unix:path={}", dir.path().join("bus").display());
-    let Some(_daemon) = droidc::test_support::BusGuard::session_at(&dir.path().join("bus")) else {
+    let Some(daemon) = droidc::test_support::BusGuard::session_at(&dir.path().join("bus")) else {
         eprintln!("skipped: no dbus-daemon");
-        return;
+        return None;
     };
 
     let shell_log: Log = Arc::default();
@@ -168,7 +182,7 @@ fn guest_notifications_reach_the_host_and_its_taps_come_back() {
         .build()
         .unwrap();
     let app_log: Log = Arc::default();
-    let _app = zbus::blocking::connection::Builder::address(addr.as_str())
+    let app = zbus::blocking::connection::Builder::address(addr.as_str())
         .unwrap()
         .name("org.example.Chat-App")
         .unwrap()
@@ -187,7 +201,7 @@ fn guest_notifications_reach_the_host_and_its_taps_come_back() {
     droidc::test_support::private_session(&mut child, &dir.path().join("run"), &addr);
     let mut child = child
         .arg("host-link")
-        .env("DROIDC_GSETTINGS", "true")
+        .env("DROIDC_GSETTINGS", gsettings)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -210,7 +224,11 @@ fn guest_notifications_reach_the_host_and_its_taps_come_back() {
             e.lock().unwrap().push_str(&(l + "\n"));
         }
     });
-    wait_for(&lines, |v| v["kind"] == "ready");
+    let ready = wait_for(&lines, |v| v["kind"] == "ready");
+    assert!(ready["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("notify-progress")));
     wait_until("the monitor", || {
         stderr.lock().unwrap().contains("watching the session bus")
     });
@@ -219,6 +237,35 @@ fn guest_notifications_reach_the_host_and_its_taps_come_back() {
         .unwrap()
         .build()
         .unwrap();
+    Some(Rig {
+        _dir: dir,
+        _daemon: daemon,
+        shell,
+        shell_log,
+        app_log,
+        _app: app,
+        child,
+        lines,
+        stderr,
+        client,
+    })
+}
+
+#[test]
+fn guest_notifications_reach_the_host_and_its_taps_come_back() {
+    let Some(mut r) = rig(std::path::Path::new("true")) else {
+        return;
+    };
+    let Rig {
+        shell,
+        shell_log,
+        app_log,
+        lines,
+        stderr,
+        client,
+        child,
+        ..
+    } = &mut r;
 
     // libnotify's way.
     let mut hints: HashMap<&str, Value> = HashMap::new();
@@ -244,13 +291,14 @@ fn guest_notifications_reach_the_host_and_its_taps_come_back() {
         .unwrap();
     let (id,): (u32,) = reply.body().deserialize().unwrap();
     assert_eq!(id, 7);
-    let n = wait_for(&lines, |v| v["kind"] == "notify");
+    let n = wait_for(lines, |v| v["kind"] == "notify");
     assert_eq!(
         n,
         serde_json::json!({
             "kind": "notify", "key": "fdo:7", "app_id": "org.gnome.Evolution",
             "app_name": "Evolution", "title": "New mail", "body": "From Ada",
-            "icon": {"names": ["mail-unread"]}, "priority": "urgent", "origin": "desktop",
+            "icon": {"names": ["mail-unread"]}, "priority": "urgent",
+            "origin": "desktop",
         })
     );
 
@@ -273,7 +321,7 @@ fn guest_notifications_reach_the_host_and_its_taps_come_back() {
             &("org.example.Chat-App", "m1", note),
         )
         .unwrap();
-    let n = wait_for(&lines, |v| v["kind"] == "notify");
+    let n = wait_for(lines, |v| v["kind"] == "notify");
     assert_eq!(n["key"], "gtk:org.example.Chat-App/m1");
     assert_eq!(
         n["actions"],
@@ -316,7 +364,7 @@ fn guest_notifications_reach_the_host_and_its_taps_come_back() {
             &("org.example.Chat-App", "m1"),
         )
         .unwrap();
-    let c = wait_for(&lines, |v| v["kind"] == "close-notification");
+    let c = wait_for(lines, |v| v["kind"] == "close-notification");
     assert_eq!(c["key"], "gtk:org.example.Chat-App/m1");
 
     // The shell closing a notification itself (it expired) reaches the host too.
@@ -338,13 +386,121 @@ fn guest_notifications_reach_the_host_and_its_taps_come_back() {
             ),
         )
         .unwrap();
-    wait_for(&lines, |v| v["kind"] == "notify" && v["title"] == "Second");
+    wait_for(lines, |v| v["kind"] == "notify" && v["title"] == "Second");
     let emitter =
         zbus::object_server::SignalEmitter::new(shell.inner(), "/org/freedesktop/Notifications")
             .unwrap();
     zbus::block_on(Fdo::notification_closed(&emitter, 7, 2)).unwrap();
-    let c = wait_for(&lines, |v| v["kind"] == "close-notification");
+    let c = wait_for(lines, |v| v["kind"] == "close-notification");
     assert_eq!(c["key"], "fdo:7");
+
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success(), "{}", stderr.lock().unwrap());
+}
+
+fn notify(
+    client: &zbus::blocking::Connection,
+    replaces: u32,
+    summary: &str,
+    app: &str,
+    timeout: i32,
+    hints: HashMap<&str, Value>,
+) {
+    let mut hints = hints;
+    hints.insert("desktop-entry", Value::from(app.to_string()));
+    client
+        .call_method(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"),
+            "Notify",
+            &(
+                "App",
+                replaces,
+                "",
+                summary,
+                "",
+                Vec::<&str>::new(),
+                hints,
+                timeout,
+            ),
+        )
+        .unwrap();
+}
+
+#[test]
+fn progress_tags_timeouts_and_reasons() {
+    let Some(mut r) = rig(std::path::Path::new("true")) else {
+        return;
+    };
+    let Rig {
+        shell_log,
+        lines,
+        stderr,
+        client,
+        child,
+        ..
+    } = &mut r;
+
+    // A progress update under a stack tag, with a timeout and the flags.
+    let hints = |value: i32| {
+        let mut h: HashMap<&str, Value> = HashMap::new();
+        h.insert("value", Value::from(value));
+        h.insert("x-dunst-stack-tag", Value::from("copy"));
+        h.insert("transient", Value::from(true));
+        h.insert("resident", Value::from(true));
+        h.insert("suppress-sound", Value::from(true));
+        h
+    };
+    notify(client, 0, "Copying", "org.example.Quiet", 5000, hints(40));
+    let n = wait_for(lines, |v| v["kind"] == "notify");
+    assert_eq!(n["key"], "tag:org.example.Quiet/copy");
+    assert_eq!(n["origin"], "desktop");
+    assert_eq!(
+        n["progress"],
+        serde_json::json!({"value": 40, "state": "normal"})
+    );
+    assert_eq!(n["timeout_ms"], 5000);
+    assert_eq!(n["transient"], true);
+    assert_eq!(n["ongoing"], true);
+    assert_eq!(n["silent"], true);
+    let started = n["started_at"].clone();
+    assert!(started.as_u64().unwrap() > 0);
+    // The next update is the same notification, started at the same time.
+    notify(client, 0, "Copying", "org.example.Quiet", 5000, hints(60));
+    let n = wait_for(lines, |v| v["kind"] == "notify");
+    assert_eq!(n["key"], "tag:org.example.Quiet/copy");
+    assert_eq!(n["progress"]["value"], 60);
+    assert_eq!(n["started_at"], started);
+
+    // The host's reasons: `expired` only forgets (the shell isn't told), a swipe withdraws it.
+    notify(client, 20, "Two", "org.example.Quiet", -1, HashMap::new());
+    wait_for(lines, |v| v["kind"] == "notify" && v["key"] == "fdo:20");
+    notify(client, 21, "Three", "org.example.Quiet", -1, HashMap::new());
+    wait_for(lines, |v| v["kind"] == "notify" && v["key"] == "fdo:21");
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(
+        stdin,
+        r#"{{"kind":"notification-closed","key":"fdo:20","reason":"expired"}}"#
+    )
+    .unwrap();
+    writeln!(stdin, r#"{{"kind":"notification-closed","key":"fdo:21"}}"#).unwrap();
+    writeln!(
+        stdin,
+        r#"{{"kind":"notification-closed","key":"tag:org.example.Quiet/copy","reason":"dismissed"}}"#
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    wait_until("the shell to close the dismissed ones", || {
+        let log = shell_log.lock().unwrap();
+        log.iter().any(|l| l == "close 21") && log.iter().any(|l| l == "close 7")
+    });
+    assert!(
+        !shell_log.lock().unwrap().iter().any(|l| l == "close 20"),
+        "an expired one is not withdrawn: {:?}",
+        shell_log.lock().unwrap()
+    );
 
     drop(stdin);
     let status = child.wait().unwrap();

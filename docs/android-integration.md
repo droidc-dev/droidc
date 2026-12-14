@@ -115,10 +115,34 @@ the host already owns the process, so there is no peer to check and nothing to l
   `org.gnome.desktop.notifications show-banners`, which GNOME's and Phosh's Do Not Disturb toggles
   use. A guest toggle isn't sent back to Android yet.
 - Host to guest also: `notification-action` (`key`, optional `action` id, optional `text` for a
-  reply) and `notification-closed` (`key`), for a mirrored notification tapped or dismissed on Android.
+  reply) and `notification-closed` (`key`, optional `reason`), for a mirrored notification tapped or
+  taken down on Android. `reason` is `dismissed` (the user swiped it; also when absent) or `expired`
+  (Android's own timeout) or `app` (the host closing what the guest withdrew with `close-notification`).
+  Only `dismissed` withdraws it from the guest's shell; the others just make droidc forget it.
 - Guest to host also: `notify` (`key`, `app_id`, `app_name`, `title`, `body`, `icon` as `names` or a guest
   `path`, `priority`, `category`, `actions` with `id`, `label` and `reply`) and `close-notification`
-  (`key`) as the guest's notifications come and go.
+  (`key`) as the guest's notifications come and go. Every field after `key` and `title` is optional,
+  and older hosts skip those they don't know. Added fields (design/live-notifications.md, section 2):
+  - `origin`: `desktop` (always, for now; `console` is for the console-session server).
+  - `progress`: `{ "value": 0-100 or null, "state": "normal" | "error" | "paused" }` from the `value` hint
+    (clamped; a negative value is no progress). Only `normal` is produced so far.
+  - `started_at`: Unix ms of the key's first sighting with progress, kept while it has progress.
+  - `ongoing` (`resident`), `timeout_ms` (`expire_timeout` above 0; 0 and -1 mean none), `transient`
+    (`transient` hint, portal `display-hint` `transient`), `show_as_new` (`display-hint` `show-as-new`),
+    `reply_placeholder` (`x-kde-reply-placeholder-text`).
+  - `silent`: `suppress-sound` or the portal's `sound` of `silent`.
+  - `lock_screen`: `hide` for the portal's `hide-on-lock-screen`, `hide-content` for
+    `hide-content-on-lock-screen`; absent otherwise.
+  - `body_markup`: the body has markup (the portal's `markup-body`, which then replaces the body, or a
+    libnotify body with `<` or `&` in it).
+  - `number` and `job` (`{ "source": "app" | "unit" | "bootc", "user_initiated": bool }`) are reserved: no
+    guest source sets them yet (LauncherEntry and marked units are separate work).
+  Keys are `fdo:<id>`, `gtk:<app id>/<id>`, and `tag:<app>/<tag>` when the sender sets
+  `x-dunst-stack-tag` or `x-canonical-private-synchronous` (`<app>` is the desktop entry, else the app
+  name), so a sender that never keeps the id still updates one notification. The key stays with the newest
+  id, so an older id closing leaves the live notification alone.
+- Guest to host: `ready` also lists `capabilities`, strings for what this droidc can send beyond the
+  base protocol: `notify-progress`, `notify-tags`, `notify-timeout` and `notify-closed-reason`. The protocol number stays 1: hosts check the list, not the number.
 - Guest to host also: `file-chooser` (`id`, `mode` as `open` or `save`, `title`, `multiple`, `filters`
   with `name`, `patterns` and `mime_types`, `current_name` to save, and `dir`, a new directory under
   `/run/droidc-files`, or `DROIDC_FILES_DIR`) for each Open or Save dialog. The host answers with one

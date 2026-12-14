@@ -23,7 +23,8 @@
 //! - **notifications:** `notify` shows (or updates) a guest notification on the host and
 //!   `close-notification` withdraws one; from the host, `notification-action` runs a mirrored
 //!   notification's button (or its default action, with no `action`), passing typed `text` to a reply,
-//!   and `notification-closed` withdraws one the user dismissed on Android. See [`crate::notifications`].
+//!   and `notification-closed` (with an optional `reason`) takes down one the user dismissed on Android.
+//!   `ready` lists `capabilities`. See [`crate::notifications`].
 //!
 //! Commands in the guest reach the host through the link too: it listens on a Unix socket in the
 //! container's `/run` ([`SOCKET`], or `DROIDC_HOST_LINK_SOCKET`), and passes a client's one request line on
@@ -142,6 +143,11 @@ pub enum HostMsg {
     /// The user dismissed a mirrored notification on Android.
     NotificationClosed {
         key: String,
+        /// Why: `dismissed` (the user swiped it), `expired` (Android's timeout) or `app` (the host
+        /// took it down because we sent `close-notification`). Absent means `dismissed`; a host that
+        /// doesn't know the field leaves it out, and one that adds reasons is still understood.
+        #[serde(default)]
+        reason: Option<String>,
     },
     /// What the user picked in Android's document picker (see [`crate::file_chooser`]).
     FileChooserResult(crate::file_chooser::Answer),
@@ -160,6 +166,9 @@ pub enum GuestMsg {
     Ready {
         version: &'static str,
         protocol: u32,
+        /// What this guest droidc can send beyond the base protocol (see [`crate::notifications::CAPABILITIES`]),
+        /// so the host knows which optional fields to expect. Hosts that don't know it skip it.
+        capabilities: &'static [&'static str],
     },
     /// Open this link on Android (see [`crate::open`]).
     OpenUri { uri: String },
@@ -669,8 +678,11 @@ impl Link {
                     eprintln!("host-link: warn: notification action: {e}");
                 }
             }
-            Ok(HostMsg::NotificationClosed { key }) => {
-                if let Err(e) = self.mirror().and_then(|m| m.dismiss(&key)) {
+            Ok(HostMsg::NotificationClosed { key, reason }) => {
+                if let Err(e) = self
+                    .mirror()
+                    .and_then(|m| m.dismiss(&key, reason.as_deref()))
+                {
                     eprintln!("host-link: warn: closing {key}: {e}");
                 }
             }
@@ -1007,6 +1019,7 @@ pub fn run() -> Result<i32> {
     send(&GuestMsg::Ready {
         version: crate::VERSION,
         protocol: crate::HOST_LINK_PROTOCOL,
+        capabilities: crate::notifications::CAPABILITIES,
     })?;
     // Notifications: a bus monitor whose lines share stdout with ours, after `ready`.
     link.notifications = Some(crate::notifications::start(out.clone()));
@@ -1212,6 +1225,51 @@ mod tests {
             )]
         );
         assert_eq!(do_not_disturb_settings(false)[0].2, "true");
+    }
+
+    #[test]
+    fn notification_closed_carries_an_optional_reason() {
+        let m: HostMsg =
+            serde_json::from_str(r#"{"kind":"notification-closed","key":"fdo:1"}"#).unwrap();
+        assert_eq!(
+            m,
+            HostMsg::NotificationClosed {
+                key: "fdo:1".into(),
+                reason: None
+            }
+        );
+        let m: HostMsg = serde_json::from_str(
+            r#"{"kind":"notification-closed","key":"fdo:1","reason":"expired","extra":1}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            m,
+            HostMsg::NotificationClosed {
+                key: "fdo:1".into(),
+                reason: Some("expired".into())
+            }
+        );
+    }
+
+    #[test]
+    fn ready_lists_what_notifications_can_carry() {
+        let line = serde_json::to_value(GuestMsg::Ready {
+            version: "v",
+            protocol: 1,
+            capabilities: crate::notifications::CAPABILITIES,
+        })
+        .unwrap();
+        assert_eq!(line["kind"], "ready");
+        assert_eq!(line["protocol"], 1);
+        let caps: Vec<&str> = line["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c.as_str().unwrap())
+            .collect();
+        for want in ["notify-progress", "notify-tags", "notify-closed-reason"] {
+            assert!(caps.contains(&want), "{want}");
+        }
     }
 
     #[test]
