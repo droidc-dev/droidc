@@ -66,8 +66,18 @@ fn appearance_from_the_host_reaches_gsettings() {
     assert!(err.contains("skipped a line"), "{err}");
 
     let calls = std::fs::read_to_string(&log).unwrap();
+    // The notification settings are read (and followed) through the same program.
+    assert!(
+        calls
+            .lines()
+            .any(|l| l == "list-recursively org.gnome.desktop.notifications"),
+        "{calls}"
+    );
     assert_eq!(
-        calls.lines().collect::<Vec<_>>(),
+        calls
+            .lines()
+            .filter(|l| l.starts_with("set "))
+            .collect::<Vec<_>>(),
         vec![
             "set org.gnome.desktop.interface color-scheme 'prefer-dark'",
             "set org.gnome.desktop.interface accent-color 'purple'",

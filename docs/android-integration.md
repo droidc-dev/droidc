@@ -51,7 +51,7 @@ Value for effort, cheapest first. "Code" names where it would attach in the curr
 | 5 | **Battery and power** | `BatteryManager`, power-save mode | `droidc host-link` serves `org.freedesktop.UPower` on the container's system bus (one battery and the display device), fed by the host's `battery` lines (**battery done**), and power-profiles-daemon's `org.freedesktop.UPower.PowerProfiles` (and `net.hadess.PowerProfiles`) with `power-saver` and `balanced`, following the host's `power-save` lines from Android's battery saver; a pick in GNOME's quick settings holds until Android's saver next changes, and `power-saver` holds are released with their holder (**done**) | `upower.rs`, `power_profiles.rs` |
 | 6 | **Network state** | `ConnectivityManager` | `droidc host-link` serves NetworkManager on the container's system bus, fed by the host's `network` lines: the manager's `Connectivity`, `Metered`, `State` and `PrimaryConnectionType`, so GLib's network monitor and the NetworkMonitor portal see Android's captive portals, lost connections and metered networks, and an object manager on `/org/freedesktop` with an empty `Settings` and one read-only device and active connection for Android's default network, so libnm (`nmcli`, gnome-shell's network menu, GNOME Settings, GNOME Software) sees it too (**done**); not served: saved connections, access points and scans, as Android's Quick Settings stay in charge | `network.rs` |
 | 7 | **Memory pressure** | `onTrimMemory`, lmkd | `org.freedesktop.LowMemoryMonitor` (GNOME and portals watch it) fed by trim events; Android's own kill policy is the real limit | B |
-| 8 | **Notifications** | `NotificationManager` (and through it Wear OS) | `droidc host-link` watches the bus as a monitor (the shell owns both names) and reports `org.freedesktop.Notifications` and `org.gtk.Notifications` (GNotification, portal) calls as `notify`/`close-notification`; taps and replies on `GNotification` buttons go back to the app, and Android's Do Not Disturb turns the desktop's banners off with it (**done**); next: progress, Live Updates, per-app channels, console sessions and terminal sequences, in [`design/live-notifications.md`](design/live-notifications.md) | `notifications.rs` |
+| 8 | **Notifications** | `NotificationManager` (and through it Wear OS) | `droidc host-link` watches the bus as a monitor (the shell owns both names) and reports `org.freedesktop.Notifications` and `org.gtk.Notifications` (GNotification, portal) calls as `notify`/`close-notification`; taps and replies on `GNotification` buttons go back to the app, and Android's Do Not Disturb turns the desktop's banners off with it (**done**); `notify` carries progress, stack tags, timeouts, images and the lock-screen level, following the guest's notification settings (**done**); next: LauncherEntry and unit jobs, console sessions and terminal sequences, in [`design/live-notifications.md`](design/live-notifications.md) | `notifications.rs` |
 | 9 | **File chooser** | storage access framework | `droidc host-link` serves `org.freedesktop.impl.portal.FileChooser` as `org.freedesktop.impl.portal.desktop.droidc`, registered through `$XDG_DATA_HOME/xdg-desktop-portal/portals/droidc.portal` and a `FileChooser=droidc;gnome;kde;gtk;` line in the user's `portals.conf` (xdg-desktop-portal before 1.20.1 reads `.portal` files only from `/usr/share`, so for those host-link builds `$XDG_RUNTIME_DIR/droidc/xdg-desktop-portal` with the image's portals linked, `droidc.portal` and the `portals.conf` the portal would have read, and points the portal's unit at it with `XDG_DESKTOP_PORTAL_DIR` in a runtime drop-in); Open and Save dialogs become `file-chooser` lines, the host copies picks into `/run/droidc-files/<id>`, and saved files are copied back after each write (**open and save done**); where FUSE can't run (no `/dev/fuse`), host-link also serves `org.freedesktop.portal.Documents` from plain directories (`/run/droidc-files/doc`, linked from `$XDG_RUNTIME_DIR/doc`): a pick registered for a Flatpak app moves to `by-app/<app id>/<doc id>/` (what `flatpak run` binds at `/run/flatpak/doc`) and its old path becomes a symlink, so the app and the host see one file. Flatpak picks still depend on the frontend recognizing the caller as sandboxed; the test simulates registration rather than exercising that identification (#75). Also open: folders, `SaveFiles`, sharing one document with two apps, and `xdg-user-dirs` bound to shared storage (Selkie) | `file_chooser.rs`, `documents.rs`, C |
 | 10 | **Brightness, sensors, location, haptics** | `SensorManager`, `LocationManager`, `Vibrator` | `droidc host-link` serves `net.hadess.SensorProxy` (the `iio-sensor-proxy` interface) from the host's `sensors` lines: orientation relative to the screen as Android shows it (so the desktop never turns twice), light in lux and proximity, and asks the host for only the sensors a client has claimed (`sensors-wanted`) (**stand-in done**; Selkie's side open); still open: `login1` `SetBrightness` (refused today), GeoClue (Weather, Maps, automatic time zone), `feedbackd` | `sensors.rs`, B |
 | 11 | **App launcher** | launcher shortcuts | `droidc apps --json`: read the deployment's `.desktop` files (name, icon path, categories, `NoDisplay`) with no guest process, so Selkie can list and launch guest apps | new, host side |
@@ -130,19 +130,39 @@ the host already owns the process, so there is no peer to check and nothing to l
   - `ongoing` (`resident`), `timeout_ms` (`expire_timeout` above 0; 0 and -1 mean none), `transient`
     (`transient` hint, portal `display-hint` `transient`), `show_as_new` (`display-hint` `show-as-new`),
     `reply_placeholder` (`x-kde-reply-placeholder-text`).
-  - `silent`: `suppress-sound` or the portal's `sound` of `silent`.
-  - `lock_screen`: `hide` for the portal's `hide-on-lock-screen`, `hide-content` for
-    `hide-content-on-lock-screen`; absent otherwise.
+  - `silent`: `suppress-sound`, the portal's `sound` of `silent`, or the app's GNOME `show-banners` or
+    `enable-sound-alerts` off, or the global `show-banners` off while Do Not Disturb isn't what turned it
+    off.
+  - `lock_screen`: `show`, `hide-content` or `hide`, the most private of the guest's settings (global and
+    app `show-in-lock-screen` false is `hide`, the app's `details-in-lock-screen` false, the default, is
+    `hide-content`, else `show`) and the portal's `hide-on-lock-screen` (`hide`) and
+    `hide-content-on-lock-screen` (`hide-content`). Always present from a droidc that lists
+    `notify-lock-screen`.
   - `body_markup`: the body has markup (the portal's `markup-body`, which then replaces the body, or a
     libnotify body with `<` or `&` in it).
+  - `image`: `{ "path": ... }`, a guest file: the `image-path` hint, or the bytes of `image-data` (encoded as
+    PNG) or a `GIcon`'s `bytes` (kept when they are a PNG) written to
+    `$XDG_RUNTIME_DIR/droidc/notifications/<key>.png`, with every character of the key other than
+    `A-Za-z0-9_-` written as `%XX` (and a key whose name would pass 120 characters as its SHA-256). The
+    file is replaced on each update and removed when the notification goes; the directory is emptied when
+    the link starts. At most 8 MiB and 2048 px a side.
   - `number` and `job` (`{ "source": "app" | "unit" | "bootc", "user_initiated": bool }`) are reserved: no
     guest source sets them yet (LauncherEntry and marked units are separate work).
   Keys are `fdo:<id>`, `gtk:<app id>/<id>`, and `tag:<app>/<tag>` when the sender sets
   `x-dunst-stack-tag` or `x-canonical-private-synchronous` (`<app>` is the desktop entry, else the app
   name), so a sender that never keeps the id still updates one notification. The key stays with the newest
   id, so an older id closing leaves the live notification alone.
+  Pacing: at most one `notify` per key per second, the last winning; a key's first line and a change of
+  state (progress starting or ending, reaching 100, an error, pausing) go at once; a progress update that
+  didn't move by a whole percent is dropped; a `close-notification` cancels what was held.
+  The guest's notification settings are read through the `gsettings`-compatible program
+  (`DROIDC_GSETTINGS`) and followed with `gsettings monitor`: an app whose `enable` is false is not sent at
+  all; droidc never creates a per-app entry, and a guest without the schemas gets the schema defaults.
+  Android's Do Not Disturb still writes the global `show-banners` off, but now remembers the user's own
+  value and puts it back when Do Not Disturb ends (it used to write `true`).
 - Guest to host: `ready` also lists `capabilities`, strings for what this droidc can send beyond the
-  base protocol: `notify-progress`, `notify-tags`, `notify-timeout` and `notify-closed-reason`. The protocol number stays 1: hosts check the list, not the number.
+  base protocol: `notify-progress`, `notify-tags`, `notify-timeout`, `notify-lock-screen`, `notify-image`
+  and `notify-closed-reason`. The protocol number stays 1: hosts check the list, not the number.
 - Guest to host also: `file-chooser` (`id`, `mode` as `open` or `save`, `title`, `multiple`, `filters`
   with `name`, `patterns` and `mime_types`, `current_name` to save, and `dir`, a new directory under
   `/run/droidc-files`, or `DROIDC_FILES_DIR`) for each Open or Save dialog. The host answers with one
