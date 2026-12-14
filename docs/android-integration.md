@@ -149,11 +149,38 @@ the host already owns the process, so there is no peer to check and nothing to l
   show; a guest path can't contain `:`.
 - Guest commands: the link listens on `/run/droidc-host-link.sock` (`DROIDC_HOST_LINK_SOCKET`) and passes
   one request line per connection to the host with an `id`; the host answers with `progress` lines and one
-  `reply` carrying that `id`, which go back to that command. Only `adb-pair` and `adb-port` are passed on.
+  `reply` carrying that `id`, which go back to that command. Only `adb-pair`, `adb-port`, `usb-list` and `usb-ask` are passed on.
   `droidc adb pair` asks the host to open Wireless debugging and take the pairing code in a notification,
   then the guest's own `adb` pairs, so the key stays in the guest. Every other `droidc adb ARGS` asks for
   Wireless debugging's current port, connects, then runs `adb ARGS`. The adb server listens on
   `localfilesystem:/run/droidc-adb.sock` unless `ADB_SERVER_SOCKET` is set, never TCP 5037.
+
+- USB (`droidc usb`, #151; the host's half is Selkie's UsbBridge, droidc-dev/Selkie#128). Requests
+  are the same shape as the adb ones; `bus`, `dev`, `vendor_id` and `product_id` are JSON integers
+  (ids in decimal, droidc prints them in hex), and a host that doesn't know a kind should answer
+  `{"kind":"reply","id":N,"ok":false,"error":"..."}` so the command fails at once instead of waiting.
+  - `usb-list` (no fields) asks for every device Android reports. The reply is
+    `{"kind":"reply","id":N,"ok":true,"devices":[...]}`, each device with `bus`, `dev` (from
+    `UsbDevice.getDeviceName()`, `/dev/bus/usb/BBB/DDD`), `vendor_id`, `product_id`, `allowed` (true
+    when Android has granted Selkie the device, so it is in the guest's `/dev/bus/usb`), and, when
+    Android gives them, `manufacturer`, `product` and `serial` (strings; omit rather than send null or
+    empty). Extra fields are ignored. Waits 8 seconds.
+  - `usb-ask` (`bus`, `dev`) asks Android's permission prompt for one device (`UsbManager.requestPermission`,
+    or the notification described in `docs/design/usb.md`) and waits up to 2 minutes. The host may send
+    `progress` lines (`message`) while the prompt is up. The reply is
+    `{"kind":"reply","id":N,"ok":true,"allowed":true}` once the person allowed it (and Selkie has written
+    the device's entries), `"allowed":false` when they refused or dismissed the prompt, or `"ok":false`
+    with an `error` (the device went away, no USB host, Selkie can't show a prompt now). A device that
+    is already allowed answers `allowed:true` at once. droidc never sends `usb-ask` for a device the
+    last `usb-list` showed allowed, and never sends a device it didn't list.
+  - `droidc usb list` prints one `lsusb`-shaped line per device (`Bus 001 Device 005: ID 18d1:4ee0
+    Google Pixel [not allowed]`). `droidc usb ask [BUS:DEV | VID:PID]` takes a decimal bus and device
+    number (`1:5`, as `lsusb -s`) or four hex digits each for the ids (`18d1:4ee0`, as `lsusb -d`),
+    lists, then sends one `usb-ask` per matching device that isn't allowed, in the order the host listed them; with no
+    selector that is every such device. It exits 1 if any asked device is still not allowed, and
+    fails with `not-found` when the selector matches nothing. With `--json` the last line is
+    `{"event":"result","ok":true,"data":{"devices":[...]}}` (each device as above plus, for `ask`,
+    `already`: it was allowed before the request); progress arrives as `log` events.
 
 Notifications: only `GNotification` actions can be run from the host, since only the server may emit
 `org.freedesktop.Notifications.ActionInvoked`; a tap on any other notification should just bring the

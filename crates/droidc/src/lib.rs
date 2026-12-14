@@ -66,5 +66,6 @@ pub mod system_settings;
 pub mod test_support;
 pub mod unpack;
 pub mod upower;
+pub mod usb;
 pub mod usersvc;
 pub mod verify_glue;

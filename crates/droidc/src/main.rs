@@ -241,6 +241,12 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// (inside the guest) USB devices on Android's bus: `list` shows them and whether each is allowed,
+    /// `ask` brings up Android's prompt for one, through the host link
+    Usb {
+        #[command(subcommand)]
+        cmd: UsbCmd,
+    },
     /// (inside the guest) open a web, mail, phone, sms or map link on Android, through the host link
     Open {
         /// The link, e.g. https://example.org or mailto:someone@example.org
@@ -284,6 +290,18 @@ enum Cmd {
     Container {
         #[command(subcommand)]
         action: ContainerCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum UsbCmd {
+    /// Every device on the bus, in lsusb's shape, and whether it is allowed
+    List,
+    /// Bring up Android's permission prompt for a device and wait for the answer; with no selector,
+    /// for every device that isn't allowed yet. Exits 1 if one is still not allowed
+    Ask {
+        /// BUS:DEV in decimal (1:5) or VID:PID in hex (18d1:4ee0)
+        selector: Option<String>,
     },
 }
 
@@ -345,6 +363,48 @@ fn default_root() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     home.join(".local/share/droidc")
+}
+
+/// `droidc usb`: the list, or the answers to the prompts. Exits 1 when a device is still not allowed.
+fn run_usb(cmd: &UsbCmd, em: &Emitter) -> Result<i32> {
+    let socket = droidc::host_link::socket_path();
+    match cmd {
+        UsbCmd::List => {
+            let devices = droidc::usb::list(&socket)?;
+            if em.is_json() {
+                em.result_ok(&serde_json::json!({ "devices": devices }));
+            } else {
+                for d in &devices {
+                    println!("{}", d.line());
+                }
+            }
+            Ok(0)
+        }
+        UsbCmd::Ask { selector } => {
+            let selector = selector
+                .as_deref()
+                .map(droidc::usb::Selector::parse)
+                .transpose()?;
+            let asked = droidc::usb::ask(&socket, selector, |m| em.info(m))?;
+            let denied = asked.iter().any(|a| !a.device.allowed);
+            if em.is_json() {
+                em.result_ok(&serde_json::json!({ "devices": asked }));
+            } else {
+                for a in &asked {
+                    let note = if a.already {
+                        "already allowed"
+                    } else {
+                        "answered"
+                    };
+                    println!("{} ({note})", a.device.line());
+                }
+                if asked.is_empty() {
+                    eprintln!("droidc usb: no USB devices on the bus");
+                }
+            }
+            Ok(i32::from(denied))
+        }
+    }
 }
 
 fn human(cmd: &str, d: &Value) {
@@ -527,6 +587,7 @@ fn run(cli: &Cli, em: &Emitter) -> Result<(&'static str, Value)> {
         | Cmd::Login1
         | Cmd::HostLink
         | Cmd::Adb { .. }
+        | Cmd::Usb { .. }
         | Cmd::Open { .. }
         | Cmd::Polkit
         | Cmd::SystemSettings
@@ -780,6 +841,16 @@ fn main() {
             Ok(code) => std::process::exit(code),
             Err(e) => {
                 eprintln!("droidc adb: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Cmd::Usb { cmd } = &cli.cmd {
+        let em = Emitter::stdout(cli.json);
+        match run_usb(cmd, &em) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                em.result_err(&e);
                 std::process::exit(1);
             }
         }

@@ -128,7 +128,7 @@ pub fn exchange(
 }
 
 /// A reply's `error`, or a default.
-fn reply_error(v: &Value) -> String {
+pub(crate) fn reply_error(v: &Value) -> String {
     v.get("error")
         .and_then(Value::as_str)
         .unwrap_or("Selkie said no")
