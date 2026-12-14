@@ -284,13 +284,14 @@ pub fn settings_for(a: &Appearance) -> Vec<(&'static str, &'static str, String)>
 }
 
 /// GSettings for Android's Do Not Disturb: GNOME's quick-settings toggle and Phosh's are both
-/// `show-banners`, off while Do Not Disturb is on. Mirrored notifications still reach Android, which
-/// applies its own filter to them.
-pub fn do_not_disturb_settings(on: bool) -> Vec<(&'static str, &'static str, String)> {
+/// `show-banners`, off while Do Not Disturb is on and back to `user` (the user's own value, see
+/// [`crate::notification_settings::GuestSettings::do_not_disturb`]) when it ends. Mirrored
+/// notifications still reach Android, which applies its own filter to them.
+pub fn do_not_disturb_settings(on: bool, user: bool) -> Vec<(&'static str, &'static str, String)> {
     vec![(
         "org.gnome.desktop.notifications",
         "show-banners",
-        (!on).to_string(),
+        if on { false } else { user }.to_string(),
     )]
 }
 
@@ -571,6 +572,8 @@ pub struct Link {
     pub sensors: Option<crate::sensors::Server>,
     /// The notification mirror, once it runs.
     pub notifications: Option<Arc<Mirror>>,
+    /// The guest's notification settings, which Do Not Disturb shares with the mirror.
+    pub guest_settings: Option<Arc<crate::notification_settings::GuestSettings>>,
     /// Guest commands waiting on the host; none when the link has no socket (tests).
     pub clients: Option<Arc<Clients>>,
     /// Open and Save dialogs waiting on Android's picker.
@@ -590,6 +593,7 @@ impl Link {
             system: None,
             sensors: None,
             notifications: None,
+            guest_settings: None,
             clients: None,
             chooser: None,
             storage: crate::storage::Files::from_env(),
@@ -645,9 +649,16 @@ impl Link {
                 }
             }
             Ok(HostMsg::DoNotDisturb { on }) => {
-                if self.settings.apply(&do_not_disturb_settings(on)) > 0 {
-                    let state = if on { "on" } else { "off" };
-                    eprintln!("host-link: do not disturb: {state}");
+                // Without the notification settings (tests), the old behavior: banners follow it.
+                let user = match &self.guest_settings {
+                    Some(g) => g.do_not_disturb(on),
+                    None => Some(true),
+                };
+                if let Some(user) = user {
+                    if self.settings.apply(&do_not_disturb_settings(on, user)) > 0 {
+                        let state = if on { "on" } else { "off" };
+                        eprintln!("host-link: do not disturb: {state}");
+                    }
                 }
             }
             Ok(HostMsg::Battery(b)) => {
@@ -1021,8 +1032,14 @@ pub fn run() -> Result<i32> {
         protocol: crate::HOST_LINK_PROTOCOL,
         capabilities: crate::notifications::CAPABILITIES,
     })?;
-    // Notifications: a bus monitor whose lines share stdout with ours, after `ready`.
-    link.notifications = Some(crate::notifications::start(out.clone()));
+    // Notifications: a bus monitor whose lines share stdout with ours, after `ready`, following the
+    // guest's own notification settings.
+    let guest_settings = crate::notification_settings::GuestSettings::start_from_env();
+    link.guest_settings = Some(guest_settings.clone());
+    link.notifications = Some(crate::notifications::start(
+        out.clone(),
+        Some(guest_settings),
+    ));
     // Keep-awake: follows gnome-session's idle inhibitors, on the same connection. After `ready`, so
     // that line always comes first.
     if let Some(conn) = bus.clone() {
@@ -1217,14 +1234,17 @@ mod tests {
         let m: HostMsg = serde_json::from_str(r#"{"kind":"do-not-disturb","on":true}"#).unwrap();
         assert_eq!(m, HostMsg::DoNotDisturb { on: true });
         assert_eq!(
-            do_not_disturb_settings(true),
+            do_not_disturb_settings(true, true),
             vec![(
                 "org.gnome.desktop.notifications",
                 "show-banners",
                 "false".to_string()
             )]
         );
-        assert_eq!(do_not_disturb_settings(false)[0].2, "true");
+        // On, whatever the user had; off, what the user had.
+        assert_eq!(do_not_disturb_settings(true, false)[0].2, "false");
+        assert_eq!(do_not_disturb_settings(false, true)[0].2, "true");
+        assert_eq!(do_not_disturb_settings(false, false)[0].2, "false");
     }
 
     #[test]

@@ -133,7 +133,7 @@ fn wait_for(
 
 /// A fake shell and app on a private bus, and a `droidc host-link` watching it.
 struct Rig {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     _daemon: droidc::test_support::BusGuard,
     shell: zbus::blocking::Connection,
     shell_log: Log,
@@ -238,7 +238,7 @@ fn rig(gsettings: &std::path::Path) -> Option<Rig> {
         .build()
         .unwrap();
     Some(Rig {
-        _dir: dir,
+        dir,
         _daemon: daemon,
         shell,
         shell_log,
@@ -298,7 +298,7 @@ fn guest_notifications_reach_the_host_and_its_taps_come_back() {
             "kind": "notify", "key": "fdo:7", "app_id": "org.gnome.Evolution",
             "app_name": "Evolution", "title": "New mail", "body": "From Ada",
             "icon": {"names": ["mail-unread"]}, "priority": "urgent",
-            "origin": "desktop",
+            "origin": "desktop", "lock_screen": "hide-content",
         })
     );
 
@@ -399,6 +399,26 @@ fn guest_notifications_reach_the_host_and_its_taps_come_back() {
     assert!(status.success(), "{}", stderr.lock().unwrap());
 }
 
+/// A `gsettings` that answers `list-recursively TARGET` from `<dir>/<target>.list` (`/` and `:` as `_`),
+/// follows nothing, and records every `set` in `<dir>/sets`.
+fn fake_gsettings(dir: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let p = dir.join("gsettings");
+    std::fs::write(
+        &p,
+        format!(
+            "#!/bin/sh\nd={}\ncase \"$1\" in\n\
+             list-recursively) f=\"$d/$(echo \"$2\" | tr '/:' '__').list\"; [ -f \"$f\" ] && cat \"$f\"; exit 0;;\n\
+             set) echo \"$*\" >> \"$d/sets\"; exit 0;;\n\
+             esac\nexit 0\n",
+            dir.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
 fn notify(
     client: &zbus::blocking::Connection,
     replaces: u32,
@@ -430,11 +450,47 @@ fn notify(
 }
 
 #[test]
-fn progress_tags_timeouts_and_reasons() {
-    let Some(mut r) = rig(std::path::Path::new("true")) else {
+fn progress_tags_settings_images_and_reasons() {
+    let gdir = tempfile::tempdir().unwrap();
+    let gs = fake_gsettings(gdir.path());
+    let global = "org.gnome.desktop.notifications";
+    let app = |id: &str| {
+        format!("org.gnome.desktop.notifications.application__org_gnome_desktop_notifications_application_{id}_.list")
+    };
+    std::fs::write(
+        gdir.path().join(format!("{global}.list")),
+        format!("{global} show-banners true\n{global} show-in-lock-screen true\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        gdir.path().join(app("org-example-muted")),
+        "x enable false\n",
+    )
+    .unwrap();
+    std::fs::write(
+        gdir.path().join(app("org-example-quiet")),
+        "x show-banners false\nx details-in-lock-screen true\n",
+    )
+    .unwrap();
+    let portal_pid = || {
+        Command::new("systemctl")
+            .args([
+                "--user",
+                "show",
+                "-p",
+                "MainPID",
+                "xdg-desktop-portal.service",
+            ])
+            .output()
+            .map(|o| o.stdout)
+            .unwrap_or_default()
+    };
+    let pid_before = portal_pid();
+    let Some(mut r) = rig(&gs) else {
         return;
     };
     let Rig {
+        dir,
         shell_log,
         lines,
         stderr,
@@ -443,18 +499,35 @@ fn progress_tags_timeouts_and_reasons() {
         ..
     } = &mut r;
 
-    // A progress update under a stack tag, with a timeout and the flags.
+    // An app whose notifications are off in the guest is not sent: the next one is the first line.
+    notify(client, 0, "Muted", "org.example.Muted", -1, HashMap::new());
+
+    // A progress update under a stack tag, with a picture, a timeout and the app's own settings.
+    let pixels = Value::from((
+        2i32,
+        1i32,
+        6i32,
+        false,
+        8i32,
+        3i32,
+        vec![1u8, 2, 3, 4, 5, 6],
+    ));
     let hints = |value: i32| {
         let mut h: HashMap<&str, Value> = HashMap::new();
         h.insert("value", Value::from(value));
         h.insert("x-dunst-stack-tag", Value::from("copy"));
         h.insert("transient", Value::from(true));
         h.insert("resident", Value::from(true));
-        h.insert("suppress-sound", Value::from(true));
+        h.insert("image-data", pixels.clone());
         h
     };
+    let sent = Instant::now();
     notify(client, 0, "Copying", "org.example.Quiet", 5000, hints(40));
     let n = wait_for(lines, |v| v["kind"] == "notify");
+    assert_eq!(
+        n["title"], "Copying",
+        "the muted app's notification was sent: {n}"
+    );
     assert_eq!(n["key"], "tag:org.example.Quiet/copy");
     assert_eq!(n["origin"], "desktop");
     assert_eq!(
@@ -464,15 +537,45 @@ fn progress_tags_timeouts_and_reasons() {
     assert_eq!(n["timeout_ms"], 5000);
     assert_eq!(n["transient"], true);
     assert_eq!(n["ongoing"], true);
-    assert_eq!(n["silent"], true);
+    assert_eq!(n["silent"], true, "the app's banners are off");
+    assert_eq!(
+        n["lock_screen"], "show",
+        "the app shows details on the lock screen"
+    );
+    assert!(n["started_at"].as_u64().unwrap() > 0);
     let started = n["started_at"].clone();
-    assert!(started.as_u64().unwrap() > 0);
-    // The next update is the same notification, started at the same time.
-    notify(client, 0, "Copying", "org.example.Quiet", 5000, hints(60));
+    let path = std::path::PathBuf::from(n["image"]["path"].as_str().unwrap());
+    assert_eq!(
+        path,
+        dir.path()
+            .join("run/droidc/notifications/tag%3Aorg%2Eexample%2EQuiet%2Fcopy.png")
+    );
+    assert!(std::fs::read(&path)
+        .unwrap()
+        .starts_with(&[0x89, b'P', b'N', b'G']));
+
+    // Updates inside a second are coalesced: the last wins, a second later.
+    for v in 41..=45 {
+        notify(client, 0, "Copying", "org.example.Quiet", 5000, hints(v));
+    }
     let n = wait_for(lines, |v| v["kind"] == "notify");
-    assert_eq!(n["key"], "tag:org.example.Quiet/copy");
-    assert_eq!(n["progress"]["value"], 60);
+    assert_eq!(n["progress"]["value"], 45);
     assert_eq!(n["started_at"], started);
+    assert!(
+        sent.elapsed() >= Duration::from_millis(950),
+        "held back for a second: {:?}",
+        sent.elapsed()
+    );
+    // Done goes at once.
+    let done = Instant::now();
+    notify(client, 0, "Copying", "org.example.Quiet", 5000, hints(100));
+    let n = wait_for(lines, |v| v["kind"] == "notify");
+    assert_eq!(n["progress"]["value"], 100);
+    assert!(
+        done.elapsed() < Duration::from_millis(700),
+        "{:?}",
+        done.elapsed()
+    );
 
     // The host's reasons: `expired` only forgets (the shell isn't told), a swipe withdraws it.
     notify(client, 20, "Two", "org.example.Quiet", -1, HashMap::new());
@@ -491,6 +594,10 @@ fn progress_tags_timeouts_and_reasons() {
         r#"{{"kind":"notification-closed","key":"tag:org.example.Quiet/copy","reason":"dismissed"}}"#
     )
     .unwrap();
+    // Do Not Disturb puts the user's own `show-banners` (true here) back.
+    writeln!(stdin, r#"{{"kind":"do-not-disturb","on":true}}"#).unwrap();
+    writeln!(stdin, r#"{{"kind":"do-not-disturb","on":true}}"#).unwrap();
+    writeln!(stdin, r#"{{"kind":"do-not-disturb","on":false}}"#).unwrap();
     stdin.flush().unwrap();
     wait_until("the shell to close the dismissed ones", || {
         let log = shell_log.lock().unwrap();
@@ -501,8 +608,31 @@ fn progress_tags_timeouts_and_reasons() {
         "an expired one is not withdrawn: {:?}",
         shell_log.lock().unwrap()
     );
+    // Taking the tagged one down removed its picture.
+    assert!(!path.exists());
+    wait_until("do not disturb", || {
+        std::fs::read_to_string(gdir.path().join("sets")).is_ok_and(|s| s.lines().count() >= 2)
+    });
+    let sets = std::fs::read_to_string(gdir.path().join("sets")).unwrap();
+    assert_eq!(
+        sets.lines().collect::<Vec<_>>(),
+        vec![
+            "set org.gnome.desktop.notifications show-banners false",
+            "set org.gnome.desktop.notifications show-banners true",
+        ]
+    );
+
+    wait_until("the log line", || {
+        stderr.lock().unwrap().contains("do not disturb: off")
+    });
+    // Said once per change, not for a repeat that changed nothing.
+    let said = stderr.lock().unwrap().clone();
+    assert_eq!(said.matches("do not disturb: on").count(), 1, "{said}");
+    assert_eq!(said.matches("do not disturb: off").count(), 1, "{said}");
 
     drop(stdin);
     let status = child.wait().unwrap();
     assert!(status.success(), "{}", stderr.lock().unwrap());
+    // Nothing here touched the real session's portal.
+    assert_eq!(portal_pid(), pid_before);
 }
