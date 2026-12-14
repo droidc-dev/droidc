@@ -810,6 +810,10 @@ mod tests {
                 } else {
                     link_info(server, -2, string("denied by server"));
                 }
+                // The client writes its sync request right after the create request. Consume it
+                // before dropping the socket; otherwise the write can race the close and fail
+                // with EPIPE/ECONNRESET, masking the error under test.
+                receive(server, 0, 2);
             });
             let error = Link::connect_at(path, 42, "capture", TIMEOUT).unwrap_err();
             assert!(error.to_string().contains("denied by server"), "{error}");
