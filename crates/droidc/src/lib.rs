@@ -46,6 +46,7 @@ pub mod network;
 pub mod notification_settings;
 pub mod notifications;
 pub mod notify_image;
+pub mod notify_rate;
 pub mod open;
 pub mod ownership;
 mod phoc;
