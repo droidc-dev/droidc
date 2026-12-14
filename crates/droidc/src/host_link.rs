@@ -166,7 +166,7 @@ pub enum GuestMsg {
     /// Keep the screen on (a desktop app holds an idle inhibitor), or let it sleep again.
     KeepAwake { on: bool },
     /// Show a guest notification, or update the one with the same key.
-    Notify(crate::notifications::Notification),
+    Notify(Box<crate::notifications::Notification>),
     /// Take a guest notification down.
     CloseNotification { key: String },
     /// Show Android's document picker for an Open or Save dialog (see [`crate::file_chooser`]).

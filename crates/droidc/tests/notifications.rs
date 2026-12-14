@@ -250,7 +250,7 @@ fn guest_notifications_reach_the_host_and_its_taps_come_back() {
         serde_json::json!({
             "kind": "notify", "key": "fdo:7", "app_id": "org.gnome.Evolution",
             "app_name": "Evolution", "title": "New mail", "body": "From Ada",
-            "icon": {"names": ["mail-unread"]}, "priority": "urgent",
+            "icon": {"names": ["mail-unread"]}, "priority": "urgent", "origin": "desktop",
         })
     );
 

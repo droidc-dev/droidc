@@ -22,6 +22,7 @@
 //! `GNotification`s, so it stays on Android until the app withdraws it or the user dismisses it there;
 //! notifications already showing when the link starts aren't seen; images sent as bytes are dropped.
 
+use crate::notification_settings::LockScreen;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
@@ -43,8 +44,11 @@ const PENDING_MAX: usize = 64;
 /// A notification as the host shows it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Notification {
-    /// Stable across updates of the same notification: `fdo:<id>` or `gtk:<app id>/<id>`.
+    /// Stable across updates of the same notification: `fdo:<id>`, `gtk:<app id>/<id>`, or
+    /// `tag:<app>/<stack tag>` when the sender set one.
     pub key: String,
+    /// Which side produced it.
+    pub origin: Origin,
     /// The app's ID (its desktop file name without `.desktop`), when known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_id: Option<String>,
@@ -64,6 +68,113 @@ pub struct Notification {
     /// Buttons the host can offer, in order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<Action>,
+    /// A progress bar, when the sender reports one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<Progress>,
+    /// Stays until withdrawn: the sender asked for `resident`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ongoing: bool,
+    /// Unix ms of the key's first progress, for a chronometer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+    /// The sender's `expire_timeout`, when it is positive.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u32>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub transient: bool,
+    /// No sound: the sender asked, or the guest's settings say so.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub silent: bool,
+    /// How much the lock screen may show: the most private of the guest's settings and the portal's
+    /// `display-hint`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lock_screen: Option<LockScreen>,
+    /// Alert again on this update (the portal's `show-as-new`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub show_as_new: bool,
+    /// The body has markup in it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub body_markup: bool,
+    /// A picture: `image-path`, or the bytes of `image-data` or an icon, written to a file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<Image>,
+    /// A badge count (LauncherEntry). Nothing sets it yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub number: Option<u32>,
+    /// What an inline reply's text box says (`x-kde-reply-placeholder-text`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_placeholder: Option<String>,
+    /// A long-running task rather than a message. Nothing sets it yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job: Option<Job>,
+}
+
+impl Notification {
+    /// A bare notification: a desktop one with just a key and a title.
+    pub fn new(key: impl Into<String>, title: impl Into<String>) -> Self {
+        Notification {
+            key: key.into(),
+            origin: Origin::Desktop,
+            app_id: None,
+            app_name: None,
+            title: title.into(),
+            body: String::new(),
+            icon: None,
+            priority: "normal",
+            category: None,
+            actions: Vec::new(),
+            progress: None,
+            ongoing: false,
+            started_at: None,
+            timeout_ms: None,
+            transient: false,
+            silent: false,
+            lock_screen: None,
+            show_as_new: false,
+            body_markup: false,
+            image: None,
+            number: None,
+            reply_placeholder: None,
+            job: None,
+        }
+    }
+}
+
+/// Where a notification came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Origin {
+    Desktop,
+    Console,
+}
+
+/// A progress bar: a percentage, or `null` when unknown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Progress {
+    pub value: Option<u8>,
+    pub state: ProgressState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProgressState {
+    Normal,
+    Error,
+    Paused,
+}
+
+/// A picture in a file in the guest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Image {
+    pub path: String,
+}
+
+/// What kind of long-running task a notification stands for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Job {
+    /// `app`, `unit` or `bootc`.
+    pub source: &'static str,
+    pub user_initiated: bool,
 }
 
 /// An icon in the guest: theme names to look up, or a file.
@@ -109,7 +220,7 @@ struct GAction {
 /// A change the host should hear about.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Change {
-    Show(Notification),
+    Show(Box<Notification>),
     Close(String),
 }
 
@@ -205,18 +316,16 @@ pub fn from_fdo(id: u32, call: &FdoNotify) -> Notification {
         .and_then(|s| icon_from_str(&s))
         .or_else(|| icon_from_str(app_icon));
     Notification {
-        key: format!("fdo:{id}"),
         app_id: hint("desktop-entry")
             .and_then(as_str)
             .map(|s| s.trim_end_matches(".desktop").to_string())
             .filter(|s| !s.is_empty()),
         app_name: Some(app_name.clone()).filter(|s| !s.is_empty()),
-        title: summary.clone(),
         body: body.clone(),
         icon,
         priority,
         category: hint("category").and_then(as_str).filter(|s| !s.is_empty()),
-        actions: Vec::new(),
+        ..Notification::new(format!("fdo:{id}"), summary.clone())
     }
 }
 
@@ -266,15 +375,16 @@ fn from_gtk(app_id: &str, id: &str, n: &HashMap<String, OwnedValue>) -> (Notific
         }
     }
     let note = Notification {
-        key: format!("gtk:{app_id}/{id}"),
         app_id: Some(app_id.to_string()).filter(|s| !s.is_empty()),
-        app_name: None,
-        title: get("title").and_then(as_str).unwrap_or_default(),
         body: get("body").and_then(as_str).unwrap_or_default(),
         icon: get("icon").and_then(icon_from_gicon),
         priority,
         category: get("category").and_then(as_str).filter(|s| !s.is_empty()),
         actions,
+        ..Notification::new(
+            format!("gtk:{app_id}/{id}"),
+            get("title").and_then(as_str).unwrap_or_default(),
+        )
     };
     let src = Source::Gtk {
         app_id: app_id.to_string(),
@@ -335,7 +445,7 @@ impl Tracker {
                             msg.body().deserialize().ok()?;
                         let (note, src) = from_gtk(&app_id, &id, &n);
                         self.shown.insert(note.key.clone(), src);
-                        Some(Change::Show(note))
+                        Some(Change::Show(Box::new(note)))
                     }
                     (GTK, "RemoveNotification") => {
                         let (app_id, id): (String, String) = msg.body().deserialize().ok()?;
@@ -358,7 +468,7 @@ impl Tracker {
                 let (id,): (u32,) = msg.body().deserialize().ok()?;
                 let note = from_fdo(id, &call);
                 self.shown.insert(note.key.clone(), Source::Fdo(id));
-                Some(Change::Show(note))
+                Some(Change::Show(Box::new(note)))
             }
             MsgType::Signal => {
                 if h.interface()?.as_str() != FDO || h.member()?.as_str() != "NotificationClosed" {
@@ -631,7 +741,7 @@ mod tests {
         assert_eq!(n.app_name, None);
         assert_eq!(
             serde_json::to_value(&n).unwrap(),
-            serde_json::json!({"key":"fdo:1","title":"T","icon":{"path":"/tmp/a.png"},"priority":"normal"})
+            serde_json::json!({"key":"fdo:1","origin":"desktop","title":"T","icon":{"path":"/tmp/a.png"},"priority":"normal"})
         );
     }
 
@@ -689,5 +799,42 @@ mod tests {
             buttons[0].target.as_ref().and_then(|t| as_str(t)),
             Some("room-1".into())
         );
+    }
+
+    #[test]
+    fn a_bare_notification_has_only_its_basics_on_the_line() {
+        let n = Notification::new("fdo:1", "T");
+        assert_eq!(
+            serde_json::to_value(&n).unwrap(),
+            serde_json::json!({"key": "fdo:1", "origin": "desktop", "title": "T", "priority": "normal"})
+        );
+        let mut n = n;
+        n.progress = Some(Progress {
+            value: None,
+            state: ProgressState::Paused,
+        });
+        n.lock_screen = Some(LockScreen::HideContent);
+        n.number = Some(3);
+        n.job = Some(Job {
+            source: "unit",
+            user_initiated: true,
+        });
+        n.image = Some(Image {
+            path: "/p.png".into(),
+        });
+        n.origin = Origin::Console;
+        let json = serde_json::to_value(&n).unwrap();
+        assert_eq!(
+            json["progress"],
+            serde_json::json!({"value": null, "state": "paused"})
+        );
+        assert_eq!(json["lock_screen"], "hide-content");
+        assert_eq!(json["number"], 3);
+        assert_eq!(
+            json["job"],
+            serde_json::json!({"source": "unit", "user_initiated": true})
+        );
+        assert_eq!(json["image"], serde_json::json!({"path": "/p.png"}));
+        assert_eq!(json["origin"], "console");
     }
 }
