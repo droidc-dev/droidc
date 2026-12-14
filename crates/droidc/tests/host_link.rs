@@ -40,9 +40,12 @@ fn appearance_from_the_host_reaches_gsettings() {
     let mut first = String::new();
     out.read_line(&mut first).unwrap();
     let ready: serde_json::Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(ready["kind"], "ready", "{first}");
+    assert_eq!(ready["version"], droidc::VERSION, "{first}");
+    assert_eq!(ready["protocol"], 1, "{first}");
     assert_eq!(
-        ready,
-        serde_json::json!({"kind": "ready", "version": droidc::VERSION, "protocol": 1}),
+        ready["capabilities"],
+        serde_json::json!(droidc::notifications::CAPABILITIES),
         "{first}"
     );
 
@@ -63,8 +66,18 @@ fn appearance_from_the_host_reaches_gsettings() {
     assert!(err.contains("skipped a line"), "{err}");
 
     let calls = std::fs::read_to_string(&log).unwrap();
+    // The notification settings are read (and followed) through the same program.
+    assert!(
+        calls
+            .lines()
+            .any(|l| l == "list-recursively org.gnome.desktop.notifications"),
+        "{calls}"
+    );
     assert_eq!(
-        calls.lines().collect::<Vec<_>>(),
+        calls
+            .lines()
+            .filter(|l| l.starts_with("set "))
+            .collect::<Vec<_>>(),
         vec![
             "set org.gnome.desktop.interface color-scheme 'prefer-dark'",
             "set org.gnome.desktop.interface accent-color 'purple'",
