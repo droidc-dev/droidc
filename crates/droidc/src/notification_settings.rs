@@ -127,22 +127,6 @@ pub fn app_settings_id(app_id: &str) -> String {
     out
 }
 
-/// The child gets SIGTERM when host-link goes, so no monitor outlives it.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn die_with_parent(cmd: &mut Command) {
-    use std::os::unix::process::CommandExt;
-    // SAFETY: `prctl` is async-signal-safe and touches no memory of ours.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-            Ok(())
-        });
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn die_with_parent(_: &mut Command) {}
-
 fn app_target(id: &str) -> String {
     format!("{APP_SCHEMA}:{APP_PATH}/{id}/")
 }
@@ -255,33 +239,47 @@ impl GuestSettings {
 
     /// Runs `gsettings monitor target` and feeds its changes to `apply`, until it can't be run.
     fn follow(self: &Arc<Self>, target: &str, apply: impl Fn(&mut State, &str, bool)) {
-        loop {
-            let mut cmd = Command::new(&self.program);
-            cmd.args(["monitor", target])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-            die_with_parent(&mut cmd);
-            let child = cmd.spawn();
-            let Ok(mut child) = child else { return };
-            let mut said = false;
-            if let Some(out) = child.stdout.take() {
-                for line in BufReader::new(out).lines() {
-                    let Ok(line) = line else { break };
-                    if let Some((k, v)) = parse_monitor_line(&line) {
-                        said = true;
-                        apply(&mut self.lock(), &k, v);
-                    }
-                }
-            }
-            let _ = child.wait();
-            // A program with no `monitor` (or no schema) stops at once and never speaks: give up
-            // rather than spin. One that was following and died is tried again.
-            if !said {
-                return;
-            }
+        // A program with no `monitor` (or no schema) stops at once and never speaks: give up rather
+        // than spin. One that was following and died is tried again.
+        while self.monitor_once(target, &apply) {
             std::thread::sleep(RESTART_AFTER);
         }
+    }
+
+    /// One run of `gsettings monitor target`. True when it said something before it ended.
+    fn monitor_once(&self, target: &str, apply: &impl Fn(&mut State, &str, bool)) -> bool {
+        let mut cmd = Command::new(&self.program);
+        cmd.args(["monitor", target])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        // The child gets SIGTERM when host-link goes, so no monitor outlives it.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: `prctl` is async-signal-safe and touches no memory of ours.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                    Ok(())
+                });
+            }
+        }
+        let Ok(mut child) = cmd.spawn() else {
+            return false;
+        };
+        let mut said = false;
+        if let Some(out) = child.stdout.take() {
+            for line in BufReader::new(out).lines() {
+                let Ok(line) = line else { break };
+                if let Some((k, v)) = parse_monitor_line(&line) {
+                    said = true;
+                    apply(&mut self.lock(), &k, v);
+                }
+            }
+        }
+        let _ = child.wait();
+        said
     }
 
     /// The app's keys: from the cache, else read now and (while there is room) followed.
@@ -620,6 +618,48 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_monitor_run_says_whether_it_spoke() {
+        let dir = tempfile::tempdir().unwrap();
+        let prog = fake(dir.path());
+        std::fs::write(
+            dir.path().join("a_b.monitor"),
+            "show-banners: false\nenable: true\n",
+        )
+        .unwrap();
+        let s = GuestSettings::start(prog);
+        let seen = Mutex::new(Vec::new());
+        let record =
+            |_: &mut State, k: &str, v: bool| seen.lock().unwrap().push((k.to_string(), v));
+        assert!(s.monitor_once("a/b", &record));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                ("show-banners".to_string(), false),
+                ("enable".to_string(), true)
+            ]
+        );
+        // Nothing to say, and no such program.
+        assert!(!s.monitor_once("other", &record));
+        let gone = GuestSettings::start("/no/such/gsettings");
+        assert!(!gone.monitor_once("a/b", &record));
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_so_many_apps_are_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = GuestSettings::start(fake(dir.path()));
+        for i in 0..MAX_APP_MONITORS + 8 {
+            s.verdict(Some(&format!("org.example.App{i}")), None);
+        }
+        let st = s.lock();
+        assert_eq!(st.monitors, MAX_APP_MONITORS);
+        assert_eq!(st.apps.len(), MAX_APP_MONITORS);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_missing_schema_reads_as_defaults() {
         // `false` fails every call and prints nothing.
         let s = GuestSettings::start("false");
@@ -639,7 +679,11 @@ mod tests {
         let prog = fake(dir.path());
         let list = dir.path().join("org.gnome.desktop.notifications.list");
         // The user has banners on: Do Not Disturb writes false, and ending it puts true back.
-        std::fs::write(&list, "org.gnome.desktop.notifications show-banners true\n").unwrap();
+        std::fs::write(
+            &list,
+            "org.gnome.desktop.notifications show-in-lock-screen false\norg.gnome.desktop.notifications show-banners true\n",
+        )
+        .unwrap();
         let s = GuestSettings::start(prog.clone());
         assert_eq!(s.do_not_disturb(true), Some(false));
         // The write shows up in the live key, which no longer counts.
