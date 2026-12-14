@@ -43,6 +43,7 @@ pub mod login1;
 pub mod media;
 pub mod network;
 pub mod notifications;
+pub mod notify_image;
 pub mod open;
 pub mod ownership;
 mod phoc;
