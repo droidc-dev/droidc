@@ -166,6 +166,8 @@ pub struct Args {
     pub consumed_fds: Vec<i32>,
     pub command: Vec<String>,
     pub version: bool,
+    /// `--die-with-parent`: the sandbox must not outlive the process that ran `bwrap`.
+    pub die_with_parent: bool,
     pub warnings: Vec<String>,
 }
 
@@ -342,6 +344,7 @@ pub fn parse(
                 a.clearenv = true;
                 a.env.clear();
             }
+            "--die-with-parent" => a.die_with_parent = true,
             "--chdir" => a.chdir = Some(next(&mut queue, &opt)?),
             "--info-fd" => a.info_fd = Some(parse_fd(&next(&mut queue, &opt)?)?),
             "--json-status-fd" => a.json_status_fd = Some(parse_fd(&next(&mut queue, &opt)?)?),
@@ -373,7 +376,6 @@ pub fn parse(
             | "--unshare-cgroup"
             | "--unshare-cgroup-try"
             | "--share-net"
-            | "--die-with-parent"
             | "--as-pid-1"
             | "--new-session"
             | "--disable-userns"
@@ -775,9 +777,27 @@ fn write_fd(fd: i32, text: &str) {
     let _ = f.write_all(text.as_bytes());
 }
 
+/// `--die-with-parent`: bubblewrap has the kernel SIGKILL the sandbox when its parent dies. Here the
+/// sandbox is the spawner's, so the shim dies with its parent instead (`PR_SET_PDEATHSIG`) and the
+/// spawner, seeing the connection close, kills the sandbox's process group (`spawn::run_request`).
+/// `parent` is the shim's parent when it started: if that is no longer the parent (it died before
+/// the signal was set, and the signal is only sent for a death after it), the shim is already
+/// orphaned and must not run.
+fn die_with_parent(parent: Option<rustix::process::Pid>) -> Result<()> {
+    rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL))
+        .map_err(|e| Error::internal(format!("bwrap: PR_SET_PDEATHSIG: {e}")))?;
+    if rustix::process::getppid() != parent {
+        return Err(Error::internal(
+            "bwrap: --die-with-parent: the parent process has already exited",
+        ));
+    }
+    Ok(())
+}
+
 /// `/usr/bin/bwrap` in the guest: parse, then have the host spawner start the sandbox and exit with its
 /// status.
 pub fn client(args: &[String]) -> Result<i32> {
+    let parent = rustix::process::getppid();
     let inherited = open_fds();
     let resolve = |p: &str| -> Option<String> {
         std::fs::canonicalize(p)
@@ -796,6 +816,11 @@ pub fn client(args: &[String]) -> Result<i32> {
     }
     if a.command.is_empty() {
         return Err(Error::invalid("bwrap: No program specified"));
+    }
+    if a.die_with_parent {
+        // Before anything that waits (`--block-fd`) or connects: from here on the shim never
+        // outlives its caller.
+        die_with_parent(parent)?;
     }
     if let Some(fd) = a.block_fd {
         // Wait for a byte or for the other end to close, as bubblewrap does.
@@ -902,6 +927,27 @@ mod tests {
 
     fn exists_except_missing(p: &str) -> Option<String> {
         (!p.contains("missing")).then(|| p.to_string())
+    }
+
+    #[test]
+    fn die_with_parent_is_recorded_and_absent_otherwise() {
+        let parse = |argv: &[&str]| {
+            parse(&s(argv), &mut Table(HashMap::new()), &exists_except_missing).unwrap()
+        };
+        assert!(parse(&["--die-with-parent", "--unshare-all", "true"]).die_with_parent);
+        assert!(!parse(&["--unshare-all", "--new-session", "true"]).die_with_parent);
+    }
+
+    #[test]
+    fn a_shim_whose_parent_already_went_does_not_run() {
+        // The parent it started with is not the parent it has now: it was reparented.
+        let not_ours =
+            rustix::process::Pid::from_raw(1).filter(|p| Some(*p) != rustix::process::getppid());
+        let other = not_ours.or_else(|| rustix::process::Pid::from_raw(2));
+        let e = die_with_parent(other).unwrap_err().to_string();
+        assert!(e.contains("already exited"), "{e}");
+        // Its own parent is fine.
+        die_with_parent(rustix::process::getppid()).unwrap();
     }
 
     #[test]

@@ -94,3 +94,68 @@ fn flatpak_style_arguments_and_the_callers_loader_variables() {
     );
     assert_eq!(std::fs::read_dir(&sandboxes).unwrap().count(), 0);
 }
+
+/// A spawner that answers nothing: it accepts the shim's request and tells the test, then reports
+/// whether the shim's connection closed within `wait` (the shim exiting, or dying, closes it).
+fn closes_within(caller: &str, wait: Duration, ops: &[&str]) -> bool {
+    use std::io::Read;
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixListener};
+    let droidc = env!("CARGO_BIN_EXE_droidc");
+    let d = tempfile::tempdir().unwrap();
+    let shim = d.path().join("bwrap");
+    std::os::unix::fs::symlink(droidc, &shim).unwrap();
+    let name = format!("droidc-bwrap-pdeathsig-{}-{caller}", std::process::id());
+    let listener =
+        UnixListener::bind_addr(&SocketAddr::from_abstract_name(&name).unwrap()).unwrap();
+    // The caller stays alive (`wait`) until the test kills it; the shim is its child.
+    let mut parent = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("\"$@\" & wait")
+        .arg("sh")
+        .arg(&shim)
+        .args(ops)
+        .args(["--ro-bind", "/", "/", "sleep", "300"])
+        .env("DROIDC_SPAWNER", &name)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let (mut stream, _) = listener.accept().unwrap();
+    // The request is one line (with descriptors attached, which a plain read drops).
+    let mut request = Vec::new();
+    let mut byte = [0u8; 1];
+    while !request.ends_with(b"\n") {
+        assert_eq!(stream.read(&mut byte).unwrap(), 1, "no request");
+        request.push(byte[0]);
+    }
+    // The shim is waiting for the sandbox. Kill its caller, as a crashing app would be.
+    parent.kill().unwrap();
+    parent.wait().unwrap();
+    stream.set_read_timeout(Some(wait)).unwrap();
+    let closed = matches!(stream.read(&mut byte), Ok(0));
+    drop(stream); // a shim that is still there goes now (the spawner closed the connection)
+    closed
+}
+
+/// `--die-with-parent` (#347): glycin starts every image loader under `bwrap --die-with-parent` and
+/// relies on it to clean up. The shim must die with its caller, so that the spawner (which kills the
+/// sandbox when the shim's connection closes) never leaves the sandbox behind.
+#[test]
+fn the_shim_dies_with_its_caller_under_die_with_parent() {
+    assert!(
+        closes_within("die", Duration::from_secs(10), &["--die-with-parent"]),
+        "the shim outlived its caller"
+    );
+}
+
+/// Without the flag bubblewrap leaves the sandbox running, and so does the shim: a control for the
+/// test above (it would also pass if the shim always died with its caller).
+#[test]
+fn the_shim_outlives_its_caller_without_die_with_parent() {
+    assert!(
+        !closes_within("keep", Duration::from_millis(1500), &["--unshare-all"]),
+        "the shim died with its caller without --die-with-parent"
+    );
+}
