@@ -840,7 +840,11 @@ some to the app), and the spawn-server starts a sibling proot:
 - The launcher's own flags are kept (`--kill-on-exit`, `--link2symlink`), `-0` only when the caller is
   (proot's) root, and descriptors are put back at their numbers. `--info-fd` gets the proot's pid,
   `--json-status-fd` the pid and the exit code, `--sync-fd` closes when the sandbox ends, and the
-  sandbox is killed when the shim goes. The staging directory is removed afterwards.
+  sandbox is killed when the shim goes (it kills the sandbox's process group when the shim's
+  connection closes). `--die-with-parent` makes the shim go with its caller: it sets
+  `PR_SET_PDEATHSIG(SIGKILL)` on itself before anything else and refuses to run if its parent is
+  already gone, as bubblewrap does for the sandbox (#347). The staging directory is removed
+  afterwards.
 - The command gets the caller's environment, as with bubblewrap, but proot does not: it runs on the
   host, and the host's linker would act on the guest's `LD_*` (ifshim and cgshim in `LD_PRELOAD`) and
   refuse to start it. proot starts with `PROOT_*` and the rest, and when the request has loader
