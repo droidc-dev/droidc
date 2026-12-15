@@ -847,7 +847,11 @@ some to the app), and the spawn-server starts a sibling proot:
 - The launcher's own flags are kept (`--kill-on-exit`, `--link2symlink`), `-0` only when the caller is
   (proot's) root, and descriptors are put back at their numbers. `--info-fd` gets the proot's pid,
   `--json-status-fd` the pid and the exit code, `--sync-fd` closes when the sandbox ends, and the
-  sandbox is killed when the shim goes. The staging directory is removed afterwards.
+  sandbox is killed when the shim goes (it kills the sandbox's process group when the shim's
+  connection closes). `--die-with-parent` makes the shim go with its caller: it sets
+  `PR_SET_PDEATHSIG(SIGKILL)` on itself before anything else and refuses to run if its parent is
+  already gone, as bubblewrap does for the sandbox (#347). The staging directory is removed
+  afterwards.
 - The command gets the caller's environment, as with bubblewrap, but proot does not: it runs on the
   host, and the host's linker would act on the guest's `LD_*` (ifshim and cgshim in `LD_PRELOAD`) and
   refuse to start it. proot starts with `PROOT_*` and the rest, and when the request has loader
@@ -858,8 +862,9 @@ some to the app), and the spawn-server starts a sibling proot:
   `/proc/PID/root` see the guest's root, not the sandbox's.
 
 `--session` also starts `droidc login1`, a stand-in for `systemd-logind` on the system bus (one session,
-one seat, always active; `TakeDevice` and power operations refused), and sets `XDG_SESSION_ID=1` and
-`XDG_SEAT=seat0`.
+one seat, always active; `TakeDevice` and power operations refused), and sets `XDG_SESSION_ID=1`,
+`XDG_SEAT=seat0` and `XDG_SESSION_CLASS=user` (the class login1 reports; units such as LocalSearch's
+are conditioned on it, as `pam_systemd` exports it into the user manager).
 
 The system bus also has `droidc polkit`, a stand-in for `polkitd` (`polkit.rs`): it authorizes the
 app's uid and root, which is every process in the guest, never asks for a password and keeps no

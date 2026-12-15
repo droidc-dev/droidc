@@ -22,9 +22,9 @@ use zbus::zvariant::{ObjectPath, OwnedFd, OwnedObjectPath};
 
 pub const NAME: &str = "org.freedesktop.login1";
 const MANAGER_PATH: &str = "/org/freedesktop/login1";
-const SEAT: &str = "seat0";
-const SESSION_ID: &str = "1";
-const SESSION_CLASS: &str = "user";
+pub(crate) const SEAT: &str = "seat0";
+pub(crate) const SESSION_ID: &str = "1";
+pub(crate) const SESSION_CLASS: &str = "user";
 const SESSION_TTY: &str = "";
 
 /// Who the single session belongs to.
