@@ -135,3 +135,133 @@ and `/usr/share/vulkan`, not only `/usr/local`.
   supervisor design.
 - How large does a Bluefin LTS arm64 deployment get after link2symlink conversion?
 - Would DroidDeck accept moving its staged files to binds, so both projects share one hardware bundle?
+
+## Addendum: running without proot (0.7.11 and later)
+
+Read at the [0.7.11](https://github.com/Droid-Deck/DroidDeck/tree/0.7.11) and
+[0.8.0085](https://github.com/Droid-Deck/DroidDeck/tree/0.8.0085) tags and their pull requests
+(2026-12-14), for #124. Section 3 above describes the proot launch, which is now the fallback.
+
+### What changed
+
+- [#2300](https://github.com/Droid-Deck/DroidDeck/pull/2300) added an opt-in **native userland**
+  (Performance > "Run without proot (experimental)").
+  [#3041](https://github.com/Droid-Deck/DroidDeck/pull/3041) made it the default in 0.7.11.
+- Sessions fall back to proot when the native guest isn't in the rootfs. Flatpak runtimes whose
+  glibc is older than 2.38 always use proot.
+- Steam, Proton and FEX games, the Plasma desktop, the Terminal, Flatpak sandboxes, store installers
+  and the root helpers all run without proot or ptrace.
+
+### Mechanism
+
+`tools/nativeguest/` is an `LD_PRELOAD` hook derived from the Apache-2.0
+[ssfuisu/cortex](https://github.com/ssfuisu/cortex) hook. It runs in-process, with no ptrace and no
+namespaces:
+
+- **Paths.** `DDNATV_BINDS` lists the mounts proot used to make (`/dev/shm`, fake `/proc` files, the
+  SD-card library, sysfs stand-ins). Guest paths are mapped into the rootfs, and the mapping is
+  reversed wherever the kernel reports a real path: `getcwd()`, `/proc/self/cwd`, fd links,
+  `realpath()`. Calls relative to a directory fd are remapped too. glibc functions that use
+  internal syscalls (`remove()`, `glob()`, `nftw()`) are wrapped separately.
+- **Loader.** Every program is started through the rootfs's own `ld.so`, so the kernel never resolves
+  the guest's interpreter path. On first use the app rewrites the image's absolute symlinks to
+  relative ones. It also adds absolute RUNPATH directories to `ld.so.conf.d`, because `ld.so`
+  opens those itself.
+- **Symlinks.** Links that cross a bind are resolved in guest terms before the kernel sees them, for
+  example Flatpak's `/run/user/0/wayland-0 -> ../../flatpak/wayland-0`. `..` stops at the guest root,
+  as under proot ([#2522](https://github.com/Droid-Deck/DroidDeck/pull/2522)).
+- **Identity.** The app uid reads as root everywhere: `getuid()`, passwd lookups,
+  `SO_PEERCRED`/`SCM_CREDENTIALS`. The pre-2.33 `__xstat` family reports owners the same way.
+  `uname()`/`gethostname()` return the session host name. `DDNATV_PRELOAD` replaces
+  `/etc/ld.so.preload`.
+- **Other emulation.** POSIX `shm_open`/`shm_unlink`, `/etc/services` lookups and the `res_init`
+  aliases.
+- **Special cases.** Static Go programs get their own syscall layer (`gosys/`). Wine starts without
+  its static preloader, because the preloader opens files with raw syscalls. `BwrapSpawner` starts
+  each Flatpak sandbox with the runtime's `ld.so` and the hook over the sandbox's mounts.
+
+### Android's app seccomp filter
+
+On stock Samsung Android 16 and 17, sessions died with SIGSYS (`GUEST_EXIT 159`) about 20 ms after
+start. glibc's `ld.so` calls `rseq` and `set_robust_list` before the hook's SIGSYS handler exists,
+and Android's app filter traps both.
+
+- **Call-site patching.** `ElfSeccompPatch`, ported from Cortex, rewrites the `svc` call sites for
+  `rseq`, `set_robust_list` and `clone3` in the rootfs `ld.so` and libc. The hook's SIGSYS handler
+  answers the calls the filter blocks.
+- **Spawn file actions.** `posix_spawn_file_actions_addclosefrom_np` becomes per-fd closes. glibc's
+  spawn child resets the SIGSYS handler before it would call `close_range`.
+- **Re-patching after upgrades.**
+  [#4030](https://github.com/Droid-Deck/DroidDeck/pull/4030): upgrading glibc inside a session
+  replaced the patched files, and the next exec died. Before every `execve` and `posix_spawn`, the
+  hook now compares the loader's and libc's identity (device, inode, size, mtime) with a record. If
+  either changed, it re-patches atomically, using raw syscalls only. The check costs a few `stat`s.
+- **Testing.** `tools/nativeguest/seccomp-sim.c` applies an Android-style filter, so development
+  devices without one reproduce stock behaviour.
+
+Selkie runs under the same kind of filter. On a Samsung SM-X730 the proot process reports
+`Seccomp: 2` with one filter.
+
+### Problems they hit
+
+- **Re-entrancy** ([#2560](https://github.com/Droid-Deck/DroidDeck/pull/2560)). Steam deadlocked
+  because the hook called a wrapped function (`mkdir`) by name while another preloaded library held
+  its own lock. Every wrapper layer needs per-thread re-entrancy guards.
+- **Wine drive links** ([#2522](https://github.com/Droid-Deck/DroidDeck/pull/2522)).
+  `dosdevices` links stored as rootfs paths, as relative paths, or escaping the root all have to be
+  resolved in guest terms.
+- **FEX under the native userland** ([#4066](https://github.com/Droid-Deck/DroidDeck/pull/4066),
+  [#3895](https://github.com/Droid-Deck/DroidDeck/pull/3895)). `/proc/<pid>/maps` must show guest
+  paths, or anti-cheat integrity checks fail. 32-bit Easy Anti-Cheat bootstrappers need handling on
+  kernels that refuse to reopen a memfd.
+
+### Measured gains
+
+From the 0.7.11 release notes, against proot:
+
+| Measure | Speed-up / result |
+| --- | --- |
+| Process launch | 4.2× faster |
+| `tar` | 3.6× |
+| Recursive listing | 2.6× |
+| `find` | 2.4× |
+| Python stat walk | 1.4× |
+| CPU-only hash | 1.1× |
+| Steam start | 8.7 s, against 11–14 s |
+| SD-card game cold start (average) | 26 s, against 104 s |
+
+In-game frame rates matched proot with DroidDeck's fast path (#2300: 47–52 fps either way). The gain
+is in syscall-heavy work, not GPU-bound frames.
+
+Published x86-64 measurements point the same way. ptrace interception costs about 31 µs per hooked
+syscall, SIGSYS-based interception about 1.2 µs, and binary rewriting about 41 ns
+([zpoline, USENIX ATC '23](https://www.usenix.org/system/files/atc23-yasukata.pdf);
+[lazypoline, DSN '24](https://adriaanjacobs.github.io/files/dsn24lazypoline.pdf)). Those rewriters
+are x86-only, so arm64 needs its own `svc` patching, which is what Cortex and DroidDeck do for
+selected call sites.
+
+### Implications for droidc
+
+1. **droidc could do the same for a bootc guest.** droidc already preloads shims everywhere
+   (`ifshim` and `usbshim` through `/etc/ld.so.preload`), generates `/etc` files and fakes identity.
+   A native mode extends that layer; it doesn't need a new one. Cortex is Apache-2.0 and can be built
+   on. DroidDeck's `tools/nativeguest/` changes are GPL-3.0 and should be reimplemented, not copied.
+2. **It addresses problems proot has today:**
+   - `openat2` resolve flags (Selkie#198), which block FEX (#115);
+   - a guest's own seccomp filter stacking on proot's syscall translation (Selkie#355: Firefox tabs
+     crash);
+   - `uname` (Selkie#351);
+   - Flatpak instance identity through `/proc/<pid>/root` (#344), which would need a
+     `BwrapSpawner`-style launch.
+3. **A bootc image is less controlled than DroidDeck's runtime.** Arbitrary packages, static
+   binaries, raw-syscall programs and glibc changes from `bootc upgrade` all have to keep working.
+   proot should stay as a fallback, chosen per image or per program, as DroidDeck does.
+4. **Unit and cgroup faking is needed in either mode.** rookery (#129) owning units, and a consistent
+   `/proc/self/cgroup`, are needed whatever the execution mechanism. An example is gnome-shell's own
+   unit lookup, which breaks Xwayland (#342).
+5. **Suggested first step:** a flag-gated prototype with four parts:
+   - the loader/libc call-site patcher;
+   - a SIGSYS handler for the calls Android's filter blocks;
+   - a `seccomp-sim`-style test harness;
+   - measurements against proot on a tablet: process launch, a `dnf` transaction, GNOME session
+     start.
