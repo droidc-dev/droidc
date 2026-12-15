@@ -1778,8 +1778,9 @@ fn announce_session_display(
                 }
                 drop(_active);
                 // The image activates its own AT-SPI services. Don't hold session teardown up
-                // while an optional service or bus answers.
-                crate::accessibility::enable(&dir);
+                // while an optional service or bus answers. A new desktop starts with the screen
+                // reader flags off; the host link turns them on again if Android's is running.
+                crate::accessibility::start(&dir, false);
                 return;
             }
             std::thread::sleep(Duration::from_millis(250));

@@ -179,6 +179,14 @@ the host already owns the process, so there is no peer to check and nothing to l
   the address again after a desktop restart. Send one request at a time. Discovery times out
   after three seconds and concurrent requests can be coalesced. Selkie's TalkBack adapter is a
   separate integration.
+- Send `{"kind":"screen-reader","enabled":true}` while an Android screen reader (TalkBack) is on, and
+  `enabled:false` when it stops; `enabled` is required and the guest sends no reply. The bus always
+  runs, but `org.a11y.Status`'s `IsEnabled` and `ScreenReaderEnabled` tell every toolkit that an
+  assistive technology is present (Qt apps show their screen reader mode, Chromium builds full
+  accessibility trees), so the guest holds both false unless the host has said `enabled:true`. A new
+  desktop session writes them false, and the guest writes the last state it was given again with each
+  `accessibility-bus` reply, so request the address after a desktop restart. This overwrites any
+  value left in the guest's settings, including by an earlier droidc that forced `IsEnabled` on.
 - Guest commands: the link listens on `/run/droidc-host-link.sock` (`DROIDC_HOST_LINK_SOCKET`) and passes
   one request line per connection to the host with an `id`; the host answers with `progress` lines and one
   `reply` carrying that `id`, which go back to that command. Only `adb-pair`, `adb-port`, `usb-list` and `usb-ask` are passed on.
