@@ -41,6 +41,12 @@
 //! commands also get a fixed `PATH` and none of the variables `sudo` drops, whatever the shim sent,
 //! so what the host approved is what runs.
 //!
+//! `sudo -n` / `--non-interactive` never prompts: the request says `"non_interactive":true`, and a
+//! server that would have to ask answers at once, without a question to the host, that "a password is
+//! required" (status 1, as real `sudo -n` does). A grant the host already made with `remember` still
+//! counts, so `sudo -n true` succeeds silently after it. Scripts use it to find out whether they can
+//! escalate without bothering the user.
+//!
 //! The server immediately acknowledges connections with an empty `Waiting`, and sends `Started`
 //! for both root commands and sandboxes. The client waits at most 15 seconds for its first reply
 //! (`DROIDC_SPAWNER_TIMEOUT_MS` overrides this), not for the user's answer. Terminal signals before
@@ -102,6 +108,9 @@ pub struct Request {
     /// The shim that asked (`sudo`, `su`, `pkexec`, `spawn`), shown to the host when it is asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
+    /// `sudo -n`: never wait for the host. A root command that is not already allowed fails at once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub non_interactive: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -268,6 +277,10 @@ impl Asker {
         const NOBODY: &str = "nobody is there to allow it (Selkie is not listening)";
         if self.remembered.load(Ordering::SeqCst) {
             return Ok(());
+        }
+        if req.non_interactive {
+            // `sudo -n`: no question, no waiting. Nothing is allowed yet, so say what sudo says.
+            return Err("a password is required".into());
         }
         if self.gone.load(Ordering::SeqCst) {
             return Err(NOBODY.into());
@@ -940,33 +953,88 @@ fn root_env_from(vars: impl Iterator<Item = (String, String)>) -> BTreeMap<Strin
     env
 }
 
+/// What the shim's own argv means.
+#[derive(Debug, PartialEq, Eq)]
+struct ShimArgs {
+    /// The root command to run (empty for `sudo -v`).
+    argv: Vec<String>,
+    /// `sudo -n` / `--non-interactive`: fail rather than wait for the host's approval.
+    non_interactive: bool,
+}
+
+/// `sudo`'s single-letter flags that take no value and are accepted here, so they may be combined
+/// (`-nE`).
+const SUDO_FLAGS: &str = "EHiklnv";
+/// `sudo`'s single-letter options that take a value, which may follow in the same word (`-uroot`).
+const SUDO_VALUE_FLAGS: &str = "pu";
+
+/// Splits a combined short-option word of `sudo` (`-nE`, `-nuroot`) into the words it stands for
+/// (`-n`, `-E`; `-n`, `-u`, `root`), as getopt does. `None` when `word` is not such a cluster; an
+/// unsupported letter is an error rather than being dropped.
+fn split_sudo_cluster(word: &str) -> Option<Result<Vec<String>>> {
+    let letters = word.strip_prefix('-')?;
+    if letters.starts_with('-') || letters.chars().count() < 2 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for (at, c) in letters.char_indices() {
+        if SUDO_FLAGS.contains(c) {
+            out.push(format!("-{c}"));
+        } else if SUDO_VALUE_FLAGS.contains(c) {
+            out.push(format!("-{c}"));
+            let value = &letters[at + c.len_utf8()..];
+            if !value.is_empty() {
+                out.push(value.to_string());
+            }
+            break;
+        } else {
+            return Some(Err(Error::invalid(format!(
+                "sudo: -{c} is not supported here"
+            ))));
+        }
+    }
+    Some(Ok(out))
+}
+
 /// What the shim's own argv means. `sudo`'s options are accepted where they make sense here and
 /// refused where they would quietly do something else.
-fn parse_shim(name: &str, args: &[String]) -> Result<Vec<String>> {
-    let mut rest = args.iter();
+fn parse_shim(name: &str, args: &[String]) -> Result<ShimArgs> {
+    let mut rest: std::collections::VecDeque<String> = args.iter().cloned().collect();
     let mut cmd: Vec<String> = Vec::new();
     let mut login = false;
-    while let Some(a) = rest.next() {
+    let mut non_interactive = false;
+    while let Some(a) = rest.pop_front() {
+        if name == "sudo" {
+            if let Some(words) = split_sudo_cluster(&a) {
+                for w in words?.into_iter().rev() {
+                    rest.push_front(w);
+                }
+                continue;
+            }
+        }
         match a.as_str() {
             "-" | "-l" | "--login" if name != "pkexec" => login = true,
             "-i" if name == "sudo" => login = true,
-            "-E" | "--preserve-env" | "-H" | "--set-home" | "-k" | "-n" | "--non-interactive"
-            | "-p" | "--" => {
+            "-n" | "--non-interactive" => {
+                // Only sudo has it; the other shims have always ignored it.
+                non_interactive |= name == "sudo";
+            }
+            "-E" | "--preserve-env" | "-H" | "--set-home" | "-k" | "-p" | "--" => {
                 if a == "-p" {
-                    rest.next();
+                    rest.pop_front();
                 }
                 if a == "--" {
-                    cmd.extend(rest.cloned());
+                    cmd.extend(rest.drain(..));
                     break;
                 }
             }
             "-c" if name == "su" => {
                 cmd = vec!["/bin/sh".into(), "-c".into()];
-                cmd.extend(rest.cloned());
+                cmd.extend(rest.drain(..));
                 break;
             }
             "-u" | "--user" => {
-                let who = rest.next().map(String::as_str).unwrap_or("");
+                let who = rest.pop_front().unwrap_or_default();
                 if who != "root" && who != "0" {
                     return Err(Error::invalid(format!(
                         "{name}: only root is available here, not {who:?}"
@@ -974,32 +1042,43 @@ fn parse_shim(name: &str, args: &[String]) -> Result<Vec<String>> {
                 }
             }
             "root" | "0" if name == "su" && cmd.is_empty() => {}
-            "-v" | "--validate" => return Ok(Vec::new()),
+            "-v" | "--validate" => {
+                return Ok(ShimArgs {
+                    argv: Vec::new(),
+                    non_interactive,
+                })
+            }
             a if a.starts_with('-') => {
                 return Err(Error::invalid(format!("{name}: {a} is not supported here")))
             }
             _ => {
-                cmd.push(a.clone());
-                cmd.extend(rest.cloned());
+                cmd.push(a);
+                cmd.extend(rest.drain(..));
                 break;
             }
         }
     }
-    if cmd.is_empty() {
+    let argv = if cmd.is_empty() {
         // Interactive root shell, as `sudo -i` and `su` give.
-        return Ok(vec!["/bin/bash".into(), "-l".into()]);
-    }
-    if login && !cmd.is_empty() {
-        let joined = cmd.join(" ");
-        return Ok(vec!["/bin/bash".into(), "-lc".into(), joined]);
-    }
-    Ok(cmd)
+        vec!["/bin/bash".into(), "-l".into()]
+    } else if login {
+        vec!["/bin/bash".into(), "-lc".into(), cmd.join(" ")]
+    } else {
+        cmd
+    };
+    Ok(ShimArgs {
+        argv,
+        non_interactive,
+    })
 }
 
 /// `droidc spawn -- cmd...`, and the `sudo`/`su`/`pkexec` shims (same binary, named by `argv[0]`):
 /// asks the host to run `cmd` as root in this container and exits with its status.
 pub fn client(name: &str, args: &[String]) -> Result<i32> {
-    let argv = parse_shim(name, args)?;
+    let ShimArgs {
+        argv,
+        non_interactive,
+    } = parse_shim(name, args)?;
     if argv.is_empty() {
         return Ok(0); // `sudo -v`
     }
@@ -1011,6 +1090,7 @@ pub fn client(name: &str, args: &[String]) -> Result<i32> {
         env: root_env(),
         sandbox: None,
         via: Some(name.into()),
+        non_interactive,
     };
     request(name, &req, &[], |_| {})
 }
@@ -1238,6 +1318,7 @@ mod tests {
             env: BTreeMap::from([("A".to_string(), "b".to_string())]),
             sandbox: None,
             via: None,
+            non_interactive: false,
         }
     }
 
@@ -1607,6 +1688,7 @@ mod tests {
                 name,
                 &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
             )
+            .map(|parsed| parsed.argv)
         };
         assert_eq!(
             p("sudo", &["dnf", "install", "-y", "git"]).unwrap(),
@@ -1628,6 +1710,66 @@ mod tests {
         assert_eq!(p("sudo", &["-E", "id"]).unwrap(), ["id"]);
         assert!(p("sudo", &["-u", "alice", "id"]).is_err());
         assert!(p("sudo", &["--askpass", "id"]).is_err());
+    }
+
+    #[test]
+    fn sudo_n_is_non_interactive_however_it_is_spelled() {
+        let p = |name: &str, args: &[&str]| {
+            parse_shim(
+                name,
+                &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            )
+        };
+        let ni = |name: &str, args: &[&str]| p(name, args).unwrap().non_interactive;
+        assert!(!ni("sudo", &["true"]));
+        assert!(ni("sudo", &["-n", "true"]));
+        assert!(ni("sudo", &["--non-interactive", "true"]));
+        assert!(ni("sudo", &["-E", "-n", "true"]));
+        // Combined short flags, as getopt reads them.
+        assert!(ni("sudo", &["-nE", "true"]));
+        assert!(ni("sudo", &["-En", "true"]));
+        assert!(ni("sudo", &["-nH", "-E", "true"]));
+        assert_eq!(p("sudo", &["-nE", "id"]).unwrap().argv, ["id"]);
+        assert_eq!(p("sudo", &["-nu", "root", "id"]).unwrap().argv, ["id"]);
+        assert_eq!(p("sudo", &["-nuroot", "id"]).unwrap().argv, ["id"]);
+        assert!(ni("sudo", &["-nuroot", "id"]));
+        assert!(p("sudo", &["-nu", "alice", "id"]).is_err());
+        assert!(p("sudo", &["-nS", "id"]).is_err());
+        assert_eq!(
+            p("sudo", &["-ni", "id"]).unwrap(),
+            ShimArgs {
+                argv: vec!["/bin/bash".into(), "-lc".into(), "id".into()],
+                non_interactive: true,
+            }
+        );
+        // `-n` that belongs to the command, or follows `--`, is not sudo's.
+        assert!(!ni("sudo", &["head", "-n", "1", "f"]));
+        assert!(!ni("sudo", &["--", "-n"]));
+        assert_eq!(p("sudo", &["--", "-n"]).unwrap().argv, ["-n"]);
+        assert!(!ni("sudo", &["id", "-nE"]));
+        // `sudo -nv` validates without running anything, as `-v` does.
+        assert_eq!(p("sudo", &["-nv"]).unwrap().argv, Vec::<String>::new());
+        // The other shims have no such option.
+        assert!(!ni("su", &["-n", "-c", "id"]));
+        assert!(!ni("pkexec", &["-n", "id"]));
+    }
+
+    #[test]
+    fn a_request_says_non_interactive_only_when_it_is() {
+        let mut r = req(&["true"]);
+        assert!(!serde_json::to_string(&r)
+            .unwrap()
+            .contains("non_interactive"));
+        let old: Request = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert!(!old.non_interactive);
+        r.non_interactive = true;
+        let line = serde_json::to_string(&r).unwrap();
+        assert!(line.contains(r#""non_interactive":true"#));
+        assert!(
+            serde_json::from_str::<Request>(&line)
+                .unwrap()
+                .non_interactive
+        );
     }
 
     #[test]
@@ -1731,6 +1873,7 @@ mod tests {
             ]),
             sandbox: None,
             via: None,
+            non_interactive: false,
         };
         let line = serde_json::to_string(&r).unwrap();
         let null = std::fs::File::open("/dev/null").unwrap();
@@ -1810,6 +1953,7 @@ mod tests {
             env: BTreeMap::new(),
             sandbox: None,
             via: None,
+            non_interactive: false,
         };
         let null = std::fs::File::open("/dev/null").unwrap();
         send_fds(
@@ -1884,7 +2028,7 @@ mod tests {
             panic!("the server never bound its socket");
         };
         // Sends a sudo request that prints its PATH and LD_PRELOAD; returns the stream and its output.
-        let send = || -> (UnixStream, tempfile::NamedTempFile) {
+        let send_with = |non_interactive: bool| -> (UnixStream, tempfile::NamedTempFile) {
             let stream = connect();
             let out = tempfile::NamedTempFile::new().unwrap();
             let r = Request {
@@ -1900,6 +2044,7 @@ mod tests {
                 ]),
                 sandbox: None,
                 via: Some("sudo".into()),
+                non_interactive,
             };
             let null = std::fs::File::open("/dev/null").unwrap();
             send_fds(
@@ -1910,6 +2055,7 @@ mod tests {
             .unwrap();
             (stream, out)
         };
+        let send = || send_with(false);
         let reply_of = response;
         let output = |f: &tempfile::NamedTempFile| std::fs::read_to_string(f.path()).unwrap();
         let mut answer = |line: String| writeln!(answers, "{line}").unwrap();
@@ -1943,6 +2089,12 @@ mod tests {
         assert_eq!(next_question(&mut questions)["settled"]["by"], "host");
         assert_eq!(output(&o2), "");
 
+        // `sudo -n` with nothing allowed: refused at once, with no question to the host (the next
+        // question below is still number 3) and nothing run.
+        let (sn, on) = send_with(true);
+        assert_eq!(reply_of(&sn)["refused"], "a password is required");
+        assert_eq!(output(&on), "");
+
         // Ctrl-C while it waits: the question is withdrawn.
         let (s3, _o3) = send();
         assert!(reply_of(&s3)["waiting"].is_string());
@@ -1971,9 +2123,17 @@ mod tests {
         assert_eq!(finished(&s6)["status"], 5);
         assert!(output(&o6).starts_with("ran "));
 
-        // Forgotten: it asks again.
+        // `sudo -n` under a remembered grant runs, silently.
+        let (s6n, o6n) = send_with(true);
+        assert_eq!(finished(&s6n)["status"], 5);
+        assert!(output(&o6n).starts_with("ran "));
+
+        // Forgotten: it asks again, and `sudo -n` fails again without asking.
         answer(r#"{"forget":true}"#.into());
         std::thread::sleep(std::time::Duration::from_millis(100));
+        let (s6f, o6f) = send_with(true);
+        assert_eq!(reply_of(&s6f)["refused"], "a password is required");
+        assert_eq!(output(&o6f), "");
         let (s7, _o7) = send();
         assert!(reply_of(&s7)["waiting"].is_string());
         assert_eq!(next_question(&mut questions)["ask"]["id"], 6);
@@ -2214,6 +2374,7 @@ mod tests {
                 root: false,
             }),
             via: None,
+            non_interactive: false,
         };
         let out = tempfile::NamedTempFile::new().unwrap();
         let extra = tempfile::NamedTempFile::new().unwrap();
