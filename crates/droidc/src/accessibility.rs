@@ -1,4 +1,10 @@
-//! Start the guest image's accessibility bus using standard D-Bus activation.
+//! Start the guest image's accessibility bus using standard D-Bus activation, and keep the
+//! screen-reader flags on `org.a11y.Status` in step with whether Android has a screen reader on.
+//!
+//! The bus itself always runs (it is cheap, and the host needs it the moment TalkBack starts).
+//! `IsEnabled` and `ScreenReaderEnabled`, however, tell every toolkit that an assistive technology
+//! is present, so Qt apps show their "screen reader mode" and Chromium builds full accessibility
+//! trees. They are true only while the host says a screen reader is on.
 
 use std::future::{poll_fn, Future};
 use std::os::unix::fs::FileTypeExt;
@@ -11,6 +17,7 @@ use zbus::{connection::Builder, Address, Connection, Proxy};
 
 const BUS: &str = "org.a11y.Bus";
 const PATH: &str = "/org/a11y/bus";
+const STATUS: &str = "org.a11y.Status";
 const REGISTRY: &str = "org.a11y.atspi.Registry";
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -44,11 +51,14 @@ async fn connect(address: Address) -> Option<Connection> {
 
 /// D-Bus activates the image's launcher on the session bus. GetAddress starts its dedicated bus,
 /// and calling its registry activates the image's registry daemon there. The user services own both.
-pub(crate) fn enable(runtime: &Path) -> Option<String> {
+/// Then `org.a11y.Status`'s `IsEnabled` and `ScreenReaderEnabled` are set to `screen_reader`: true
+/// only while Android has a screen reader on. Writing false also clears what an earlier droidc, or
+/// a TalkBack session that ended without the host saying so, left in the guest's settings.
+pub(crate) fn start(runtime: &Path, screen_reader: bool) -> Option<String> {
     // A socket may accept a connection and never finish the D-Bus authentication handshake.
     // Apply one deadline to both handshakes and the requests that follow.
     let mut deadline = pin!(async_io::Timer::after(DISCOVERY_TIMEOUT));
-    let mut activation = pin!(activate(runtime));
+    let mut activation = pin!(activate(runtime, screen_reader));
     async_io::block_on(poll_fn(|cx| {
         if deadline.as_mut().poll(cx).is_ready() {
             return Poll::Ready(None);
@@ -57,7 +67,7 @@ pub(crate) fn enable(runtime: &Path) -> Option<String> {
     }))
 }
 
-async fn activate(runtime: &Path) -> Option<String> {
+async fn activate(runtime: &Path, screen_reader: bool) -> Option<String> {
     let session = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok()?;
     let session = connect(scoped_address(&session, runtime)?).await?;
     let bus = Proxy::new(&session, BUS, PATH, BUS).await.ok()?;
@@ -74,22 +84,23 @@ async fn activate(runtime: &Path) -> Option<String> {
         )
         .await
         .ok()?;
-    Proxy::new(&session, BUS, PATH, "org.a11y.Status")
-        .await
-        .ok()?
-        .set_property("IsEnabled", true)
+    let status = Proxy::new(&session, BUS, PATH, STATUS).await.ok()?;
+    status.set_property("IsEnabled", screen_reader).await.ok()?;
+    status
+        .set_property("ScreenReaderEnabled", screen_reader)
         .await
         .ok()?;
     Some(address.to_string())
 }
 
 /// Host links also run for terminals, and survive desktop restarts. A request only reports a bus
-/// while the same graphical session is still live.
-pub(crate) fn desktop_address() -> Option<String> {
+/// while the same graphical session is still live. `screen_reader` is what the host last said about
+/// Android's screen reader, written to the status flags (see [`start`]).
+pub(crate) fn desktop_address(screen_reader: bool) -> Option<String> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|s| !s.is_empty())?;
     let runtime = Path::new(&runtime);
     let session = crate::session_env::live_session(runtime)?;
-    let address = enable(runtime)?;
+    let address = start(runtime, screen_reader)?;
     (crate::session_env::live_session(runtime).as_ref() == Some(&session)).then_some(address)
 }
 

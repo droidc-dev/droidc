@@ -156,6 +156,20 @@ pub enum HostMsg {
     Storage(crate::storage::Storage),
     /// Obtain the current desktop's AT-SPI address on demand.
     AccessibilityBus,
+    /// Whether an Android screen reader (TalkBack) is on. The guest's AT-SPI status flags follow it
+    /// (see [`crate::accessibility`]); they are off until the host says `enabled: true`.
+    ScreenReader {
+        enabled: bool,
+    },
+}
+
+/// What a `host-link` thread asks the AT-SPI worker for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum AccessibilityRequest {
+    /// Reply with the live desktop's AT-SPI bus address.
+    Address,
+    /// Android's screen reader is on or off: remember it and write it to the status flags.
+    ScreenReader(bool),
 }
 
 /// One line to the host.
@@ -577,7 +591,7 @@ pub struct Link {
     pub chooser: Option<Arc<crate::file_chooser::Chooser>>,
     /// Where the guest's user dirs and bookmarks are, for `storage` lines; none without a home.
     pub storage: Option<crate::storage::Files>,
-    accessibility_requests: Option<Box<dyn Fn() + Send + Sync>>,
+    accessibility_requests: Option<Box<dyn Fn(AccessibilityRequest) + Send + Sync>>,
 }
 
 impl Link {
@@ -695,7 +709,12 @@ impl Link {
             Ok(HostMsg::Storage(st)) => self.storage(&st),
             Ok(HostMsg::AccessibilityBus) => {
                 if let Some(request) = &self.accessibility_requests {
-                    request();
+                    request(AccessibilityRequest::Address);
+                }
+            }
+            Ok(HostMsg::ScreenReader { enabled }) => {
+                if let Some(request) = &self.accessibility_requests {
+                    request(AccessibilityRequest::ScreenReader(enabled));
                 }
             }
             Err(e) => eprintln!("host-link: warn: skipped a line from the host: {e}"),
@@ -879,30 +898,73 @@ fn start_documents(
 pub type SendLine = Arc<dyn Fn(&GuestMsg) -> Result<()> + Send + Sync>;
 
 /// A separate worker for AT-SPI discovery keeps the stdin loop available for other host messages.
-fn accessibility_requests(send: SendLine) -> impl Fn() + Send + Sync {
-    use std::sync::mpsc::{sync_channel, TrySendError};
+fn accessibility_requests(send: SendLine) -> impl Fn(AccessibilityRequest) + Send + Sync {
+    use std::sync::Condvar;
 
-    let (request, pending) = sync_channel(1);
+    /// What the worker owes the host. Address requests coalesce into one flag, and the screen
+    /// reader keeps only its latest value, so a burst of lines never queues up.
+    #[derive(Default)]
+    struct Wanted {
+        address: bool,
+        /// Set when the screen reader changed since the worker last wrote it.
+        changed: bool,
+        /// The latest state the host sent. Written again with every address request, because a
+        /// restarted desktop starts with the flags off.
+        screen_reader: bool,
+        /// The worker could not start; answer requests directly.
+        gone: bool,
+    }
+
+    let shared = Arc::new((Mutex::new(Wanted::default()), Condvar::new()));
     let reply = move |address| {
         if let Err(e) = send(&GuestMsg::AccessibilityBus { address }) {
             eprintln!("host-link: warn: accessibility: {e}");
         }
     };
     let worker_reply = reply.clone();
+    let worker_shared = shared.clone();
     if let Err(e) = std::thread::Builder::new()
         .name("host-link-at-spi".into())
         .spawn(move || {
-            while pending.recv().is_ok() {
-                worker_reply(crate::accessibility::desktop_address());
+            let (state, wake) = &*worker_shared;
+            loop {
+                let (address, screen_reader) = {
+                    let mut wanted = state.lock().unwrap_or_else(|e| e.into_inner());
+                    while !wanted.address && !wanted.changed {
+                        wanted = wake.wait(wanted).unwrap_or_else(|e| e.into_inner());
+                    }
+                    let take = (wanted.address, wanted.screen_reader);
+                    wanted.address = false;
+                    wanted.changed = false;
+                    take
+                };
+                let found = crate::accessibility::desktop_address(screen_reader);
+                if address {
+                    worker_reply(found);
+                }
             }
         })
     {
         eprintln!("host-link: warn: accessibility worker: {e}");
+        shared.0.lock().unwrap_or_else(|e| e.into_inner()).gone = true;
     }
     // One pending request is sufficient to refresh the address when a query is already running.
-    move || match request.try_send(()) {
-        Ok(()) | Err(TrySendError::Full(())) => (),
-        Err(TrySendError::Disconnected(())) => reply(None),
+    move |request| {
+        let (state, wake) = &*shared;
+        let mut wanted = state.lock().unwrap_or_else(|e| e.into_inner());
+        match request {
+            AccessibilityRequest::Address if wanted.gone => {
+                drop(wanted);
+                reply(None);
+                return;
+            }
+            AccessibilityRequest::Address => wanted.address = true,
+            AccessibilityRequest::ScreenReader(on) => {
+                wanted.screen_reader = on;
+                wanted.changed = true;
+            }
+        }
+        wake.notify_one();
     }
 }
 
@@ -1270,6 +1332,31 @@ mod tests {
         for want in ["notify-progress", "notify-tags", "notify-closed-reason"] {
             assert!(caps.contains(&want), "{want}");
         }
+    }
+
+    #[test]
+    fn screen_reader_state_reaches_the_accessibility_worker() {
+        let m: HostMsg =
+            serde_json::from_str(r#"{"kind":"screen-reader","enabled":true,"x":1}"#).unwrap();
+        assert_eq!(m, HostMsg::ScreenReader { enabled: true });
+        // The state is required: a line without it must not read as "off" or "on".
+        assert!(serde_json::from_str::<HostMsg>(r#"{"kind":"screen-reader"}"#).is_err());
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut link = Link::new(Settings::new("true"));
+        let log = seen.clone();
+        link.accessibility_requests = Some(Box::new(move |r| log.lock().unwrap().push(r)));
+        link.handle_line(r#"{"kind":"screen-reader","enabled":true}"#);
+        link.handle_line(r#"{"kind":"accessibility-bus"}"#);
+        link.handle_line(r#"{"kind":"screen-reader","enabled":false}"#);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                AccessibilityRequest::ScreenReader(true),
+                AccessibilityRequest::Address,
+                AccessibilityRequest::ScreenReader(false),
+            ]
+        );
     }
 
     #[test]

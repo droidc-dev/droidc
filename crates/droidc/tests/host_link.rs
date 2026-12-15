@@ -293,7 +293,7 @@ fn accessibility_address_is_requested_for_a_live_desktop() {
         }
     }
 
-    struct AccessibilityStatus(Arc<AtomicBool>);
+    struct AccessibilityStatus(Arc<AtomicBool>, Arc<AtomicBool>);
 
     #[zbus::interface(name = "org.a11y.Status")]
     impl AccessibilityStatus {
@@ -305,6 +305,16 @@ fn accessibility_address_is_requested_for_a_live_desktop() {
         #[zbus(property)]
         fn set_is_enabled(&self, enabled: bool) {
             self.0.store(enabled, Ordering::Relaxed);
+        }
+
+        #[zbus(property)]
+        fn screen_reader_enabled(&self) -> bool {
+            self.1.load(Ordering::Relaxed)
+        }
+
+        #[zbus(property)]
+        fn set_screen_reader_enabled(&self, enabled: bool) {
+            self.1.store(enabled, Ordering::Relaxed);
         }
     }
 
@@ -331,7 +341,15 @@ fn accessibility_address_is_requested_for_a_live_desktop() {
         .unwrap()
         .build()
         .unwrap();
-    let enabled = Arc::new(AtomicBool::new(false));
+    // Both flags start on, as an earlier droidc or a finished TalkBack session left them.
+    let enabled = Arc::new(AtomicBool::new(true));
+    let reader = Arc::new(AtomicBool::new(true));
+    let flags = || {
+        (
+            enabled.load(Ordering::Relaxed),
+            reader.load(Ordering::Relaxed),
+        )
+    };
     let address = Arc::new(Mutex::new(Some(atspi.address.clone())));
     let _launcher = Builder::address(session.address.as_str())
         .unwrap()
@@ -339,7 +357,10 @@ fn accessibility_address_is_requested_for_a_live_desktop() {
         .unwrap()
         .serve_at("/org/a11y/bus", AccessibilityBus(address.clone()))
         .unwrap()
-        .serve_at("/org/a11y/bus", AccessibilityStatus(enabled.clone()))
+        .serve_at(
+            "/org/a11y/bus",
+            AccessibilityStatus(enabled.clone(), reader.clone()),
+        )
         .unwrap()
         .build()
         .unwrap();
@@ -364,13 +385,15 @@ fn accessibility_address_is_requested_for_a_live_desktop() {
     let mut out = BufReader::new(link.stdout.take().unwrap());
     assert_eq!(next_json(&mut out)["kind"], "ready");
     let mut to_link = link.stdin.take().unwrap();
-    let mut query = || {
-        writeln!(to_link, r#"{{"kind":"accessibility-bus"}}"#).unwrap();
-        next_of(&mut out, "accessibility-bus")
-    };
+    macro_rules! query {
+        () => {{
+            writeln!(to_link, r#"{{"kind":"accessibility-bus"}}"#).unwrap();
+            next_of(&mut out, "accessibility-bus")
+        }};
+    }
 
-    assert!(query()["address"].is_null());
-    assert!(!enabled.load(Ordering::Relaxed));
+    assert!(query!()["address"].is_null());
+    assert_eq!(flags(), (true, true), "no desktop, so nothing is written");
 
     let wayland = UnixListener::bind(dir.path().join("wayland-1")).unwrap();
     droidc::session_env::write(
@@ -379,16 +402,39 @@ fn accessibility_address_is_requested_for_a_live_desktop() {
         &[("WAYLAND_DISPLAY", "wayland-1".to_owned())],
     )
     .unwrap();
-    assert_eq!(query()["address"], atspi.address);
-    assert!(enabled.load(Ordering::Relaxed));
+    // Finding the bus must not turn the screen reader flags on; with the host saying nothing they
+    // are cleared, so apps don't think an assistive technology runs.
+    assert_eq!(query!()["address"], atspi.address);
+    assert_eq!(flags(), (false, false));
+
+    // TalkBack starts: both flags go on, with no reply line for a state change.
+    let wait_for = |want: (bool, bool)| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while flags() != want && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(flags(), want);
+    };
+    writeln!(to_link, r#"{{"kind":"screen-reader","enabled":true}}"#).unwrap();
+    wait_for((true, true));
+    // A desktop restart resets the flags; the next address request writes the host's state again.
+    enabled.store(false, Ordering::Relaxed);
+    reader.store(false, Ordering::Relaxed);
+    assert_eq!(query!()["address"], atspi.address);
+    assert_eq!(flags(), (true, true));
+    // TalkBack stops: both go off again.
+    writeln!(to_link, r#"{{"kind":"screen-reader","enabled":false}}"#).unwrap();
+    wait_for((false, false));
+    assert_eq!(query!()["address"], atspi.address);
+    assert_eq!(flags(), (false, false));
 
     *address.lock().unwrap() = None;
-    assert!(query()["address"].is_null());
+    assert!(query!()["address"].is_null());
     *address.lock().unwrap() = Some(atspi.address.clone());
 
     // The host link survives the desktop stopping and must stop advertising its address.
     drop(wayland);
-    assert!(query()["address"].is_null());
+    assert!(query!()["address"].is_null());
 
     // A new desktop answers, but its accessibility socket leaves D-Bus authentication hanging.
     std::fs::remove_file(dir.path().join("wayland-1")).unwrap();
