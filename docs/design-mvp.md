@@ -338,6 +338,13 @@ permit the app uid to enumerate `/data/fonts/files`, so droidc cannot discover u
 Selkie must provide the variable on each host `shell-spec` invocation; it is not passed to the guest.
 Restart guest processes to pick up a newly selected file.
 
+Flatpak apps do not get the bridge. A sandbox has no `/run/droidc`, and fontconfig given a
+`FONTCONFIG_FILE` it cannot read loads no configuration at all, not even the runtime's own
+`/etc/fonts`, so the `bwrap` shim drops an inherited `FONTCONFIG_FILE` that names a generated
+`/run/droidc/fontconfig-<id>/` path unless the sandbox binds it (a `--setenv` from Flatpak is kept).
+The app then reads its runtime's fontconfig. Android's fonts and the updated emoji font are not
+available to it: Flatpak does not expose paths under `/run`.
+
 Proot has no read-only bind option; this bridge relies on Android's system-font mount and the
 extra file's host permissions to prevent writes by the app uid. It is not enabled for real-root
 invocations or `--launcher chroot`, where those permissions are insufficient. Android permissions

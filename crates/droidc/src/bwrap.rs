@@ -775,6 +775,49 @@ fn write_fd(fd: i32, text: &str) {
     let _ = f.write_all(text.as_bytes());
 }
 
+/// The environment of the sandbox's command: what the caller has (unless `--clearenv`), then
+/// `--setenv` and `--unsetenv` in order.
+///
+/// One inherited variable is dropped: the `FONTCONFIG_FILE` droidc exports for the session points
+/// into `/run/droidc`, which a sandbox does not have unless it binds it, and a fontconfig given a
+/// file that is not there loads no configuration at all, not even the runtime's own (#332). Without
+/// it the app reads the `/etc/fonts` of its runtime. A value the caller sets with `--setenv`, or
+/// that names a path the sandbox does bind, is the caller's choice and stays.
+fn sandbox_env(
+    inherited: impl IntoIterator<Item = (String, String)>,
+    a: &Args,
+) -> BTreeMap<String, String> {
+    let mut env: BTreeMap<String, String> = if a.clearenv {
+        BTreeMap::new()
+    } else {
+        inherited
+            .into_iter()
+            .filter(|(k, _)| k != crate::spawn::SOCKET_ENV)
+            .collect()
+    };
+    if env
+        .get("FONTCONFIG_FILE")
+        .is_some_and(|v| crate::fonts::is_session_config(v) && !binds_path(&a.ops, v))
+    {
+        env.remove("FONTCONFIG_FILE");
+    }
+    for (k, v) in &a.env {
+        match v {
+            Some(v) => env.insert(k.clone(), v.clone()),
+            None => env.remove(k),
+        };
+    }
+    env
+}
+
+/// Whether a bind puts `path`, or a directory above it, into the sandbox.
+fn binds_path(ops: &[Op], path: &str) -> bool {
+    ops.iter().any(|op| match op {
+        Op::Bind { dest, .. } => Path::new(path).starts_with(dest),
+        _ => false,
+    })
+}
+
 /// `/usr/bin/bwrap` in the guest: parse, then have the host spawner start the sandbox and exit with its
 /// status.
 pub fn client(args: &[String]) -> Result<i32> {
@@ -804,19 +847,7 @@ pub fn client(args: &[String]) -> Result<i32> {
         let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
         let _ = f.read(&mut [0u8; 1]);
     }
-    let mut env: BTreeMap<String, String> = if a.clearenv {
-        BTreeMap::new()
-    } else {
-        std::env::vars()
-            .filter(|(k, _)| k != crate::spawn::SOCKET_ENV)
-            .collect()
-    };
-    for (k, v) in &a.env {
-        match v {
-            Some(v) => env.insert(k.clone(), v.clone()),
-            None => env.remove(k),
-        };
-    }
+    let env = sandbox_env(std::env::vars(), &a);
     let own: Vec<i32> = a
         .consumed_fds
         .iter()
@@ -1105,6 +1136,103 @@ mod tests {
         .unwrap();
         assert!(a.clearenv);
         assert_eq!(a.command, s(&["sh", "--tmpfs", "/x"]));
+    }
+
+    const SESSION_FONTS: &str = "/run/droidc/fontconfig-91a07cee/fonts.conf";
+
+    fn vars(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// The session's `FONTCONFIG_FILE` names a path a Flatpak sandbox does not have, so the app
+    /// would load no fontconfig at all (#332): it must not be inherited.
+    #[test]
+    fn the_sessions_fontconfig_file_is_not_inherited() {
+        let a = Args::default();
+        let env = sandbox_env(
+            vars(&[("FONTCONFIG_FILE", SESSION_FONTS), ("HOME", "/root")]),
+            &a,
+        );
+        assert!(!env.contains_key("FONTCONFIG_FILE"));
+        // The rest of the environment is untouched.
+        assert_eq!(env["HOME"], "/root");
+    }
+
+    #[test]
+    fn other_fontconfig_files_and_explicit_values_stay() {
+        let a = Args::default();
+        let env = sandbox_env(vars(&[("FONTCONFIG_FILE", "/etc/fonts/mine.conf")]), &a);
+        assert_eq!(env["FONTCONFIG_FILE"], "/etc/fonts/mine.conf");
+        // `--setenv` is the caller's own choice, whatever the value.
+        let a = Args {
+            env: vec![("FONTCONFIG_FILE".into(), Some(SESSION_FONTS.into()))],
+            ..Args::default()
+        };
+        let env = sandbox_env(vars(&[("FONTCONFIG_FILE", SESSION_FONTS)]), &a);
+        assert_eq!(env["FONTCONFIG_FILE"], SESSION_FONTS);
+    }
+
+    /// A sandbox that does bind the path (the directory, or `/run/droidc` or `/` above it) gets the
+    /// variable; a bind of a sibling, or one that only shares a name prefix, does not count.
+    #[test]
+    fn a_sandbox_that_binds_the_config_keeps_it() {
+        let bind = |dest: &str| Op::Bind {
+            src: "/x".into(),
+            dest: dest.into(),
+        };
+        let env_with = |dest: &str| {
+            let a = Args {
+                ops: vec![bind(dest)],
+                ..Args::default()
+            };
+            sandbox_env(vars(&[("FONTCONFIG_FILE", SESSION_FONTS)]), &a)
+        };
+        for dest in [
+            "/",
+            "/run",
+            "/run/droidc",
+            "/run/droidc/fontconfig-91a07cee",
+            SESSION_FONTS,
+        ] {
+            assert_eq!(env_with(dest)["FONTCONFIG_FILE"], SESSION_FONTS, "{dest}");
+        }
+        for dest in [
+            "/run/droidc/android-fonts",
+            "/run/droidc/fontconfig-91a07ce",
+            "/usr",
+        ] {
+            assert!(!env_with(dest).contains_key("FONTCONFIG_FILE"), "{dest}");
+        }
+        // Only a bind puts a path in the sandbox: a directory of its own does not.
+        let a = Args {
+            ops: vec![Op::Dir {
+                dest: "/run/droidc".into(),
+            }],
+            ..Args::default()
+        };
+        let env = sandbox_env(vars(&[("FONTCONFIG_FILE", SESSION_FONTS)]), &a);
+        assert!(!env.contains_key("FONTCONFIG_FILE"));
+    }
+
+    #[test]
+    fn clearenv_and_unsetenv_still_apply() {
+        let a = Args {
+            clearenv: true,
+            ..Args::default()
+        };
+        assert!(sandbox_env(vars(&[("HOME", "/root")]), &a).is_empty());
+        let a = Args {
+            env: vec![("HOME".into(), None), ("A".into(), Some("b".into()))],
+            ..Args::default()
+        };
+        let env = sandbox_env(
+            vars(&[("HOME", "/root"), (crate::spawn::SOCKET_ENV, "/s")]),
+            &a,
+        );
+        assert_eq!(env, BTreeMap::from([("A".to_string(), "b".to_string())]));
     }
 
     fn launcher(rootfs: &Path, extra: &Path) -> Launcher {
