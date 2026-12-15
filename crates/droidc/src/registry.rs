@@ -268,23 +268,29 @@ mod tokio_cell {
 
 impl reqwest::dns::Resolve for HickoryDns {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        use hickory_resolver::config::{NameServerConfigGroup, ResolverConfig};
-        use hickory_resolver::name_server::TokioConnectionProvider;
+        use hickory_resolver::config::{NameServerConfig, ResolverConfig};
+        use hickory_resolver::net::runtime::TokioRuntimeProvider;
         use hickory_resolver::TokioResolver;
-        let servers = self.servers.clone();
         // The resolver is created on first use, inside reqwest's runtime.
-        let resolver = self
-            .resolver
-            .0
-            .get_or_init(|| {
-                let cfg = ResolverConfig::from_parts(
-                    None,
-                    vec![],
-                    NameServerConfigGroup::from_ips_clear(&servers, 53, true),
+        let resolver = match self.resolver.0.get() {
+            Some(r) => r.clone(),
+            None => {
+                // Plain DNS over UDP and TCP on port 53, trusting NXDOMAIN.
+                let cfg = ResolverConfig::from_name_servers(
+                    self.servers
+                        .iter()
+                        .map(|&ip| NameServerConfig::udp_and_tcp(ip))
+                        .collect(),
                 );
-                TokioResolver::builder_with_config(cfg, TokioConnectionProvider::default()).build()
-            })
-            .clone();
+                match TokioResolver::builder_with_config(cfg, TokioRuntimeProvider::default())
+                    .build()
+                {
+                    // A racing first lookup may have set it already; either copy works.
+                    Ok(r) => self.resolver.0.get_or_init(|| r).clone(),
+                    Err(e) => return Box::pin(async move { Err(e.into()) }),
+                }
+            }
+        };
         Box::pin(async move {
             let lookup = resolver.lookup_ip(name.as_str()).await?;
             let addrs: Vec<std::net::SocketAddr> = lookup
