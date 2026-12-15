@@ -883,6 +883,7 @@ pub fn client(args: &[String]) -> Result<i32> {
         env,
         sandbox: Some(sandbox),
         via: None,
+        non_interactive: false,
     };
     let (info_fd, json_fd) = (a.info_fd, a.json_status_fd);
     let status = crate::spawn::request("bwrap", &req, &fds, |pid| {
