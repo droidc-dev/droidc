@@ -851,8 +851,9 @@ some to the app), and the spawn-server starts a sibling proot:
   `/proc/PID/root` see the guest's root, not the sandbox's.
 
 `--session` also starts `droidc login1`, a stand-in for `systemd-logind` on the system bus (one session,
-one seat, always active; `TakeDevice` and power operations refused), and sets `XDG_SESSION_ID=1` and
-`XDG_SEAT=seat0`.
+one seat, always active; `TakeDevice` and power operations refused), and sets `XDG_SESSION_ID=1`,
+`XDG_SEAT=seat0` and `XDG_SESSION_CLASS=user` (the class login1 reports; units such as LocalSearch's
+are conditioned on it, as `pam_systemd` exports it into the user manager).
 
 The system bus also has `droidc polkit`, a stand-in for `polkitd` (`polkit.rs`): it authorizes the
 app's uid and root, which is every process in the guest, never asks for a password and keeps no

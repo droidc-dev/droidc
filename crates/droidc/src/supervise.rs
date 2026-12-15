@@ -853,6 +853,15 @@ fn mask_units(runtime: &std::path::Path, units: &[String]) -> usize {
         .count()
 }
 
+/// Exports the one session the login1 stand-in serves, as `pam_systemd` does for a login: its id, its
+/// seat and its class. Every child inherits them, the user manager and the units it starts among them;
+/// units such as LocalSearch's are conditioned on `XDG_SESSION_CLASS=user` (#339).
+fn export_login_session() {
+    std::env::set_var("XDG_SESSION_ID", crate::login1::SESSION_ID);
+    std::env::set_var("XDG_SEAT", crate::login1::SEAT);
+    std::env::set_var("XDG_SESSION_CLASS", crate::login1::SESSION_CLASS);
+}
+
 /// Start the user manager with the shim preloaded; its units start the bus and the session. The
 /// host display stays out of its environment, like the buses (see `start_dbus`).
 fn start_systemd_user(
@@ -1212,8 +1221,7 @@ pub(crate) fn start_user_services(
     )?;
     // Before the buses start: activated services inherit the bus's environment.
     if spec.is_some() || shim.is_some() {
-        std::env::set_var("XDG_SESSION_ID", "1");
-        std::env::set_var("XDG_SEAT", "seat0");
+        export_login_session();
     }
     // Ours alone: an inherited address would be another bus, and the keeper is the bus's owner.
     std::env::remove_var("DBUS_SESSION_BUS_ADDRESS");
@@ -1447,8 +1455,7 @@ pub fn supervise_with(cmd: &[String], opts: &Opts) -> Result<i32> {
     let user_manager = lease.as_ref().is_some_and(|l| l.state.systemd);
     if spec.is_some() || user_manager {
         // The one session/seat the login1 stand-in serves; mutter and libsystemd look them up by id.
-        std::env::set_var("XDG_SESSION_ID", "1");
-        std::env::set_var("XDG_SEAT", "seat0");
+        export_login_session();
     }
     // Long-running helpers (session services), stopped when the session ends.
     let mut background: Vec<Child> = Vec::new();
@@ -2908,6 +2915,27 @@ mod tests {
     }
 
     #[test]
+    fn login_session_is_exported_as_pam_systemd_would() {
+        let _lock = child_lock();
+        let names = ["XDG_SESSION_ID", "XDG_SEAT", "XDG_SESSION_CLASS"];
+        let previous = names.map(|name| (name, std::env::var_os(name)));
+        // What the user manager would start with if it were started from a bare environment.
+        for name in names {
+            std::env::remove_var(name);
+        }
+        export_login_session();
+        let got = names.map(|name| std::env::var(name).unwrap_or_default());
+        for (name, value) in previous {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+        // The class login1 reports, so units conditioned on `XDG_SESSION_CLASS=user` start (#339).
+        assert_eq!(got, ["1", "seat0", "user"]);
+    }
+
+    #[test]
     fn adds_pipewire_pulse_after_pipewire() {
         let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let pulse = || Some("pipewire-pulse".to_string());
@@ -3217,7 +3245,7 @@ mod tests {
                 d.path(),
                 "login1",
                 &format!(
-                    "echo \"$XDG_SESSION_ID $XDG_SEAT\" > {}; exec sleep 30",
+                    "echo \"$XDG_SESSION_ID $XDG_SEAT $XDG_SESSION_CLASS\" > {}; exec sleep 30",
                     o("login1.out")
                 ),
             ),
@@ -3245,7 +3273,7 @@ mod tests {
             .contains(" unset wayland Test"));
         assert_eq!(
             fs::read_to_string(o("login1.out")).unwrap().trim(),
-            "1 seat0"
+            "1 seat0 user"
         );
         // a given command replaces the bridge
         let opts = session_opts(
