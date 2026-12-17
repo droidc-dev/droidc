@@ -17,8 +17,8 @@ supervise), and follow what they specify.
   `crates/droidc` pins it by git `rev`. Its design is in that repository's
   [`docs/design.md`](https://github.com/droidc-dev/rookery/blob/main/docs/design.md); how droidc
   launches it is in `docs/design/systemd-standin.md`. Change rookery there, then bump the pin here.
-- `crates/cgshim`, `crates/ifshim`, `crates/usbshim`: glibc `LD_PRELOAD` shims for the guest. Keep
-  `unsafe` inside their `ffi` modules and the logic in safe, unit-tested Rust.
+- `crates/cgshim`, `crates/ifshim`, `crates/usbshim`, `crates/bufshim`: glibc `LD_PRELOAD` shims
+  for the guest. Keep `unsafe` inside their `ffi` modules and the logic in safe, unit-tested Rust.
 - `fuzz/`: cargo-fuzz targets, run nightly. `tests/`: integration scripts used by CI.
 
 ## Before you push
