@@ -745,6 +745,19 @@ with `SCM_RIGHTS`. supervise preloads it the same way as ifshim, and sets `ADB_L
 uses its usbfs backend. Details, including re-enumeration into the bootloader:
 [design/usb.md](design/usb.md).
 
+### Buffers for a nested compositor (`bufshim`)
+
+`/usr/lib/droidc/bufshim.so` (`DROIDC_BUFSHIM`, empty turns it off; `crates/bufshim`) lets a
+compositor that runs inside the guest and presents to the host's Wayland compositor (gamescope with
+`--backend wayland`) start on software Vulkan. gamescope needs a Vulkan device that exports its
+images as dma-bufs; lavapipe makes those by wrapping a memfd with `/dev/udmabuf`, which an Android
+app does not have. Where the device is missing, the shim answers `UDMABUF_CREATE` with a duplicate
+of the memfd, and stands an already-readable eventfd in for a file `epoll` refuses (a compositor
+polls a buffer to learn that rendering has finished; here it has by the time the buffer is handed
+over). The host's compositor must take such a buffer through `zwp_linux_dmabuf_v1` by mapping it,
+which Selkie's does. A real `/dev/udmabuf` is left alone, and so is everything on a GPU driver.
+supervise preloads it the same way as ifshim.
+
 ### `--systemd=off|auto|on` (opt-in while it is proven)
 
 bootc images are systemd images, and GNOME depends on `systemd --user` (session services,
