@@ -42,7 +42,7 @@ hickory-resolver = { version = "0.26", default-features = false, features = ["to
 async-channel = "2"
 # Deadline for the accessibility bus handshake (already in the tree through zbus).
 async-io = "2"
-zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io", "p2p"] }
+zbus = { version = "6", default-features = false, features = ["blocking-api", "async-io", "p2p"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 xkeysym = "0.2.1"
