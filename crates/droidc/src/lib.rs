@@ -37,6 +37,7 @@ pub mod events;
 pub mod feedback;
 pub mod file_chooser;
 mod fonts;
+pub mod fprint;
 pub mod fsutil;
 pub mod geoclue;
 pub mod gsd;

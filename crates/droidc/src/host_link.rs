@@ -129,6 +129,11 @@ pub enum HostMsg {
     /// Android's default network, served to GLib's network monitor as NetworkManager
     /// (see [`crate::network`]).
     Network(crate::network::Network),
+    /// The person's answer to a `verify-user` request (see [`crate::fprint`]).
+    UserVerified {
+        id: String,
+        ok: bool,
+    },
     /// Android's orientation, light and proximity readings, for the iio-sensor-proxy stand-in.
     Sensors(crate::sensors::Reading),
     /// A tap on a mirrored notification: a button by its id, or the notification itself.
@@ -188,6 +193,9 @@ pub enum GuestMsg {
     OpenUri { uri: String },
     /// Keep the screen on (a desktop app holds an idle inhibitor), or let it sleep again.
     KeepAwake { on: bool },
+    /// Something in the guest asks for a fingerprint: have the person confirm on Android and
+    /// answer with `user-verified` (see [`crate::fprint`]).
+    VerifyUser { id: String },
     /// Show a guest notification, or update the one with the same key.
     Notify(Box<crate::notifications::Notification>),
     /// Take a guest notification down.
@@ -586,6 +594,8 @@ pub struct Link {
     pub bluez: Option<crate::bluez::Server>,
     /// Kept so the modem stand-in keeps serving.
     pub modem: Option<crate::modem::Server>,
+    /// Kept so the fingerprint stand-in keeps serving, and to hand it the host's answers.
+    pub fprint: Option<crate::fprint::Server>,
     /// The NetworkManager stand-in, likewise.
     pub network: Option<crate::network::Server>,
     /// The system bus, for login1's lock and idle hints.
@@ -612,6 +622,7 @@ impl Link {
             geoclue: None,
             bluez: None,
             modem: None,
+            fprint: None,
             network: None,
             system: None,
             sensors: None,
@@ -716,6 +727,11 @@ impl Link {
                 let id = a.id.clone();
                 if !self.chooser.as_ref().is_some_and(|c| c.answer(a)) {
                     eprintln!("host-link: warn: a file chooser answer ({id}) nobody waits on");
+                }
+            }
+            Ok(HostMsg::UserVerified { id, ok }) => {
+                if !self.fprint.as_ref().is_some_and(|f| f.answer(&id, ok)) {
+                    eprintln!("host-link: warn: a verification answer ({id}) nobody waits on");
                 }
             }
             Ok(HostMsg::Storage(st)) => self.storage(&st),
@@ -1047,6 +1063,17 @@ pub fn run() -> Result<i32> {
                     .map_err(|e| eprintln!("host-link: warn: bluetooth: {e}"))
                     .ok();
             }
+            // Fingerprint: Android's own confirmation, asked for over the link.
+            link.fprint = system_bus()
+                .and_then(|c| {
+                    let send = send.clone();
+                    let ask: crate::fprint::Ask = Arc::new(move |id: &str| {
+                        send(&GuestMsg::VerifyUser { id: id.to_string() })
+                    });
+                    crate::fprint::Server::serve(c, ask)
+                })
+                .map_err(|e| eprintln!("host-link: warn: fingerprint: {e}"))
+                .ok();
             // The phone's operator and signal, where the host says; as quiet as Bluetooth without.
             if crate::modem::read(std::path::Path::new(crate::modem::FILES)).is_some() {
                 link.modem = system_bus()
