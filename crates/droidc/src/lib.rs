@@ -4,6 +4,9 @@ pub const VERSION: &str = env!("DROIDC_VERSION");
 
 /// Bump on any breaking change to the CLI output or NDJSON events in `docs/design-mvp.md` that Selkie parses.
 pub const HOST_LINK_PROTOCOL: u32 = 1;
+/// What this engine can do that an older one with the same protocol could not, for `version`:
+/// `enter-seal` is `enter --seal`.
+pub const FEATURES: &[&str] = &["enter-seal"];
 
 /// Short git revision droidc was built from, `-dirty` if the tree had changes; `None` if unknown.
 pub fn git_rev() -> Option<&'static str> {

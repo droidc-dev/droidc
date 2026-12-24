@@ -272,8 +272,11 @@ syscall rejection, or a seccomp-killed child returns `false`; `true` does not gu
 containers work under proot or that other required kernel features exist.
 
 `version` data: `{"version":"0.1.0 (9cf69ff)", "git_rev":"9cf69ff"|null,
-"host_link_protocol":1}`. The protocol is bumped on breaking changes to CLI output or NDJSON events
-that Selkie parses. Plain `version` prints the same data as a JSON object.
+"host_link_protocol":1, "features":["enter-seal"]}`. The protocol is bumped on breaking changes to
+CLI output or NDJSON events that Selkie parses. `features` names what this engine can do that an
+older one with the same protocol could not, so Selkie asks for it only where it exists:
+`enter-seal` is [`enter --seal`](#enter---seal). An engine without the list has none. Plain
+`version` prints the same data as a JSON object.
 
 `artifact pull` result data is the selected manifest's annotations as a JSON object mapping names
 to strings; plain output prints the same object. The default platform is `android/<host arch>`.

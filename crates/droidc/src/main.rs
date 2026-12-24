@@ -555,6 +555,7 @@ fn run(cli: &Cli, em: &Emitter) -> Result<(&'static str, Value)> {
                 "version": droidc::VERSION,
                 "git_rev": droidc::git_rev(),
                 "host_link_protocol": droidc::HOST_LINK_PROTOCOL,
+                "features": droidc::FEATURES,
             }),
         ));
     }
