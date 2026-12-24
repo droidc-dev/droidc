@@ -593,10 +593,13 @@ pub fn follow_systemd() -> Result<i32> {
     }
 }
 
-/// Replaces `path` in one step, so a reader never sees half a line.
+/// Replaces `path` in one step, so a reader never sees half a line. Readable by all whatever the
+/// umask: with a root guest the host that reads it is another user.
 fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, text)?;
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
     std::fs::rename(&tmp, path)
 }
 
@@ -724,6 +727,13 @@ mod tests {
         // What is left is the one in 2099.
         let line = std::fs::read_to_string(d.path().join(NEXT_TIMER)).unwrap();
         assert_eq!(line, "4070908800 wake\n");
+        // Readable by a host that isn't the guest's user.
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(d.path().join(NEXT_TIMER))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o644);
     }
 
     /// The manager as a session sees it: units started by name over the bus, a `Type=dbus`
