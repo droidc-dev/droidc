@@ -46,6 +46,20 @@ pub struct Plan {
     /// The `enter` process: without a pid namespace the init watches for it to go away.
     #[serde(default)]
     pub parent: Option<i32>,
+    /// Set when the container is sealed (see [`crate::seal`]).
+    #[serde(default)]
+    pub seal: Option<Sealed>,
+}
+
+/// What a sealed container's init inherits: detached mount trees, by file descriptor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Sealed {
+    /// The first of the container's ids outside it.
+    pub base: u32,
+    /// The rootfs.
+    pub root: i32,
+    /// One for each of the plan's `binds`, in order.
+    pub binds: Vec<i32>,
 }
 
 impl Plan {
@@ -61,6 +75,8 @@ pub struct EnterOpts {
     /// `KEY=VALUE`, over the deployment's environment.
     pub env: Vec<String>,
     pub hostname: Option<String>,
+    /// Run the guest in a user namespace of its own (see [`crate::seal`]).
+    pub seal: bool,
 }
 
 pub fn plan(root: &Root, opts: &EnterOpts) -> Result<(Plan, Vec<String>)> {
@@ -79,6 +95,10 @@ pub fn plan(root: &Root, opts: &EnterOpts) -> Result<(Plan, Vec<String>)> {
     for b in &opts.binds {
         binds.push(parse_bind(b)?);
     }
+    // A bind covers what was mounted under its mount point before it. So the shallower first:
+    // `--bind DIR:/run` must not hide the deployment's own binds under `/run`. Stable, so of two
+    // binds on one path the later still wins.
+    binds.sort_by_key(|b| b.guest.split('/').filter(|c| !c.is_empty()).count());
     let mut env = spec.env;
     for e in &opts.env {
         let (k, v) = e
@@ -98,6 +118,7 @@ pub fn plan(root: &Root, opts: &EnterOpts) -> Result<(Plan, Vec<String>)> {
             hostname: opts.hostname.clone(),
             namespaces: Vec::new(),
             parent: None,
+            seal: None,
         },
         warnings,
     ))
@@ -138,6 +159,9 @@ pub fn enter(root: &Root, opts: &EnterOpts, cmd: &[String]) -> Result<i32> {
     }
     let mut init = crate::self_exec::command().context("current_exe")?;
     use rustix::thread::{unshare_unsafe, UnshareFlags};
+    if opts.seal {
+        seal(root, &mut plan)?;
+    }
     // SAFETY (all unshare calls): no FILES flag, so no fd table is unshared. Single-threaded here
     // (unshare(NEWNS) would fail with EINVAL otherwise).
     unsafe { unshare_unsafe(UnshareFlags::NEWNS) }
@@ -159,6 +183,12 @@ pub fn enter(root: &Root, opts: &EnterOpts, cmd: &[String]) -> Result<i32> {
             Ok(()) => plan.namespaces.push(name.into()),
             Err(e) => eprintln!("warn: no {name} namespace: {e}"),
         }
+    }
+    if plan.seal.is_some() && !plan.has_ns("pid") {
+        // Without one the guest would see, and need the host's `/proc` for, every process.
+        return Err(Error::invalid(
+            "a sealed container needs a pid namespace, which this kernel doesn't have",
+        ));
     }
     if plan.hostname.is_some() && !plan.has_ns("uts") {
         // sethostname would rename Android itself.
@@ -187,6 +217,279 @@ pub fn enter(root: &Root, opts: &EnterOpts, cmd: &[String]) -> Result<i32> {
         .unwrap_or(1))
 }
 
+/// The init a running `enter` started: its process id and its plan, read from its command line.
+/// `pid` is the `enter` process, or the init itself.
+fn running(pid: i32) -> Result<(i32, Plan)> {
+    let plan_of = |p: i32| -> Option<Plan> {
+        let raw = fs::read(format!("/proc/{p}/cmdline")).ok()?;
+        let mut args = raw.split(|b| *b == 0);
+        args.find(|a| *a == b"__enter-init")?;
+        serde_json::from_slice(args.next()?).ok()
+    };
+    if let Some(plan) = plan_of(pid) {
+        return Ok((pid, plan));
+    }
+    ppids()
+        .into_iter()
+        .filter(|(_, parent)| *parent == pid)
+        .find_map(|(child, _)| Some((child, plan_of(child)?)))
+        .ok_or_else(|| Error::not_found(format!("no container is running under process {pid}")))
+}
+
+/// Runs `work` in a child that has joined the mount namespace of the container `of` names, with
+/// that container's root (as a path there) to work under. Root's, outside any user namespace: it
+/// is what may attach a mount the container couldn't make.
+fn in_mounts_of(of: &str, work: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<()> {
+    crate::ownership::require_root("a container's mounts")?;
+    let (_, init, theirs) = find_running(of)?;
+    let ns = format!("/proc/{init}/ns/mnt");
+    let space = fs::File::open(&ns).context(&ns)?;
+    // Sealed, the namespace's root is the container's; otherwise it is still the host's.
+    let sealed = fs::read_link(format!("/proc/{init}/ns/user")).ok()
+        != fs::read_link("/proc/self/ns/user").ok();
+    let root = if sealed {
+        "/".to_string()
+    } else {
+        theirs.rootfs
+    };
+    // SAFETY: fork(2); the child only makes system calls and leaves through _exit.
+    match unsafe { libc::fork() } {
+        -1 => Err(Error::internal(format!(
+            "fork: {}",
+            std::io::Error::last_os_error()
+        ))),
+        0 => {
+            // SAFETY: a valid namespace fd; the child has the one thread.
+            let joined = unsafe { libc::setns(space.as_raw_fd(), libc::CLONE_NEWNS) } == 0;
+            let ok = joined && work(Path::new(&root)).is_ok();
+            // SAFETY: leaves the child without running the parent's destructors.
+            unsafe { libc::_exit(i32::from(!ok)) }
+        }
+        child => {
+            let mut status = 0;
+            // SAFETY: waits for the child made above.
+            unsafe { libc::waitpid(child, &mut status, 0) };
+            if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+                Ok(())
+            } else {
+                Err(Error::internal(
+                    "could not change the container's mounts".to_string(),
+                ))
+            }
+        }
+    }
+}
+
+/// Shows the host's device node `host` at `guest` in the running container `of` names, as a
+/// bind mount: a sealed container can't make a device node of its own, and its `/dev` isn't the
+/// host's. The node is opened to everyone first, since inside the container its owner is nobody.
+pub fn place_node(of: &str, host: &Path, guest: &str) -> Result<()> {
+    use rustix::mount::{move_mount, open_tree, MoveMountFlags, OpenTreeFlags};
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(host, fs::Permissions::from_mode(0o666)).context(host.display())?;
+    let tree = open_tree(
+        rustix::fs::CWD,
+        host,
+        OpenTreeFlags::OPEN_TREE_CLONE | OpenTreeFlags::OPEN_TREE_CLOEXEC,
+    )
+    .map_err(|e| sys("open_tree", e))?;
+    in_mounts_of(of, |root| {
+        let target = root.join(guest.trim_start_matches('/'));
+        if let Some(dir) = target.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        if !target.exists() {
+            fs::File::create(&target)?;
+        }
+        move_mount(
+            &tree,
+            "",
+            rustix::fs::CWD,
+            &target,
+            MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
+        )?;
+        Ok(())
+    })
+}
+
+/// Takes away what [`place_node`] put at `guest`.
+pub fn remove_node(of: &str, guest: &str) -> Result<()> {
+    in_mounts_of(of, |root| {
+        let target = root.join(guest.trim_start_matches('/'));
+        let _ = rustix::mount::unmount(&target, rustix::mount::UnmountFlags::DETACH);
+        fs::remove_file(&target)
+    })
+}
+
+/// How long `--join FILE` waits for the file and the container behind it.
+const JOIN_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The container `of` names: a process id, or a file holding one. A file is waited for, since
+/// whoever starts a container and what joins it start together.
+fn find_running(of: &str) -> Result<(i32, i32, Plan)> {
+    if let Ok(pid) = of.parse::<i32>() {
+        return running(pid).map(|(init, plan)| (pid, init, plan));
+    }
+    let deadline = std::time::Instant::now() + JOIN_WAIT;
+    loop {
+        let pid = fs::read_to_string(of)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok());
+        let found = match pid {
+            Some(pid) => running(pid).map(|(init, plan)| (pid, init, plan)),
+            None => Err(Error::not_found(format!("{of}: no process id in it"))),
+        };
+        if found.is_ok() || std::time::Instant::now() >= deadline {
+            return found;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// `enter --join PID -- cmd...`: run a command inside the container a running `enter` made, with
+/// its namespaces, its mounts (the same `/run` and `/tmp`) and its root, sealed if it is.
+/// Returns the command's exit status. The command dies with this process, and with the container.
+pub fn join(root: &Root, opts: &EnterOpts, of: &str, cmd: &[String]) -> Result<i32> {
+    if cmd.is_empty() {
+        return Err(Error::invalid("enter needs a command after --"));
+    }
+    crate::ownership::require_root("enter --join")?;
+    for sig in [libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: plain signal(2) to the default action; no handler runs.
+        unsafe { libc::signal(sig, libc::SIG_DFL) };
+    }
+    let (pid, init, theirs) = find_running(of)?;
+    // A process id can be reused: what runs there must be this container's current deployment.
+    let (mine, _) = plan(root, opts)?;
+    if mine.rootfs != theirs.rootfs {
+        return Err(Error::invalid(format!(
+            "process {pid} runs {}, not this container's {}",
+            theirs.rootfs, mine.rootfs
+        )));
+    }
+    let mut env = theirs.env.clone();
+    for e in &opts.env {
+        if let Some((k, v)) = e.split_once('=') {
+            env.insert(k.into(), v.into());
+        }
+    }
+    // Every namespace of the init's that isn't ours already, opened before any is joined.
+    let mut spaces = Vec::new();
+    for (name, flag) in [
+        ("user", libc::CLONE_NEWUSER),
+        ("pid", libc::CLONE_NEWPID),
+        ("uts", libc::CLONE_NEWUTS),
+        ("ipc", libc::CLONE_NEWIPC),
+        ("cgroup", libc::CLONE_NEWCGROUP),
+        ("mnt", libc::CLONE_NEWNS),
+    ] {
+        let theirs = format!("/proc/{init}/ns/{name}");
+        let (Ok(a), Ok(b)) = (
+            fs::read_link(&theirs),
+            fs::read_link(format!("/proc/self/ns/{name}")),
+        ) else {
+            continue;
+        };
+        if a != b {
+            spaces.push((name, flag, fs::File::open(&theirs).context(&theirs)?));
+        }
+    }
+    let sealed = spaces.iter().any(|(name, _, _)| *name == "user");
+    if !spaces.iter().any(|(name, _, _)| *name == "mnt") {
+        return Err(Error::invalid(format!(
+            "process {pid} has no mount namespace of its own"
+        )));
+    }
+    for (name, flag, file) in &spaces {
+        if *name == "user" {
+            crate::seal::join(&OwnedFd::from(file.try_clone().context("dup")?))?;
+            continue;
+        }
+        // SAFETY: a valid namespace fd; single-threaded.
+        if unsafe { libc::setns(file.as_raw_fd(), *flag) } != 0 {
+            return Err(Error::internal(format!(
+                "join the {name} namespace: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+    }
+    drop(spaces);
+    if !sealed {
+        // Joining the mount namespace put us at its root, which is still the host's.
+        rustix::process::chroot(&theirs.rootfs).map_err(|e| sys("chroot", e))?;
+    }
+    if std::env::set_current_dir(&theirs.cwd).is_err() {
+        std::env::set_current_dir("/").context("chdir /")?;
+    }
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let mut command = Command::new(&cmd[0]);
+    command.args(&cmd[1..]).env_clear().envs(&env);
+    // SAFETY: prctl is async-signal-safe. The command must not outlive the `enter` that Selkie
+    // stops; the kernel ends it with the container's init as well, where there is a pid namespace.
+    unsafe {
+        command.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            Ok(())
+        });
+    }
+    let st = command
+        .spawn()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                Error::not_found(format!("{}: command not found", cmd[0]))
+            } else {
+                Error::internal(format!("{}: {e}", cmd[0]))
+            }
+        })?
+        .wait()
+        .context("wait")?;
+    Ok(st
+        .code()
+        .or_else(|| st.signal().map(|s| 128 + s))
+        .unwrap_or(1))
+}
+
+/// The privileged half of sealing: the container's user namespace and a mapped copy of every tree
+/// the guest gets, then joining the namespace. Everything `enter` does after this, it does as the
+/// container's root and nobody else's.
+fn seal(root: &Root, plan: &mut Plan) -> Result<()> {
+    use std::os::fd::IntoRawFd;
+    use std::os::unix::fs::MetadataExt;
+    let base = crate::seal::base(root)?;
+    let owner = fs::metadata(&root.path).context(root.path.display())?;
+    let namespace = crate::seal::namespace(base, owner.uid(), owner.gid())?;
+    let (tree, mapped) = crate::seal::tree(&plan.rootfs, &namespace)?;
+    if !mapped {
+        return Err(Error::invalid(format!(
+            "{}: this kernel or filesystem has no id-mapped mounts, so the container can't be sealed",
+            plan.rootfs
+        )));
+    }
+    let mut binds = Vec::new();
+    for b in &plan.binds {
+        fs::metadata(&b.host).context(&b.host)?;
+        let (tree, mapped) = crate::seal::tree(&b.host, &namespace)?;
+        if !mapped {
+            eprintln!(
+                "warn: {} can't be id-mapped: {} belongs to nobody in the sealed container",
+                b.host, b.guest
+            );
+        }
+        // Left open for the init, which this process only waits for.
+        binds.push(tree.into_raw_fd());
+    }
+    // The init attaches the rootfs on its working directory (see `seal::attach_root`).
+    std::env::set_current_dir(&plan.rootfs).context(&plan.rootfs)?;
+    plan.seal = Some(Sealed {
+        base,
+        root: tree.into_raw_fd(),
+        binds,
+    });
+    crate::seal::join(&namespace)?;
+    plan.namespaces.push("user".into());
+    Ok(())
+}
+
 /// The init: PID 1 of the new pid namespace, or a subreaper without one.
 pub fn init(plan_json: &str, cmd: &[String]) -> Result<i32> {
     let plan: Plan = serde_json::from_str(plan_json)?;
@@ -202,18 +505,31 @@ pub fn init(plan_json: &str, cmd: &[String]) -> Result<i32> {
         rustix::process::set_child_subreaper(Some(rustix::process::getpid()))
             .map_err(|e| sys("PR_SET_CHILD_SUBREAPER", e))?;
     }
-    let rootfd = rustix::fs::open(
-        &plan.rootfs,
-        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|e| sys(&plan.rootfs, e))?;
+    let rootfd = match &plan.seal {
+        Some(sealed) => {
+            let tree = crate::seal::inherited(sealed.root);
+            crate::seal::attach_root(&tree).map_err(|e| sys("attach the rootfs", e))?;
+            tree
+        }
+        None => rustix::fs::open(
+            &plan.rootfs,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| sys(&plan.rootfs, e))?,
+    };
     for m in &plan.mounts {
         if m.fstype.as_deref() == Some("cgroup2") && !plan.has_ns("cgroup") {
             eprintln!("warn: no cgroup namespace, not mounting {}", m.guest);
             continue;
         }
-        if let Err(e) = do_mount(&rootfd, m) {
+        let mut done = do_mount(&rootfd, m);
+        if done.is_err() && plan.seal.is_some() && m.fstype.as_deref() == Some("sysfs") {
+            // A new sysfs takes owning the network namespace, which a sealed container shares
+            // with Android: the host's, bound, which is as read-only to it.
+            done = bind_into(&rootfd, "/sys", &m.guest);
+        }
+        if let Err(e) = done {
             if !m.optional {
                 return Err(e);
             }
@@ -223,13 +539,28 @@ pub fn init(plan_json: &str, cmd: &[String]) -> Result<i32> {
     for l in &plan.symlinks {
         make_symlink(&rootfd, &l.target, &l.guest)?;
     }
-    for b in &plan.binds {
-        bind_into(&rootfd, &b.host, &b.guest)?;
+    for (i, b) in plan.binds.iter().enumerate() {
+        match &plan.seal {
+            Some(sealed) => {
+                let tree = crate::seal::inherited(sealed.binds[i]);
+                let is_dir = fstat(&tree)
+                    .map(|st| rustix::fs::FileType::from_raw_mode(st.st_mode).is_dir())
+                    .map_err(|e| sys(&b.host, e))?;
+                let target = ensure_target(&rootfd, &b.guest, is_dir)?;
+                crate::seal::attach(&tree, &target)
+                    .map_err(|e| sys(&format!("bind {} on {}", b.host, b.guest), e))?;
+            }
+            None => bind_into(&rootfd, &b.host, &b.guest)?,
+        }
     }
     if let Some(h) = &plan.hostname {
         rustix::system::sethostname(h.as_bytes()).map_err(|e| sys("sethostname", e))?;
     }
-    rustix::process::chroot(&plan.rootfs).map_err(|e| sys("chroot", e))?;
+    if plan.seal.is_some() {
+        crate::seal::pivot(&rootfd)?;
+    } else {
+        rustix::process::chroot(&plan.rootfs).map_err(|e| sys("chroot", e))?;
+    }
     if std::env::set_current_dir(&plan.cwd).is_err() {
         std::env::set_current_dir("/").context("chdir /")?;
     }

@@ -235,6 +235,69 @@ pub fn shell_spec(root: &Root, launcher: Launcher) -> Result<ShellSpec> {
     )
 }
 
+/// Where the guest finds droidc's state.
+pub const GUEST_ROOT: &str = "/run/droidc/root";
+
+/// What `seal` hides from the default container, which lives in the root itself: the other
+/// containers, the blob store, the trust policy and the notes of pulled images.
+const SEALED_DIRS: [&str; 3] = ["containers", "blobs", "pulled"];
+const SEALED_FILES: [&str; 1] = ["policy.json"];
+
+/// Narrows a spec's view of droidc's state to this container's own (#107). By default the whole
+/// root is bound at [`GUEST_ROOT`], so a guest can read and change every container, the blob store
+/// and the trust policy. Sealed, a named container gets only its own directory, at the place under
+/// [`GUEST_ROOT`] where the guest's droidc looks for it; the default container, whose state is the
+/// root's top level, keeps the root with an empty directory or file bound over everything that is
+/// not its own.
+///
+/// What this is not: a boundary under proot. The guest runs as the same uid as the engine and
+/// proot only rewrites paths, so this keeps honest programs and stray writes out, not a program
+/// that sets out to escape. The chroot launcher with link2symlink still binds the whole root at
+/// its host path, which sealing leaves alone because the deployment's links need it.
+pub fn seal(root: &Root, mut spec: ShellSpec) -> Result<ShellSpec> {
+    let Some(at) = spec.binds.iter().position(|b| b.guest == GUEST_ROOT) else {
+        return Ok(spec);
+    };
+    let abs = |p: &Path| -> String {
+        std::path::absolute(p)
+            .unwrap_or_else(|_| p.to_path_buf())
+            .display()
+            .to_string()
+    };
+    if !root.is_default() {
+        spec.binds[at] = Bind {
+            host: abs(&root.cdir).trim_end_matches('/').to_string(),
+            guest: format!("{GUEST_ROOT}/containers/{}", root.container),
+        };
+        return Ok(spec);
+    }
+    let sealed = root.cdir.join("sealed");
+    let empty_dir = sealed.join("empty");
+    let empty_file = sealed.join("none");
+    fs::create_dir_all(&empty_dir).context(empty_dir.display())?;
+    if !empty_file.is_file() {
+        fs::write(&empty_file, b"").context(empty_file.display())?;
+    }
+    // Only over what exists: the chroot launcher would create a missing target inside the root.
+    for name in SEALED_DIRS {
+        if root.path.join(name).is_dir() {
+            spec.binds.push(Bind {
+                host: abs(&empty_dir),
+                guest: format!("{GUEST_ROOT}/{name}"),
+            });
+        }
+    }
+    for name in SEALED_FILES {
+        if root.path.join(name).is_file() {
+            spec.binds.push(Bind {
+                host: abs(&empty_file),
+                guest: format!("{GUEST_ROOT}/{name}"),
+            });
+        }
+    }
+    Ok(spec)
+}
+
 pub(crate) fn shell_spec_with_fonts(
     root: &Root,
     launcher: Launcher,
@@ -262,7 +325,7 @@ pub(crate) fn shell_spec_with_fonts(
     let mut binds = vec![
         bind(format!("{c}/var"), "/var"),
         bind(format!("{c}/home"), "/home"),
-        bind(r.clone(), "/run/droidc/root"),
+        bind(r.clone(), GUEST_ROOT),
     ];
     let mut phoc_warning = None;
     if catalog.sessions.iter().any(|entry| entry.nested_phosh()) {

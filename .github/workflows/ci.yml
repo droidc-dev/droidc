@@ -27,9 +27,12 @@ jobs:
       # proot for the bwrap sandbox round trip (spawn::tests::a_sandbox_request_runs_under_proot);
       # PipeWire, WirePlumber and their tools for tests/audio_out.rs; dbus-broker for
       # broker::tests::a_bus_with_activation
+      # lavapipe, a Vulkan driver in software, for crates/xrshim/tests/vulkan.rs
       # GStreamer for the bridge's native stream-to-stream linking regression.
-      - run: sudo apt-get update && sudo apt-get install -y proot pipewire pipewire-bin wireplumber dbus-daemon dbus-broker gstreamer1.0-tools gstreamer1.0-pipewire gstreamer1.0-plugins-base
+      - run: sudo apt-get update && sudo apt-get install -y proot pipewire pipewire-bin wireplumber dbus-daemon dbus-broker gstreamer1.0-tools gstreamer1.0-pipewire gstreamer1.0-plugins-base libvulkan1 mesa-vulkan-drivers
       - run: cargo test --workspace
+        env:
+          DROIDC_VULKAN_TESTS: "1" # crates/xrshim/tests/vulkan.rs fails, not skips, without a driver
         # includes tests/net.rs: real keyless verification of ghcr.io/projectbluefin/bluefin-lts
         # from manifests + .sig only (no layers)
       - name: Root-only unit tests (real chown/chmod/setuid)
@@ -71,15 +74,15 @@ jobs:
           name: droidc-${{ matrix.arch }}-linux-musl
           path: dist/droidc-${{ matrix.arch }}-linux-musl
       # LD_PRELOAD libraries for the guest: the cgroup shim for its systemd --user (crates/cgshim), and the
-      # network-interface, USB and udmabuf shims for everything supervise starts (crates/ifshim, crates/usbshim, crates/bufshim). The guest is glibc, so these
+      # network-interface, USB and udmabuf shims for everything supervise starts (crates/ifshim, crates/usbshim, crates/bufshim), and the OpenXR runtime its apps load (crates/xrshim). The guest is glibc, so these
       # are not the musl build above; target glibc 2.28 so any bootc image's libc is newer.
       - name: Test the shims (preloaded into real programs)
         if: matrix.arch == 'x86_64'
-        run: cargo test -p cgshim -p ifshim -p usbshim -p bufshim
+        run: cargo test -p cgshim -p ifshim -p usbshim -p bufshim -p xrshim
       - name: Build the shims (glibc)
         run: |
           rustup target add ${{ matrix.arch }}-unknown-linux-gnu
-          for shim in cgshim ifshim usbshim bufshim; do
+          for shim in cgshim ifshim usbshim bufshim xrshim; do
             cargo zigbuild --release --target ${{ matrix.arch }}-unknown-linux-gnu.2.28 -p $shim
             so=target/${{ matrix.arch }}-unknown-linux-gnu/release/lib$shim.so
             file "$so"
@@ -102,6 +105,10 @@ jobs:
         with:
           name: bufshim-${{ matrix.arch }}
           path: dist/bufshim-${{ matrix.arch }}.so
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: xrshim-${{ matrix.arch }}
+          path: dist/xrshim-${{ matrix.arch }}.so
 
   # Host-side Android build (bionic, NDK r27c, API 26): shipped by Selkie as libdroidc.so.
   # The musl build above is the guest-side binary (libdroidc-guest.so).
@@ -183,7 +190,7 @@ jobs:
             jq -e '.artifactType == "application/vnd.droidc.engine.v1" and
               ([.layers[].mediaType] | all(. == "application/octet-stream")) and
               ([.layers[].annotations["org.opencontainers.image.title"]] | sort) ==
-                (["libdroidc.so","libdroidc-guest.so","libcgshim.so","libifshim.so","libusbshim.so","libbufshim.so"] | sort)' \
+                (["libdroidc.so","libdroidc-guest.so","libcgshim.so","libifshim.so","libusbshim.so","libbufshim.so","libxrshim.so"] | sort)' \
               "engine-oci/blobs/sha256/$digest"
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

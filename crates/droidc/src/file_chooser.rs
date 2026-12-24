@@ -585,6 +585,19 @@ pub fn serve(chooser: Arc<Chooser>) -> Result<zbus::blocking::Connection> {
     let ctx = |e: zbus::Error| Error::internal(format!("session bus: {e}"));
     let conn = zbus::blocking::connection::Builder::session()
         .map_err(ctx)?
+        .serve_at(
+            OBJECT_PATH,
+            crate::wallpaper::Portal {
+                send: chooser.send.clone(),
+                dir: chooser.dir.clone(),
+            },
+        )
+        .map_err(ctx)?
+        .serve_at(
+            OBJECT_PATH,
+            crate::screencast::Portal::new(chooser.send.clone()),
+        )
+        .map_err(ctx)?
         .serve_at(OBJECT_PATH, Portal { chooser })
         .map_err(ctx)?
         .build()
@@ -596,7 +609,11 @@ pub fn serve(chooser: Arc<Chooser>) -> Result<zbus::blocking::Connection> {
 
 /// The `.portal` file that tells xdg-desktop-portal about the backend.
 pub fn portal_file() -> String {
-    format!("[portal]\nDBusName={BUS_NAME}\nInterfaces={INTERFACE};\n")
+    format!(
+        "[portal]\nDBusName={BUS_NAME}\nInterfaces={INTERFACE};{};{};\n",
+        crate::wallpaper::INTERFACE,
+        crate::screencast::INTERFACE
+    )
 }
 
 /// `portals.conf` with the FileChooser set to droidc, unless the user already chose one. Returns
@@ -605,8 +622,18 @@ pub fn add_preference(conf: &str) -> Option<String> {
     chooser_preference(conf, false)
 }
 
+/// The preference for each interface droidc serves: the FileChooser, then the Wallpaper.
 fn chooser_preference(conf: &str, legacy: bool) -> Option<String> {
-    let key = INTERFACE;
+    let first = key_preference(conf, INTERFACE, legacy);
+    let second = key_preference(
+        first.as_deref().unwrap_or(conf),
+        crate::wallpaper::INTERFACE,
+        legacy,
+    );
+    second.or(first)
+}
+
+fn key_preference(conf: &str, key: &str, legacy: bool) -> Option<String> {
     let mut lines: Vec<String> = conf.lines().map(str::to_string).collect();
     // Old frontends can choose any matching backend in a list, not necessarily the first.
     let preference = if legacy { "droidc;" } else { PREFERENCE };
@@ -945,13 +972,18 @@ mod tests {
         let t = add_preference("").unwrap();
         assert_eq!(
             t,
-            "[preferred]\norg.freedesktop.impl.portal.FileChooser=droidc;gnome;kde;gtk;\n"
+            "[preferred]\norg.freedesktop.impl.portal.FileChooser=droidc;gnome;kde;gtk;\n\
+             org.freedesktop.impl.portal.Wallpaper=droidc;gnome;kde;gtk;\n"
         );
         assert!(add_preference(&t).is_none());
 
         let mine =
             "[preferred]\ndefault=gnome;gtk;\norg.freedesktop.impl.portal.FileChooser=kde;\n";
-        assert!(add_preference(mine).is_none());
+        // Their FileChooser stays; the Wallpaper, which they chose nothing for, is added.
+        let t = add_preference(mine).unwrap();
+        assert!(t.contains("FileChooser=kde;\n"), "{t}");
+        assert!(t.contains("Wallpaper=droidc;"), "{t}");
+        assert!(add_preference(&t).is_none());
 
         let other = "[preferred]\ndefault=gnome;\n\n[other]\nx=y\n";
         let t = add_preference(other).unwrap();
@@ -1034,7 +1066,8 @@ mod tests {
         let conf = std::fs::read_to_string(dir.join("portals.conf")).unwrap();
         assert_eq!(
             conf,
-            "[preferred]\ndefault=gnome;gtk;\norg.freedesktop.impl.portal.FileChooser=droidc;\n"
+            "[preferred]\ndefault=gnome;gtk;\norg.freedesktop.impl.portal.FileChooser=droidc;\n\
+             org.freedesktop.impl.portal.Wallpaper=droidc;\n"
         );
         let unit = std::fs::read_to_string(runtime.join(LEGACY_DROPIN)).unwrap();
         assert_eq!(
@@ -1056,7 +1089,8 @@ mod tests {
         assert!(install_legacy_dir(&runtime, &dirs, &system, "GNOME", true).unwrap());
         assert_eq!(
             std::fs::read_to_string(dir.join("portals.conf")).unwrap(),
-            "[preferred]\norg.freedesktop.impl.portal.FileChooser=droidc;\n"
+            "[preferred]\norg.freedesktop.impl.portal.FileChooser=droidc;\n\
+             org.freedesktop.impl.portal.Wallpaper=droidc;\n"
         );
         assert_eq!(
             std::fs::read_to_string(user.join("portals.conf")).unwrap(),
@@ -1071,7 +1105,8 @@ mod tests {
         assert!(install_legacy_dir(&runtime, &dirs, &system, "GNOME", true).unwrap());
         assert_eq!(
             std::fs::read_to_string(dir.join("portals.conf")).unwrap(),
-            "[preferred]\norg.freedesktop.impl.portal.FileChooser=gtk;\n"
+            "[preferred]\norg.freedesktop.impl.portal.FileChooser=gtk;\n\
+             org.freedesktop.impl.portal.Wallpaper=droidc;\n"
         );
         assert!(std::fs::symlink_metadata(dir.join("gnome.portal")).is_err());
 

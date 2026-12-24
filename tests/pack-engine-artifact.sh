@@ -9,7 +9,7 @@ out=$tmp/layout
 mkdir -p "$dist"
 for arch in aarch64 x86_64; do
   for file in "droidc-$arch-linux-android" "droidc-$arch-linux-musl" \
-    "cgshim-$arch.so" "ifshim-$arch.so" "usbshim-$arch.so" "bufshim-$arch.so"; do
+    "cgshim-$arch.so" "ifshim-$arch.so" "usbshim-$arch.so" "bufshim-$arch.so" "xrshim-$arch.so"; do
     printf '%s\n' "$file" > "$dist/$file"
   done
 done
@@ -59,13 +59,13 @@ for platform in arm64 amd64; do
     .config.mediaType == "application/vnd.oci.empty.v1+json" and
     ([.layers[].mediaType] | all(. == "application/octet-stream")) and
     ([.layers[].annotations["org.opencontainers.image.title"]] | sort) ==
-      (["libdroidc.so","libdroidc-guest.so","libcgshim.so","libifshim.so","libusbshim.so","libbufshim.so"] | sort)
+      (["libdroidc.so","libdroidc-guest.so","libcgshim.so","libifshim.so","libusbshim.so","libbufshim.so","libxrshim.so"] | sort)
   ' "$manifest" > /dev/null
   config=$(jq -c '.config' "$manifest")
   check_descriptor "$config"
   [ "$(cat "$out/blobs/sha256/$(jq -r '.digest | ltrimstr("sha256:")' <<< "$config")")" = '{}' ]
   for pair in "libdroidc.so:droidc-$arch-linux-android" "libdroidc-guest.so:droidc-$arch-linux-musl" \
-    "libcgshim.so:cgshim-$arch.so" "libifshim.so:ifshim-$arch.so" "libusbshim.so:usbshim-$arch.so" "libbufshim.so:bufshim-$arch.so"; do
+    "libcgshim.so:cgshim-$arch.so" "libifshim.so:ifshim-$arch.so" "libusbshim.so:usbshim-$arch.so" "libbufshim.so:bufshim-$arch.so" "libxrshim.so:xrshim-$arch.so"; do
     title=${pair%%:*}
     file=${pair#*:}
     layer=$(jq -c --arg title "$title" '.layers[] | select(.annotations["org.opencontainers.image.title"] == $title)' "$manifest")

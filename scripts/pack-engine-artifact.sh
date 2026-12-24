@@ -22,7 +22,7 @@ licenses=${DROIDC_ARTIFACT_LICENSES:-MIT}
 
 for arch in aarch64 x86_64; do
   for file in "droidc-$arch-linux-android" "droidc-$arch-linux-musl" \
-    "cgshim-$arch.so" "ifshim-$arch.so" "usbshim-$arch.so" "bufshim-$arch.so"; do
+    "cgshim-$arch.so" "ifshim-$arch.so" "usbshim-$arch.so" "bufshim-$arch.so" "xrshim-$arch.so"; do
     if [ ! -f "$dist/$file" ]; then
       echo "Missing engine file: $dist/$file" >&2
       exit 1
@@ -69,7 +69,7 @@ for arch in aarch64 x86_64; do
   : > "$tmp/layers.jsonl"
   blob_descriptor "$dist/droidc-$arch-linux-android" application/octet-stream libdroidc.so >> "$tmp/layers.jsonl"
   blob_descriptor "$dist/droidc-$arch-linux-musl" application/octet-stream libdroidc-guest.so >> "$tmp/layers.jsonl"
-  for shim in cgshim ifshim usbshim bufshim; do
+  for shim in cgshim ifshim usbshim bufshim xrshim; do
     blob_descriptor "$dist/$shim-$arch.so" application/octet-stream "lib$shim.so" >> "$tmp/layers.jsonl"
   done
   jq -n --slurpfile config "$tmp/config.json" --slurpfile layers "$tmp/layers.jsonl" \

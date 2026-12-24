@@ -14,9 +14,13 @@
 //! through `org.freedesktop.DBus.ObjectManager` on `/org/freedesktop`, so that is served too, with
 //! the manager, an empty `Settings` and, while Android has a default network, one read-only device and
 //! active connection standing for it: Wi-Fi, Ethernet, mobile data (a modem), Bluetooth, or a generic
-//! device for a VPN or an unknown transport. The device takes the interface name the host gives, as the
+//! device for a VPN or an unknown transport. On Wi-Fi, when the host gives the network's name (its
+//! `wifi/ssid` file, once the person allowed it), that network is the device's one access point and
+//! the connection carries its name. The other networks the host's last scan heard (its `wifi/nearby`
+//! file, allowed with the name) are listed as access points too, as they were when the device was
+//! served: a menu shows them, and joining one is refused like every change. The device takes the interface name the host gives, as the
 //! guest shares Android's network namespace. Nothing is configurable: there are no saved connections,
-//! scans or access points, and requests to change anything are refused, since the networks stay
+//! scans, and requests to change anything are refused, since the networks stay
 //! Android's, in its Quick Settings. A real NetworkManager that owns the name is left in charge.
 
 use crate::error::{Error, Result};
@@ -45,6 +49,79 @@ pub struct Network {
     pub transport: Option<String>,
     /// Its interface (`LinkProperties.getInterfaceName()`), such as `wlan0`.
     pub interface: Option<String>,
+    /// The Wi-Fi network's name, where the host gives one. Without, [`Server::set`] looks in the
+    /// host's `wifi/ssid` file, which only holds a name once the person allowed it.
+    #[serde(default)]
+    pub ssid: Option<String>,
+}
+
+/// Where the host's Wi-Fi files are in the guest.
+pub const WIFI_FILES: &str = "/run/android/wifi";
+
+/// A network name NetworkManager could carry: 1 to 32 bytes, and not the host's "unknown".
+fn valid_ssid(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 32 && s != "unknown"
+}
+
+/// The name in the host's `ssid` file under `dir`, if it holds one.
+#[must_use]
+pub fn ssid_in(dir: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join("ssid")).ok()?;
+    let name = text.trim_end_matches('\n');
+    valid_ssid(name).then(|| name.to_string())
+}
+
+/// A network the host's last scan heard (its `wifi/nearby` file): listed, never joined from here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Nearby {
+    pub ssid: String,
+    /// NetworkManager's 0 to 100.
+    pub strength: u8,
+    /// It asks for a password.
+    pub secured: bool,
+}
+
+/// The most networks listed beside the one Android is on.
+const NEARBY_MOST: usize = 30;
+
+/// The networks in the host's `nearby` text: a line each as `strength 0-4`, `open` or `secured`,
+/// and the name, with tabs between. Lines that aren't that are skipped.
+#[must_use]
+pub fn parse_nearby(text: &str) -> Vec<Nearby> {
+    text.lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let level = parts.next()?.parse::<u8>().ok().filter(|l| *l <= 4)?;
+            let secured = match parts.next()? {
+                "secured" => true,
+                "open" => false,
+                _ => return None,
+            };
+            let ssid = parts.next().filter(|s| valid_ssid(s))?;
+            Some(Nearby {
+                ssid: ssid.to_string(),
+                strength: level * 25,
+                secured,
+            })
+        })
+        .take(NEARBY_MOST)
+        .collect()
+}
+
+/// The networks in the host's `nearby` file under `dir`; none where it isn't there or can't be read
+/// (the person didn't allow it).
+#[must_use]
+pub fn nearby_in(dir: &std::path::Path) -> Vec<Nearby> {
+    std::fs::read_to_string(dir.join("nearby")).map_or_else(|_| Vec::new(), |t| parse_nearby(&t))
+}
+
+/// Signal as NetworkManager's 0 to 100, from the host's `signal` file (dBm) under `dir`; 0 unknown.
+#[must_use]
+pub fn strength_in(dir: &std::path::Path) -> u8 {
+    std::fs::read_to_string(dir.join("signal"))
+        .ok()
+        .and_then(|t| t.trim().parse::<i32>().ok())
+        .map_or(0, |dbm| (2 * (dbm + 100)).clamp(0, 100) as u8)
 }
 
 // NetworkManager's enums (nm-dbus-interface.h).
@@ -162,6 +239,8 @@ pub struct Link {
     pub kind: Kind,
     pub vpn: bool,
     pub interface: String,
+    /// The Wi-Fi network's name, when the host gave one: served as the one access point.
+    pub ssid: Option<String>,
 }
 
 /// What the manager reports for a [`Network`].
@@ -216,10 +295,16 @@ impl ManagerState {
                 .filter(|i| valid_interface(i))
                 .unwrap_or(kind.default_interface(vpn))
                 .to_string();
+            let ssid = n
+                .ssid
+                .as_deref()
+                .filter(|s| kind == Kind::Wifi && !vpn && valid_ssid(s))
+                .map(str::to_string);
             Link {
                 kind,
                 vpn,
                 interface,
+                ssid,
             }
         });
         let primary_type = match (&link, n.transport.as_deref()) {
@@ -252,6 +337,8 @@ struct Inner {
     state: ManagerState,
     /// Bumped each time a new device is served, so a device's path is never reused for another.
     generation: u32,
+    /// How many nearby access points the current device was served with (see [`nearby_path`]).
+    nearby: usize,
 }
 
 type Shared = Arc<Mutex<Inner>>;
@@ -270,6 +357,14 @@ fn no_path() -> OwnedObjectPath {
 
 fn device_path(generation: u32) -> OwnedObjectPath {
     OwnedObjectPath::try_from(format!("{PATH}/Devices/{generation}")).unwrap()
+}
+
+fn ap_path(generation: u32) -> OwnedObjectPath {
+    OwnedObjectPath::try_from(format!("{PATH}/AccessPoint/{generation}")).unwrap()
+}
+
+fn nearby_path(generation: u32, i: usize) -> OwnedObjectPath {
+    OwnedObjectPath::try_from(format!("{PATH}/AccessPoint/{generation}_{i}")).unwrap()
 }
 
 fn active_path(generation: u32) -> OwnedObjectPath {
@@ -694,17 +789,95 @@ impl Device {
     }
 }
 
-/// Wi-Fi: no access points or scans, as Android owns the radio.
-struct Wireless;
+/// Wi-Fi: no scans, as Android owns the radio. The access points are the network Android is on,
+/// when the host gave its name, and the others its last scan heard, as they were when the device
+/// was served.
+struct Wireless {
+    ap: Option<OwnedObjectPath>,
+    others: Vec<OwnedObjectPath>,
+}
+
+impl Wireless {
+    fn all(&self) -> Vec<OwnedObjectPath> {
+        self.ap.iter().chain(&self.others).cloned().collect()
+    }
+}
+
+/// A network: the one Android is on (`strength` is then read from the host's file each time) or
+/// one heard nearby. Only its name, signal and whether it asks for a password are known.
+struct AccessPoint {
+    ssid: String,
+    strength: Option<u8>,
+    secured: bool,
+}
+
+// nm-dbus-interface.h: NM_802_11_AP_FLAGS_PRIVACY, and pairwise CCMP with PSK key management.
+const AP_FLAGS_PRIVACY: u32 = 0x1;
+const AP_SEC_CCMP_PSK: u32 = 0x8 | 0x80 | 0x100;
+
+#[zbus::interface(name = "org.freedesktop.NetworkManager.AccessPoint")]
+impl AccessPoint {
+    #[zbus(property)]
+    fn flags(&self) -> u32 {
+        if self.secured {
+            AP_FLAGS_PRIVACY
+        } else {
+            0
+        }
+    }
+    #[zbus(property)]
+    fn wpa_flags(&self) -> u32 {
+        0
+    }
+    /// The host only says "secured": shown as the usual kind, so a menu draws its lock.
+    #[zbus(property)]
+    fn rsn_flags(&self) -> u32 {
+        if self.secured {
+            AP_SEC_CCMP_PSK
+        } else {
+            0
+        }
+    }
+    #[zbus(property)]
+    fn ssid(&self) -> Vec<u8> {
+        self.ssid.as_bytes().to_vec()
+    }
+    #[zbus(property)]
+    fn frequency(&self) -> u32 {
+        0
+    }
+    #[zbus(property)]
+    fn hw_address(&self) -> String {
+        String::new()
+    }
+    #[zbus(property)]
+    fn mode(&self) -> u32 {
+        WIFI_MODE_INFRA
+    }
+    #[zbus(property)]
+    fn max_bitrate(&self) -> u32 {
+        0
+    }
+    /// Read from the host's file when asked; no change signal follows it.
+    #[zbus(property)]
+    fn strength(&self) -> u8 {
+        self.strength
+            .unwrap_or_else(|| strength_in(std::path::Path::new(WIFI_FILES)))
+    }
+    #[zbus(property)]
+    fn last_seen(&self) -> i32 {
+        -1
+    }
+}
 
 #[zbus::interface(name = "org.freedesktop.NetworkManager.Device.Wireless")]
 impl Wireless {
     fn get_access_points(&self) -> Vec<OwnedObjectPath> {
-        Vec::new()
+        self.all()
     }
 
     fn get_all_access_points(&self) -> Vec<OwnedObjectPath> {
-        Vec::new()
+        self.all()
     }
 
     fn request_scan(
@@ -736,12 +909,12 @@ impl Wireless {
 
     #[zbus(property)]
     fn access_points(&self) -> Vec<OwnedObjectPath> {
-        Vec::new()
+        self.all()
     }
 
     #[zbus(property)]
     fn active_access_point(&self) -> OwnedObjectPath {
-        no_path()
+        self.ap.clone().unwrap_or_else(no_path)
     }
 
     #[zbus(property)]
@@ -871,7 +1044,10 @@ impl Active {
 
     #[zbus(property)]
     fn id(&self) -> String {
-        self.link.kind.label(self.link.vpn).into()
+        match &self.link.ssid {
+            Some(ssid) => ssid.clone(),
+            None => self.link.kind.label(self.link.vpn).into(),
+        }
     }
 
     #[zbus(property)]
@@ -988,13 +1164,31 @@ impl Server {
     /// replaces the device and active connection; their objects come before the manager names them,
     /// and go after it stops.
     pub fn set(&self, n: &Network) -> Result<()> {
-        let new = ManagerState::from_network(n);
-        let (old, old_gen, new_gen) = {
+        let mut n = n.clone();
+        if n.ssid.is_none() && n.transport.as_deref() == Some("wifi") {
+            n.ssid = ssid_in(std::path::Path::new(WIFI_FILES));
+        }
+        let new = ManagerState::from_network(&n);
+        // What the host's last scan heard, for a Wi-Fi device served now.
+        let nearby = match &new.link {
+            Some(l) if l.kind == Kind::Wifi && !l.vpn => {
+                nearby_in(std::path::Path::new(WIFI_FILES))
+            }
+            _ => Vec::new(),
+        };
+        let (old, old_gen, new_gen, old_nearby) = {
             let mut i = lock(&self.state);
             if i.state == new {
                 return Ok(());
             }
             let old_gen = i.generation;
+            let old_nearby = i.nearby;
+            if new.link != i.state.link {
+                i.nearby = new
+                    .link
+                    .as_ref()
+                    .map_or(0, |l| others_of(&nearby, l.ssid.as_deref()).count());
+            }
             if new.link.is_some() && new.link != i.state.link {
                 i.generation += 1;
             }
@@ -1003,6 +1197,7 @@ impl Server {
                 std::mem::replace(&mut i.state, new.clone()),
                 old_gen,
                 new_gen,
+                old_nearby,
             )
         };
         let ctx = |e: zbus::Error| Error::internal(format!("system bus: {e}"));
@@ -1010,7 +1205,7 @@ impl Server {
         let relinked = old.link != new.link;
         if relinked {
             if let Some(link) = &new.link {
-                add_link(&server, new_gen, link, &self.state).map_err(ctx)?;
+                add_link(&server, new_gen, link, &self.state, &nearby).map_err(ctx)?;
             }
         }
         let m = server.interface::<_, Manager>(PATH).map_err(ctx)?;
@@ -1046,7 +1241,7 @@ impl Server {
         .map_err(ctx)?;
         if relinked {
             if let Some(link) = &old.link {
-                remove_link(&server, old_gen, link.kind).map_err(ctx)?;
+                remove_link(&server, old_gen, link, old_nearby).map_err(ctx)?;
             }
         } else if new.link.is_some()
             && (old.metered != new.metered || old.connectivity != new.connectivity)
@@ -1078,10 +1273,43 @@ fn add_link(
     generation: u32,
     link: &Link,
     state: &Shared,
+    nearby: &[Nearby],
 ) -> zbus::Result<()> {
     let (device, active) = (device_path(generation), active_path(generation));
     match link.kind {
-        Kind::Wifi => server.at(&device, Wireless)?,
+        Kind::Wifi => {
+            // The access point first, so the device never names one that isn't there yet.
+            let ap = match &link.ssid {
+                Some(ssid) => {
+                    let path = ap_path(generation);
+                    let secured = nearby.iter().any(|n| &n.ssid == ssid && n.secured);
+                    server.at(
+                        &path,
+                        AccessPoint {
+                            ssid: ssid.clone(),
+                            strength: None,
+                            secured,
+                        },
+                    )?;
+                    Some(path)
+                }
+                None => None,
+            };
+            let mut others = Vec::new();
+            for (i, n) in others_of(nearby, link.ssid.as_deref()).enumerate() {
+                let path = nearby_path(generation, i);
+                server.at(
+                    &path,
+                    AccessPoint {
+                        ssid: n.ssid.clone(),
+                        strength: Some(n.strength),
+                        secured: n.secured,
+                    },
+                )?;
+                others.push(path);
+            }
+            server.at(&device, Wireless { ap, others })?
+        }
         Kind::Ethernet => server.at(&device, Wired)?,
         Kind::Modem => server.at(&device, Modem)?,
         Kind::Bluetooth => server.at(&device, Bluetooth)?,
@@ -1105,16 +1333,32 @@ fn add_link(
     Ok(())
 }
 
+/// The nearby networks that get an access point of their own: not the one Android is on.
+fn others_of<'a>(nearby: &'a [Nearby], on: Option<&'a str>) -> impl Iterator<Item = &'a Nearby> {
+    nearby.iter().filter(move |n| Some(n.ssid.as_str()) != on)
+}
+
 fn remove_link(
     server: &zbus::blocking::ObjectServer,
     generation: u32,
-    kind: Kind,
+    link: &Link,
+    nearby: usize,
 ) -> zbus::Result<()> {
+    let kind = link.kind;
     let (device, active) = (device_path(generation), active_path(generation));
     server.remove::<Active, _>(&active)?;
     server.remove::<Device, _>(&device)?;
     match kind {
-        Kind::Wifi => server.remove::<Wireless, _>(&device)?,
+        Kind::Wifi => {
+            let gone = server.remove::<Wireless, _>(&device)?;
+            if link.ssid.is_some() {
+                server.remove::<AccessPoint, _>(ap_path(generation))?;
+            }
+            for i in 0..nearby {
+                server.remove::<AccessPoint, _>(nearby_path(generation, i))?;
+            }
+            gone
+        }
         Kind::Ethernet => server.remove::<Wired, _>(&device)?,
         Kind::Modem => server.remove::<Modem, _>(&device)?,
         Kind::Bluetooth => server.remove::<Bluetooth, _>(&device)?,
@@ -1127,6 +1371,36 @@ fn remove_link(
 mod tests {
     use super::*;
 
+    #[test]
+    fn nearby_networks_are_read_from_the_host_s_lines() {
+        let text = "4\tsecured\tHome\n2\topen\tCafe with spaces\n9\topen\tTooStrong\n\
+                    3\tmaybe\tOdd\n1\topen\t\nnot a line\n0\tsecured\tFar\tAway\n";
+        let got = parse_nearby(text);
+        let n = |ssid: &str, strength, secured| Nearby {
+            ssid: ssid.into(),
+            strength,
+            secured,
+        };
+        assert_eq!(
+            got,
+            vec![
+                n("Home", 100, true),
+                n("Cafe with spaces", 50, false),
+                // A tab in a name stays in the name: only the first two split.
+                n("Far\tAway", 0, true),
+            ]
+        );
+        // The one Android is on is its own access point, not listed twice.
+        let others: Vec<_> = others_of(&got, Some("Home"))
+            .map(|n| n.ssid.as_str())
+            .collect();
+        assert_eq!(others, ["Cafe with spaces", "Far\tAway"]);
+        assert_eq!(others_of(&got, None).count(), 3);
+        let many: String = (0..50).map(|i| format!("1\topen\tnet{i}\n")).collect();
+        assert_eq!(parse_nearby(&many).len(), NEARBY_MOST);
+        assert!(nearby_in(std::path::Path::new("/nonexistent")).is_empty());
+    }
+
     fn net(validated: bool, metered: bool, transport: &str) -> Network {
         Network {
             connected: Some(true),
@@ -1135,7 +1409,34 @@ mod tests {
             metered: Some(metered),
             transport: Some(transport.into()),
             interface: None,
+            ssid: None,
         }
+    }
+
+    #[test]
+    fn a_wifi_name_and_signal_come_from_the_hosts_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(ssid_in(tmp.path()), None);
+        assert_eq!(strength_in(tmp.path()), 0);
+        std::fs::write(tmp.path().join("ssid"), "unknown\n").unwrap();
+        assert_eq!(ssid_in(tmp.path()), None, "not allowed");
+        std::fs::write(tmp.path().join("ssid"), "Home Network\n").unwrap();
+        assert_eq!(ssid_in(tmp.path()).as_deref(), Some("Home Network"));
+        std::fs::write(tmp.path().join("ssid"), "x".repeat(33)).unwrap();
+        assert_eq!(ssid_in(tmp.path()), None, "longer than a name can be");
+        for (dbm, want) in [("-50", 100), ("-75", 50), ("-120", 0), ("unknown", 0)] {
+            std::fs::write(tmp.path().join("signal"), dbm).unwrap();
+            assert_eq!(strength_in(tmp.path()), want);
+        }
+        // Only Wi-Fi carries a name.
+        let mut n = net(true, false, "cellular");
+        n.ssid = Some("Home Network".into());
+        assert_eq!(ManagerState::from_network(&n).link.unwrap().ssid, None);
+        n.transport = Some("wifi".into());
+        assert_eq!(
+            ManagerState::from_network(&n).link.unwrap().ssid.as_deref(),
+            Some("Home Network")
+        );
     }
 
     #[test]
@@ -1367,13 +1668,67 @@ mod tests {
             "org.freedesktop.NetworkManager.Device"
         ));
 
+        // The network's name arrives: a new device, with that network as its one access point.
+        assert!(!managed(&client)
+            .keys()
+            .any(|p| p.as_str().contains("/AccessPoint/")));
+        let mut named = metered.clone();
+        named.ssid = Some("Home Network".into());
+        server.set(&named).unwrap();
+        let o = managed(&client);
+        let ap = "/org/freedesktop/NetworkManager/AccessPoint/2";
+        assert!(has(&o, ap, "org.freedesktop.NetworkManager.AccessPoint"));
+        let prop = |path: &str, iface: &str, name: &str| -> zbus::zvariant::OwnedValue {
+            client
+                .call_method(
+                    Some(NAME),
+                    path,
+                    Some("org.freedesktop.DBus.Properties"),
+                    "Get",
+                    &(iface, name),
+                )
+                .unwrap()
+                .body()
+                .deserialize()
+                .unwrap()
+        };
+        assert_eq!(
+            Vec::<u8>::try_from(prop(
+                ap,
+                "org.freedesktop.NetworkManager.AccessPoint",
+                "Ssid"
+            ))
+            .unwrap(),
+            b"Home Network"
+        );
+        assert_eq!(
+            OwnedObjectPath::try_from(prop(
+                "/org/freedesktop/NetworkManager/Devices/2",
+                "org.freedesktop.NetworkManager.Device.Wireless",
+                "ActiveAccessPoint"
+            ))
+            .unwrap()
+            .as_str(),
+            ap
+        );
+        assert_eq!(
+            String::try_from(prop(
+                "/org/freedesktop/NetworkManager/ActiveConnection/2",
+                "org.freedesktop.NetworkManager.Connection.Active",
+                "Id"
+            ))
+            .unwrap(),
+            "Home Network"
+        );
+
         // Mobile data: a new modem device takes its place.
         server.set(&net(true, true, "cellular")).unwrap();
         let o = managed(&client);
         assert!(!o.keys().any(|p| p.as_str() == dev));
+        assert!(!o.keys().any(|p| p.as_str().contains("/AccessPoint/")));
         assert!(has(
             &o,
-            "/org/freedesktop/NetworkManager/Devices/2",
+            "/org/freedesktop/NetworkManager/Devices/3",
             "org.freedesktop.NetworkManager.Device.Modem"
         ));
 

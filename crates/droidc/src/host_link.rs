@@ -129,6 +129,24 @@ pub enum HostMsg {
     /// Android's default network, served to GLib's network monitor as NetworkManager
     /// (see [`crate::network`]).
     Network(crate::network::Network),
+    /// The person's answer to a `verify-user` request (see [`crate::fprint`]).
+    UserVerified {
+        id: String,
+        ok: bool,
+    },
+    /// What the host keeps of the saved passwords, without the secrets (see [`crate::secrets`]).
+    /// Nothing kept yet is no `index`.
+    SecretsIndex {
+        #[serde(default)]
+        index: Option<String>,
+    },
+    /// The answer to `secrets-unlock`: with `ok` the person confirmed, and `data` is what was kept.
+    SecretsUnlocked {
+        id: String,
+        ok: bool,
+        #[serde(default)]
+        data: Option<String>,
+    },
     /// Android's orientation, light and proximity readings, for the iio-sensor-proxy stand-in.
     Sensors(crate::sensors::Reading),
     /// A tap on a mirrored notification: a button by its id, or the notification itself.
@@ -188,6 +206,20 @@ pub enum GuestMsg {
     OpenUri { uri: String },
     /// Keep the screen on (a desktop app holds an idle inhibitor), or let it sleep again.
     KeepAwake { on: bool },
+    /// A Linux app asked to share the screen (see [`crate::screencast`]): ask the person and run
+    /// `droidc camera-in --screen`, or stop sharing.
+    ScreenShare { on: bool },
+    /// Something in the guest asks for a fingerprint: have the person confirm on Android and
+    /// answer with `user-verified` (see [`crate::fprint`]).
+    VerifyUser { id: String },
+    /// The Secret Service stand-in is up: send `secrets-index` (see [`crate::secrets`]).
+    SecretsOpen,
+    /// A Linux app asks for the saved passwords: have the person confirm on Android and answer
+    /// with `secrets-unlocked`.
+    SecretsUnlock { id: String },
+    /// The saved passwords changed: keep these in place of the last ones, `index` to hand back
+    /// freely and `data` only after the person confirms.
+    SecretsSave { index: String, data: String },
     /// Show a guest notification, or update the one with the same key.
     Notify(Box<crate::notifications::Notification>),
     /// Take a guest notification down.
@@ -196,6 +228,9 @@ pub enum GuestMsg {
     FileChooser(crate::file_chooser::Request),
     /// An app finished writing a file saved through the picker: copy it back to Android.
     FileSaved { id: String, path: String },
+    /// Set Android's wallpaper to the image `name` in the picks directory's `wallpaper` folder
+    /// (see [`crate::wallpaper`]); `on` is `background`, `lockscreen` or `both`.
+    SetWallpaper { name: String, on: &'static str },
     /// The sensors something in the guest reads: listen to these and send `sensors` lines.
     SensorsWanted(crate::sensors::Wanted),
     /// A guest-runtime socket address, or null if the desktop has no usable AT-SPI bus.
@@ -577,6 +612,16 @@ pub struct Link {
     pub upower: Option<crate::upower::Server>,
     /// The power-profiles-daemon stand-in, likewise.
     pub power_profiles: Option<crate::power_profiles::Server>,
+    /// Kept so the location stand-in keeps serving.
+    pub geoclue: Option<crate::geoclue::Server>,
+    /// Kept so the Bluetooth stand-in keeps serving.
+    pub bluez: Option<crate::bluez::Server>,
+    /// Kept so the modem stand-in keeps serving.
+    pub modem: Option<crate::modem::Server>,
+    /// Kept so the fingerprint stand-in keeps serving, and to hand it the host's answers.
+    pub fprint: Option<crate::fprint::Server>,
+    /// The Secret Service stand-in, to hand it the host's index and answers.
+    pub secrets: Option<crate::secrets::Server>,
     /// The NetworkManager stand-in, likewise.
     pub network: Option<crate::network::Server>,
     /// The system bus, for login1's lock and idle hints.
@@ -600,6 +645,11 @@ impl Link {
             settings,
             upower: None,
             power_profiles: None,
+            geoclue: None,
+            bluez: None,
+            modem: None,
+            fprint: None,
+            secrets: None,
             network: None,
             system: None,
             sensors: None,
@@ -706,6 +756,25 @@ impl Link {
                     eprintln!("host-link: warn: a file chooser answer ({id}) nobody waits on");
                 }
             }
+            Ok(HostMsg::UserVerified { id, ok }) => {
+                if !self.fprint.as_ref().is_some_and(|f| f.answer(&id, ok)) {
+                    eprintln!("host-link: warn: a verification answer ({id}) nobody waits on");
+                }
+            }
+            Ok(HostMsg::SecretsIndex { index }) => {
+                if let Some(s) = &self.secrets {
+                    s.set_index(index.as_deref());
+                }
+            }
+            Ok(HostMsg::SecretsUnlocked { id, ok, data }) => {
+                if !self
+                    .secrets
+                    .as_ref()
+                    .is_some_and(|s| s.unlocked(&id, ok, data.as_deref()))
+                {
+                    eprintln!("host-link: warn: a saved-passwords answer ({id}) nobody waits on");
+                }
+            }
             Ok(HostMsg::Storage(st)) => self.storage(&st),
             Ok(HostMsg::AccessibilityBus) => {
                 if let Some(request) = &self.accessibility_requests {
@@ -761,6 +830,47 @@ fn system_bus() -> Result<zbus::blocking::Connection> {
     zbus::blocking::connection::Builder::address(addr.as_str())
         .and_then(|b| b.build())
         .map_err(|e| Error::internal(format!("system bus: {e}")))
+}
+
+/// Keeps Evolution Data Server's source for Android's calendar in step with whether the host gives
+/// one (see [`crate::calendar`]): now, and every half minute, since the person can allow or take
+/// back the calendar while the desktop runs.
+fn follow_calendar() {
+    let Some(config) = crate::calendar::config_home() else {
+        return;
+    };
+    let spawned = std::thread::Builder::new()
+        .name("calendar".into())
+        .spawn(move || {
+            let mut contacts = crate::contacts::State::default();
+            let mut bus: Option<zbus::blocking::Connection> = None;
+            let mut refused = 0;
+            loop {
+                let calendar = std::path::Path::new(crate::calendar::FILE);
+                if let Err(e) = crate::calendar::sync(&config, calendar) {
+                    eprintln!("host-link: warn: calendar: {e}");
+                    return;
+                }
+                // Contacts too (see [`crate::contacts`]); a book that keeps refusing is left alone.
+                if refused < 5 {
+                    bus = bus.or_else(|| zbus::blocking::Connection::session().ok());
+                    if let Some(bus) = &bus {
+                        let file = std::path::Path::new(crate::contacts::FILE);
+                        match crate::contacts::sync(bus, &config, file, &mut contacts) {
+                            Ok(_) => refused = 0,
+                            Err(e) => {
+                                refused += 1;
+                                eprintln!("host-link: warn: {e}");
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_secs(30));
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("host-link: warn: calendar: {e}");
+    }
 }
 
 /// Registers the FileChooser backend and, when that changed anything or `restart` is set (a new
@@ -1022,6 +1132,46 @@ pub fn run() -> Result<i32> {
             link.power_profiles = crate::power_profiles::Server::serve(conn.clone())
                 .map_err(|e| eprintln!("host-link: warn: power mode: {e}"))
                 .ok();
+            follow_calendar();
+            // Location: GeoClue from the host's files, on a connection of its own.
+            link.geoclue = system_bus()
+                .and_then(|c| crate::geoclue::Server::serve(c, crate::geoclue::FILES.into()))
+                .map_err(|e| eprintln!("host-link: warn: location: {e}"))
+                .ok();
+            // Bluetooth: what the phone is paired with, where the host says. Its own connection, for
+            // its object manager on /. Nothing to say (not allowed) is the usual case, so no warning.
+            if crate::bluez::read(std::path::Path::new(crate::bluez::FILES)).is_some() {
+                link.bluez = system_bus()
+                    .and_then(|c| crate::bluez::Server::serve(c, crate::bluez::FILES.into()))
+                    .map_err(|e| eprintln!("host-link: warn: bluetooth: {e}"))
+                    .ok();
+            }
+            // Fingerprint: Android's own confirmation, asked for over the link.
+            link.fprint = system_bus()
+                .and_then(|c| {
+                    let send = send.clone();
+                    let ask: crate::fprint::Ask = Arc::new(move |id: &str| {
+                        send(&GuestMsg::VerifyUser { id: id.to_string() })
+                    });
+                    crate::fprint::Server::serve(c, ask)
+                })
+                .map_err(|e| eprintln!("host-link: warn: fingerprint: {e}"))
+                .ok();
+            // The phone's operator and signal, where the host says; as quiet as Bluetooth without.
+            if crate::modem::read(std::path::Path::new(crate::modem::FILES)).is_some() {
+                link.modem = system_bus()
+                    .and_then(|c| {
+                        let send = send.clone();
+                        let dial: crate::modem::Dial = Arc::new(move |uri: &str| {
+                            send(&GuestMsg::OpenUri {
+                                uri: uri.to_string(),
+                            })
+                        });
+                        crate::modem::Server::serve(c, crate::modem::FILES.into(), Some(dial))
+                    })
+                    .map_err(|e| eprintln!("host-link: warn: modem: {e}"))
+                    .ok();
+            }
             // Its own connection: its object manager on /org/freedesktop lists only its objects.
             link.network = system_bus()
                 .and_then(crate::network::Server::serve)
@@ -1078,11 +1228,33 @@ pub fn run() -> Result<i32> {
         }
     };
 
+    // Saved passwords: kept by the host, on a session-bus connection of their own. A keyring that
+    // has the name keeps it.
+    link.secrets = zbus::blocking::Connection::session()
+        .map_err(|e| Error::internal(format!("session bus: {e}")))
+        .and_then(|c| {
+            let send = send.clone();
+            let host: crate::secrets::Host = Arc::new(move |ask| {
+                send(&match ask {
+                    crate::secrets::Ask::Unlock { id } => GuestMsg::SecretsUnlock { id },
+                    crate::secrets::Ask::Save { index, data } => {
+                        GuestMsg::SecretsSave { index, data }
+                    }
+                })
+            });
+            crate::secrets::Server::serve(c, host)
+        })
+        .map_err(|e| eprintln!("host-link: warn: saved passwords: {e}"))
+        .ok();
+
     send(&GuestMsg::Ready {
         version: crate::VERSION,
         protocol: crate::HOST_LINK_PROTOCOL,
         capabilities: crate::notifications::CAPABILITIES,
     })?;
+    if link.secrets.is_some() {
+        send(&GuestMsg::SecretsOpen)?;
+    }
     // Notifications: a bus monitor whose lines share stdout with ours, after `ready`.
     link.notifications = Some(crate::notifications::start(out.clone()));
     // Keep-awake: follows gnome-session's idle inhibitors, on the same connection. After `ready`, so
@@ -1096,6 +1268,12 @@ pub fn run() -> Result<i32> {
         });
         if let Err(e) = watched {
             eprintln!("host-link: warn: keep-awake: {e}");
+        }
+    }
+    // Haptics for phone shells, on the same connection (kept in `bus`).
+    if let Some(conn) = &bus {
+        if let Err(e) = crate::feedback::serve(conn, crate::feedback::FILE.into()) {
+            eprintln!("host-link: warn: haptics: {e}");
         }
     }
     link.accessibility_requests = Some(Box::new(accessibility_requests(send)));

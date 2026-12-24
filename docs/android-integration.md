@@ -74,6 +74,23 @@ a live bus check or a guarantee of successful launch. In particular, actual sess
 Flatpak runtime and permissions may differ, and user installations are checked across the guest
 homes because the inventory is not scoped to one user.
 
+## The microphone
+
+`droidc audio-in` is the mirror of `audio-out`: it creates a virtual PipeWire source (`selkie-in`),
+makes it the default, and plays into it the raw S16LE PCM the host writes to its stdin (48 kHz mono
+by default). The host starts it only after the person allowed the microphone and stops it by closing
+stdin, which removes the source again. Nothing reaches the guest that the host did not write there.
+Not yet run against a real guest.
+
+## The camera
+
+`droidc camera-in` gives the guest one PipeWire video source (`selkie-camera`) through the image's
+`gst-launch-1.0` and `pipewiresink mode=provide`, fed with the raw I420 frames the host writes to its
+stdin (640x480 at 15 fps by default). It prints `wanted 1` when a program connects to the camera and
+`wanted 0` when the last one leaves; the host turns the real camera on only in between, after the
+person allowed it, and until then the node shows black. Closing stdin removes the node. Needs
+GStreamer's PipeWire plugin in the image. Not yet run against a real guest.
+
 ## The host link
 
 `droidc host-link` is the one channel for everything above that is neither sound (`audio-out`) nor
@@ -87,6 +104,44 @@ the host already owns the process, so there is no peer to check and nothing to l
 - Guest to host (stdout): `ready` with droidc's `version` and host-link `protocol`, first; then `open-uri` (`uri`) for each link
   the desktop opens. host-link serves `dev.droidc.HostLink1.OpenUri` on the session bus for
   `droidc open` to call, and only passes the schemes in `open::SCHEMES` (no `file:`, no `intent:`).
+  Bluetooth is a read-only `org.bluez` (`bluez.rs`): one adapter and the phone's paired devices from
+  `/run/android/bluetooth`, served only when those files are readable as host-link starts. Nothing
+  can be powered, found, paired or connected from the guest.
+  The phone's operator and signal are a read-only `org.freedesktop.ModemManager1` (`modem.rs`): one
+  modem from `/run/android/telephony`, served only when those files say something as host-link
+  starts. No SIM or messaging. `Modem.Voice` only starts a call: a call's `Start` goes to the host
+  as a `tel:` link for Android's dialer to confirm, and the call object ends there.
+  Haptics are `org.sigxcpu.Feedback` on the session bus (`feedback.rs`): a feedbackd event or a
+  `Vibrate` pattern becomes milliseconds written to `/run/android/haptics/vibrate`, which buzzes
+  the phone where the host made that file writable. No sounds or LEDs.
+  A fingerprint is `net.reactivated.Fprint` (`fprint.rs`): `VerifyStart` sends the host
+  `verify-user {id}`, and its `user-verified {id, ok}` answer becomes `VerifyStatus`. Nothing is
+  enrolled or stored; an image uses it only if `pam_fprintd` is in its PAM stack.
+  Saved passwords are the Secret Service, `org.freedesktop.secrets`, on the session bus
+  (`secrets.rs`): one `login` collection, also the `default` alias, whose items the host keeps.
+  `secrets-open` asks for `secrets-index {index}` (labels and attributes, so searches find items
+  locked); running an unlock prompt sends `secrets-unlock {id}`, answered after Android's
+  confirmation by `secrets-unlocked {id, ok, data}`; every change sends `secrets-save {index, data}`
+  whole. Sessions are `plain` or `dh-ietf1024-sha256-aes128-cbc-pkcs7` (`secret_dh.rs`), which some
+  clients insist on; a keyring that owns the name stays.
+  Sharing the screen is `org.freedesktop.impl.portal.ScreenCast` (`screencast.rs`), beside the file
+  chooser: `Start` sends `screen-share {on: true}` and waits a minute for the node of
+  `droidc camera-in --screen` (`selkie-screen`); closing the session sends `{on: false}`. No
+  `portals.conf` preference is written for it, so a desktop's own backend stays in charge.
+  The calendar needs no stand-in: while `/run/android/calendar/upcoming` holds a calendar,
+  `calendar.rs` keeps one read-only source for the image's own Evolution Data Server
+  (`~/.config/evolution/sources/droidc-android-calendar.source`) pointing at it.
+  Contacts are copied (`contacts.rs`): an address book source `droidc-android-contacts` is written
+  and, over the session bus, filled from `/run/android/contacts/all` whenever that changes; taken
+  back, the book is emptied and its source removed.
+  Location is `org.freedesktop.GeoClue2` on the system bus (`geoclue.rs`), read from the host's
+  `/run/android/location` files every few seconds while a client is started; with no fix there
+  (`unknown`) a client simply gets none. There is no agent: the person's answer is the host's.
+  "Set as wallpaper" goes through `org.freedesktop.impl.portal.Wallpaper`, served beside the
+  FileChooser (`wallpaper.rs`): the image is copied to `wallpaper/image` in the picks directory and
+  one `set-wallpaper` line (`name`, `on`) tells the host, which decides whether to apply it.
+  `android-app://<package>` is one of them (capability `open-android-app`): the host starts that
+  package's launcher activity and nothing else.
   The host opens it with `ACTION_VIEW`. `ready` comes after the bus name is taken, so a host that has
   seen it can rely on links working. `keep-awake` (`on`) follows bit 8 (idle) of gnome-session's
   `InhibitedActions`; it is sent only when it changes, starting from off.

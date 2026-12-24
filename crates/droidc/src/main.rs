@@ -80,13 +80,34 @@ enum Cmd {
         #[arg(long)]
         available: bool,
     },
+    /// Download an image and check its signature, without unpacking it or changing any container
+    Pull {
+        reference: String,
+        /// os/arch, default from uname(2)
+        #[arg(long)]
+        platform: Option<String>,
+    },
     /// Remove unreferenced deployments and blobs
-    Gc,
+    Gc {
+        /// Also forget images that `pull` downloaded, freeing those no container uses
+        #[arg(long)]
+        pulled: bool,
+        /// Also remove the version this container could go back to
+        #[arg(long)]
+        drop_previous: bool,
+        /// Only say what would be removed and how much that frees
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// How to enter the current deployment
     ShellSpec {
         /// proot|chroot (chroot needs real root)
         #[arg(long, default_value = "proot")]
         launcher: String,
+        /// Show the guest only this container's own state, not the other containers, the blob
+        /// store or the trust policy
+        #[arg(long)]
+        sealed: bool,
     },
     /// Detected platform and probed host capabilities
     Platform,
@@ -98,6 +119,8 @@ enum Cmd {
         #[arg(long)]
         undo: bool,
     },
+    /// (as root) whether `enter --seal` would work for the current deployment on this kernel
+    SealCheck,
     /// (as root) run a command in the current deployment: namespaces + chroot, no proot
     Enter {
         /// Extra bind after the deployment's, HOST:/GUEST (repeatable)
@@ -109,6 +132,15 @@ enum Cmd {
         /// Hostname in the new UTS namespace
         #[arg(long)]
         hostname: Option<String>,
+        /// Seal the container: a user namespace with ids of its own, so guest root is nobody
+        /// outside it
+        #[arg(long)]
+        seal: bool,
+        /// Run the command in the container a running `enter` already made, instead of making
+        /// another: that `enter`'s process id, or a file that holds it (waited for, for a
+        /// container that is still starting)
+        #[arg(long, value_name = "PID|FILE", conflicts_with_all = ["seal", "hostname", "binds"])]
+        join: Option<String>,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         cmd: Vec<String>,
     },
@@ -160,6 +192,19 @@ enum Cmd {
         #[arg(long)]
         stay: bool,
     },
+    /// (inside the guest) run the container's user timers, where `systemd --user` doesn't
+    #[command(name = "user-manager", hide = true)]
+    UserManager,
+    /// (inside the guest) publish when `systemd --user`'s next timer elapses
+    #[command(name = "user-timers", hide = true)]
+    UserTimers,
+    /// (as root, on the host) make kernel input devices for game controllers read from stdin
+    #[command(hide = true)]
+    Gamepad {
+        /// A running container's pid file: the devices' nodes are put in its /dev/input
+        #[arg(long)]
+        join: Option<String>,
+    },
     /// (inside the guest) show a headless session compositor on the host compositor
     Bridge {
         #[arg(long, default_value_t = 1280)]
@@ -195,6 +240,46 @@ enum Cmd {
         /// Recorder latency, as pw-record takes it
         #[arg(long, default_value = "20ms")]
         latency: String,
+        /// Seconds to wait for the guest's PipeWire
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+    },
+    /// (inside the guest) give the guest a microphone: a PipeWire source made the default, fed with
+    /// raw S16LE PCM from stdin; status goes to stderr
+    #[command(name = "audio-in")]
+    AudioIn {
+        /// `node.name` of the source to create (or reuse)
+        #[arg(long, default_value = "selkie-in")]
+        source: String,
+        #[arg(long, default_value_t = 48_000)]
+        rate: u32,
+        /// 1 or 2
+        #[arg(long, default_value_t = 1)]
+        channels: u32,
+        /// Player latency, as pw-play takes it
+        #[arg(long, default_value = "20ms")]
+        latency: String,
+        /// Seconds to wait for the guest's PipeWire
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+    },
+    /// (inside the guest) give the guest a camera: a PipeWire video source fed with raw I420 frames
+    /// from stdin; `wanted 1` / `wanted 0` on stdout as programs connect to it and leave
+    #[command(name = "camera-in")]
+    CameraIn {
+        /// `node.name` of the camera
+        #[arg(long, default_value = "selkie-camera")]
+        node: String,
+        /// The frames are the Android screen: the node is named for the ScreenCast portal unless
+        /// --node says otherwise, and is not offered as a camera
+        #[arg(long)]
+        screen: bool,
+        #[arg(long, default_value_t = 640)]
+        width: u32,
+        #[arg(long, default_value_t = 480)]
+        height: u32,
+        #[arg(long, default_value_t = 15)]
+        fps: u32,
         /// Seconds to wait for the guest's PipeWire
         #[arg(long, default_value_t = 60)]
         timeout: u64,
@@ -496,6 +581,7 @@ fn run(cli: &Cli, em: &Emitter) -> Result<(&'static str, Value)> {
                 "version": droidc::VERSION,
                 "git_rev": droidc::git_rev(),
                 "host_link_protocol": droidc::HOST_LINK_PROTOCOL,
+                "features": droidc::FEATURES,
             }),
         ));
     }
@@ -544,14 +630,45 @@ fn run(cli: &Cli, em: &Emitter) -> Result<(&'static str, Value)> {
         Cmd::Rollback => Ok(("rollback", deploy::rollback(&root, em)?)),
         Cmd::Status => Ok(("status", status::status(&root)?)),
         Cmd::Apps { available } => Ok(("apps", apps::list(&root, *available)?)),
-        Cmd::Gc => Ok(("gc", deploy::gc(&root, em)?)),
-        Cmd::ShellSpec { launcher } => {
+        Cmd::Pull {
+            reference,
+            platform,
+        } => Ok((
+            "pull",
+            deploy::pull(
+                &root,
+                em,
+                reference,
+                platform.as_deref().map(Platform::parse).transpose()?,
+                &http,
+            )?,
+        )),
+        Cmd::Gc {
+            pulled,
+            drop_previous,
+            dry_run,
+        } => Ok((
+            "gc",
+            match (*dry_run, *pulled, *drop_previous) {
+                (true, p, d) => deploy::gc_plan(&root, em, p, d)?,
+                (false, true, true) => {
+                    return Err(Error::invalid(
+                        "use --pulled and --drop-previous one at a time",
+                    ))
+                }
+                (false, false, true) => deploy::gc_dropping_previous(&root, em)?,
+                (false, true, false) => deploy::gc_with_pulled(&root, em)?,
+                (false, false, false) => deploy::gc(&root, em)?,
+            },
+        )),
+        Cmd::ShellSpec { launcher, sealed } => {
             let l = status::Launcher::parse(launcher)
                 .ok_or_else(|| Error::invalid(format!("unknown --launcher '{launcher}'")))?;
-            Ok((
-                "shell-spec",
-                serde_json::to_value(status::shell_spec(&root, l)?)?,
-            ))
+            let mut spec = status::shell_spec(&root, l)?;
+            if *sealed {
+                spec = status::seal(&root, spec)?;
+            }
+            Ok(("shell-spec", serde_json::to_value(spec)?))
         }
         Cmd::Platform => {
             let mut data = serde_json::to_value(Platform::detect()?)?;
@@ -565,6 +682,7 @@ fn run(cli: &Cli, em: &Emitter) -> Result<(&'static str, Value)> {
         )),
         Cmd::FixOwnership { undo: false } => Ok(("fix-ownership", ownership::fix(&root, &l2s)?)),
         Cmd::FixOwnership { undo: true } => Ok(("fix-ownership", ownership::undo(&root)?)),
+        Cmd::SealCheck => Ok(("seal-check", droidc::seal::check(&root)?)),
         Cmd::Container {
             action: ContainerCmd::List,
         } => Ok(("container", deploy::list_containers(&root))),
@@ -579,10 +697,15 @@ fn run(cli: &Cli, em: &Emitter) -> Result<(&'static str, Value)> {
         | Cmd::ProbeUserNamespace
         | Cmd::Supervise { .. }
         | Cmd::UserServices { .. }
+        | Cmd::UserManager
+        | Cmd::UserTimers
+        | Cmd::Gamepad { .. }
         | Cmd::SpawnServer { .. }
         | Cmd::Spawn { .. }
         | Cmd::Bridge { .. }
         | Cmd::AudioOut { .. }
+        | Cmd::AudioIn { .. }
+        | Cmd::CameraIn { .. }
         | Cmd::Media { .. }
         | Cmd::Login1
         | Cmd::HostLink
@@ -686,20 +809,29 @@ fn main() {
                 droidc::usersvc::run(*systemd, root.as_ref(), *stay),
             ))
         }
+        Cmd::UserManager => Some(("user-manager", droidc::manager::run())),
+        Cmd::UserTimers => Some(("user-timers", droidc::manager::follow_systemd())),
+        Cmd::Gamepad { join } => Some(("gamepad", droidc::gamepad::run(join.as_deref()))),
         Cmd::Enter {
             binds,
             env,
             hostname,
+            seal,
+            join,
             cmd,
         } => {
             let opts = enter::EnterOpts {
                 binds: binds.clone(),
                 env: env.clone(),
                 hostname: hostname.clone(),
+                seal: *seal,
             };
             Some((
                 "enter",
-                target(&cli).and_then(|root| enter::enter(&root, &opts, cmd)),
+                target(&cli).and_then(|root| match join {
+                    Some(pid) => enter::join(&root, &opts, pid, cmd),
+                    None => enter::enter(&root, &opts, cmd),
+                }),
             ))
         }
         Cmd::EnterInit { plan, cmd } => Some(("enter", enter::init(plan, cmd))),
@@ -758,6 +890,58 @@ fn main() {
             Ok(code) => std::process::exit(code),
             Err(e) => {
                 eprintln!("droidc audio-out: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Cmd::AudioIn {
+        source,
+        rate,
+        channels,
+        latency,
+        timeout,
+    } = &cli.cmd
+    {
+        let opts = droidc::audio_in::Opts {
+            source: source.clone(),
+            rate: *rate,
+            channels: *channels,
+            latency: latency.clone(),
+            timeout: std::time::Duration::from_secs(*timeout),
+        };
+        match droidc::audio_in::run(&opts) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                eprintln!("droidc audio-in: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Cmd::CameraIn {
+        node,
+        screen,
+        width,
+        height,
+        fps,
+        timeout,
+    } = &cli.cmd
+    {
+        let opts = droidc::camera_in::Opts {
+            node: if *screen && node == "selkie-camera" {
+                droidc::screencast::NODE.into()
+            } else {
+                node.clone()
+            },
+            screen: *screen,
+            width: *width,
+            height: *height,
+            fps: *fps,
+            timeout: std::time::Duration::from_secs(*timeout),
+        };
+        match droidc::camera_in::run(&opts) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                eprintln!("droidc camera-in: {e}");
                 std::process::exit(1);
             }
         }

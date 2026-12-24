@@ -893,6 +893,15 @@ fn apply_ownership_if_needed(
     Ok(r)
 }
 
+/// Whether upgrading a deployment that was switched with `--insecure-allow-unsigned` may skip the
+/// signature check again. Only while no policy entry covers its image: once one does, the upgrade
+/// must verify like any other, and the new deployment is recorded as verified. Otherwise a
+/// container installed unsigned would never be checked again, whatever its publisher signs later.
+fn upgrade_stays_unverified(policy: &Policy, image_ref: &str) -> Result<bool> {
+    let image = ImageRef::parse(image_ref)?;
+    Ok(policy.find(&image.full_name()).is_none())
+}
+
 pub fn upgrade(target: &Root, em: &Emitter, http: HttpConfig, l2s_prefix: &str) -> Result<Value> {
     let (root, _lock) = open_root(target)?;
     recover(&root, em)?;
@@ -900,9 +909,25 @@ pub fn upgrade(target: &Root, em: &Emitter, http: HttpConfig, l2s_prefix: &str) 
         .current_id()
         .ok_or_else(|| Error::not_found("no current deployment to upgrade"))?;
     let rec = root.read_record(&cur)?;
+    let insecure = rec.insecure
+        && {
+            let skip = upgrade_stays_unverified(&load_policy(&root)?, &rec.image_ref)?;
+            if skip {
+                em.warn(&format!(
+                "no trust policy covers {}: upgrading without a signature check, as it was installed",
+                rec.image_ref
+            ));
+            } else {
+                em.info(&format!(
+                "{} was installed without a signature check, and the trust policy covers it now: checking its signature",
+                rec.image_ref
+            ));
+            }
+            skip
+        };
     let opts = SwitchOpts {
         reference: rec.image_ref.clone(),
-        insecure: rec.insecure,
+        insecure,
         platform: Some(Platform::parse(&rec.platform)?),
         links: LinkKind::parse(&rec.stats.link_strategy).unwrap_or(LinkKind::Auto),
         http,
@@ -1040,6 +1065,171 @@ pub fn gc(target: &Root, em: &Emitter) -> Result<Value> {
     gc_locked(&root, em)
 }
 
+// ------------------------------------------------------------------ pull
+
+/// An image `pull` downloaded ahead of any container using it, as noted under [`Root::pulled`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct Pulled {
+    pub image_ref: String,
+    pub manifest_digest: String,
+    pub config_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_digest: Option<String>,
+    pub platform: String,
+    /// The compressed size of its layers.
+    pub bytes: u64,
+    pub pulled_at: String,
+    pub signature: SignatureInfo,
+}
+
+/// Download an image and check its signature without unpacking or activating it, so a later
+/// `switch` to it has nothing left to fetch. The signature is always required: an image nobody
+/// trusts is not kept around on the chance that it is wanted.
+pub fn pull(
+    target: &Root,
+    em: &Emitter,
+    reference: &str,
+    platform: Option<Platform>,
+    http: &HttpConfig,
+) -> Result<Value> {
+    let (root, _lock) = open_root(target)?;
+    recover(&root, em)?;
+    let reg = Registry::new(http)?;
+    let plat = match platform {
+        Some(p) => p,
+        None => Platform::detect()?,
+    };
+    let image = ImageRef::parse(reference)?;
+    em.progress("resolve", 0, 1, "layers", &format!("resolving {reference}"));
+    let res = reg.resolve(&image, &plat)?;
+    em.progress(
+        "resolve",
+        1,
+        1,
+        "layers",
+        &format!("{reference} -> {}", res.manifest_digest),
+    );
+    em.progress("verify", 0, 1, "layers", "checking cosign signature");
+    let policy = load_policy(&root)?;
+    let sig = verify_image(&reg, &policy, &res, em)?;
+    em.progress(
+        "verify",
+        1,
+        1,
+        "layers",
+        &format!("verified ({})", sig.mode),
+    );
+
+    let uncached: u64 = res
+        .manifest
+        .layers
+        .iter()
+        .filter(|l| !root.blob(&l.digest).is_file())
+        .map(|l| l.size)
+        .sum();
+    let free = fsutil::free_space(&root.path)?;
+    if free < uncached {
+        return Err(Error::storage(format!(
+            "not enough free space under {}: the download needs {} MiB, have {} MiB",
+            root.path.display(),
+            uncached >> 20,
+            free >> 20
+        )));
+    }
+    // The note goes first: a gc that another container runs mid-download then keeps what is here.
+    store_bytes(&root, &res.manifest_digest, &res.manifest_bytes)?;
+    store_bytes(&root, &res.manifest.config.digest, &res.config_bytes)?;
+    if let (Some(d), Some(b)) = (&res.index_digest, &res.index_bytes) {
+        store_bytes(&root, d, b)?;
+    }
+    let note = Pulled {
+        image_ref: reference.to_string(),
+        manifest_digest: res.manifest_digest.clone(),
+        config_digest: res.manifest.config.digest.clone(),
+        index_digest: res.index_digest.clone(),
+        platform: res.platform.to_string(),
+        bytes: res.manifest.layers.iter().map(|l| l.size).sum(),
+        pulled_at: now_rfc3339(),
+        signature: sig,
+    };
+    write_pulled(&root, &note)?;
+    let dl = download_layers(&root, em, &reg, &res)?;
+    Ok(json!({"pulled": note, "download_bytes": dl}))
+}
+
+fn pulled_path(root: &Root, manifest_digest: &str) -> PathBuf {
+    root.pulled().join(format!(
+        "{}.json",
+        manifest_digest
+            .strip_prefix("sha256:")
+            .unwrap_or(manifest_digest)
+    ))
+}
+
+fn write_pulled(root: &Root, note: &Pulled) -> Result<()> {
+    fs::create_dir_all(root.pulled()).context(root.pulled().display())?;
+    let p = pulled_path(root, &note.manifest_digest);
+    let tmp = p.with_extension("json.tmp");
+    fs::write(
+        &tmp,
+        serde_json::to_vec_pretty(note).expect("note serializes"),
+    )
+    .context(tmp.display())?;
+    fs::rename(&tmp, &p).context(p.display())?;
+    Ok(())
+}
+
+/// Every image `pull` noted. A note that doesn't parse is skipped: it then keeps nothing.
+pub fn pulled(root: &Root) -> Vec<Pulled> {
+    let mut out: Vec<Pulled> = fs::read_dir(root.pulled())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| serde_json::from_slice(&fs::read(e.path()).ok()?).ok())
+        .collect();
+    out.sort_by(|a, b| a.image_ref.cmp(&b.image_ref));
+    out
+}
+
+/// The blobs the pulled images need, so gc keeps them. A manifest that can't be read keeps only
+/// what the note names.
+fn pulled_blobs(root: &Root) -> HashSet<String> {
+    let h = |d: &str| d.strip_prefix("sha256:").unwrap_or(d).to_string();
+    let mut set = HashSet::new();
+    for p in pulled(root) {
+        set.insert(h(&p.manifest_digest));
+        set.insert(h(&p.config_digest));
+        if let Some(i) = &p.index_digest {
+            set.insert(h(i));
+        }
+        let layers = fs::read(root.blob(&p.manifest_digest))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Manifest>(&b).ok())
+            .map(|m| m.layers)
+            .unwrap_or_default();
+        for l in layers {
+            set.insert(h(&l.digest));
+        }
+    }
+    set
+}
+
+/// `gc --pulled`: forget every pulled image first, so the gc frees what no container uses.
+pub fn gc_with_pulled(target: &Root, em: &Emitter) -> Result<Value> {
+    let (root, _lock) = open_root(target)?;
+    recover(&root, em)?;
+    let forgotten = pulled(&root).len();
+    match fs::remove_dir_all(root.pulled()) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context(root.pulled().display()),
+    }
+    let mut g = gc_locked(&root, em)?;
+    g["pulled_forgotten"] = json!(forgotten);
+    Ok(g)
+}
+
 fn referenced_blobs(root: &Root, ids: &[String]) -> Option<HashSet<String>> {
     let mut set = HashSet::new();
     for id in ids {
@@ -1059,11 +1249,61 @@ fn referenced_blobs(root: &Root, ids: &[String]) -> Option<HashSet<String>> {
     Some(set)
 }
 
+/// What [`gc`] would remove, without removing anything: its answer, with `"dry_run": true`.
+/// `pulled` and `drop_previous` ask about [`gc_with_pulled`] and [`gc_dropping_previous`].
+pub fn gc_plan(target: &Root, em: &Emitter, pulled: bool, drop_previous: bool) -> Result<Value> {
+    let (root, _lock) = open_root(target)?;
+    let mut g = collect(
+        &root,
+        em,
+        Collect {
+            dry_run: true,
+            without_pulled: pulled,
+            without_previous: drop_previous,
+        },
+    )?;
+    g["dry_run"] = json!(true);
+    Ok(g)
+}
+
+/// Forget the version this container could go back to, then [`gc`]. The container keeps running
+/// what it runs; it only can't `rollback` until it is updated again.
+pub fn gc_dropping_previous(target: &Root, em: &Emitter) -> Result<Value> {
+    let (root, _lock) = open_root(target)?;
+    recover(&root, em)?;
+    let dropped = root.previous_id();
+    if dropped.is_none() {
+        return Err(Error::not_found("this container keeps no previous version"));
+    }
+    fs::remove_file(root.previous_link()).context(root.previous_link().display())?;
+    let mut g = gc_locked(&root, em)?;
+    g["previous_dropped"] = json!(dropped);
+    Ok(g)
+}
+
 pub fn gc_locked(root: &Root, em: &Emitter) -> Result<Value> {
-    em.progress("gc", 0, 1, "files", "collecting garbage");
+    collect(root, em, Collect::default())
+}
+
+#[derive(Default, Clone, Copy)]
+struct Collect {
+    /// Count what would go, and remove nothing.
+    dry_run: bool,
+    /// Count as if no image had been pulled ahead of use. Only for a dry run.
+    without_pulled: bool,
+    /// Count as if this container kept no previous version. Only for a dry run.
+    without_previous: bool,
+}
+
+fn collect(root: &Root, em: &Emitter, how: Collect) -> Result<Value> {
+    if !how.dry_run {
+        em.progress("gc", 0, 1, "files", "collecting garbage");
+    }
     let mut keep: Vec<String> = Vec::new();
     keep.extend(root.current_id());
-    keep.extend(root.previous_id());
+    if !how.without_previous {
+        keep.extend(root.previous_id());
+    }
     let mut removed = Vec::new();
     let mut in_use = Vec::new();
     let mut freed = 0u64;
@@ -1073,18 +1313,22 @@ pub fn gc_locked(root: &Root, em: &Emitter) -> Result<Value> {
             if !keep.contains(&name) && root.deployment_in_use(&name) {
                 // A session or the container's user services still run on it: deleting it would
                 // leave them on a rootfs that is gone. A later gc collects it once they have ended.
-                em.warn(&format!(
-                    "deployment {name} is still in use by a running session; kept until it ends"
-                ));
+                if !how.dry_run {
+                    em.warn(&format!(
+                        "deployment {name} is still in use by a running session; kept until it ends"
+                    ));
+                }
                 in_use.push(name);
             } else if !keep.contains(&name) {
                 freed += fsutil::disk_usage(&e.path());
-                fsutil::rmtree(&e.path())?;
+                if !how.dry_run {
+                    fsutil::rmtree(&e.path())?;
+                }
                 removed.push(name);
             }
         }
     }
-    if root.read_pending()?.is_none() {
+    if !how.dry_run && root.read_pending()?.is_none() {
         clear_staging(root)?;
     }
     let mut blobs_removed = 0u64;
@@ -1095,41 +1339,53 @@ pub fn gc_locked(root: &Root, em: &Emitter) -> Result<Value> {
         containers.push(root.clone());
     }
     let refs = containers.iter().try_fold(HashSet::new(), |mut acc, c| {
-        let ids: Vec<String> = c.current_id().into_iter().chain(c.previous_id()).collect();
+        let previous = c
+            .previous_id()
+            .filter(|_| !(how.without_previous && c.cdir == root.cdir));
+        let ids: Vec<String> = c.current_id().into_iter().chain(previous).collect();
         acc.extend(referenced_blobs(c, &ids)?);
         Some(acc)
     });
     match refs {
-        Some(refs) => {
+        Some(mut refs) => {
+            if !how.without_pulled {
+                refs.extend(pulled_blobs(root));
+            }
             if let Ok(rd) = fs::read_dir(root.blobs()) {
                 for e in rd.flatten() {
                     let name = e.file_name().to_string_lossy().into_owned();
                     if !refs.contains(&name) {
                         freed += e.metadata().map(|m| m.len()).unwrap_or(0);
-                        fs::remove_file(e.path())?;
+                        if !how.dry_run {
+                            fs::remove_file(e.path())?;
+                        }
                         blobs_removed += 1;
                     }
                 }
             }
             if let Ok(rd) = fs::read_dir(root.blob_tmp()) {
                 for e in rd.flatten() {
-                    let _ = fs::remove_file(e.path());
+                    if !how.dry_run {
+                        let _ = fs::remove_file(e.path());
+                    }
                 }
             }
         }
         None => em.warn("could not read manifests of kept deployments; blob GC skipped"),
     }
-    em.progress(
-        "gc",
-        1,
-        1,
-        "files",
-        &format!(
-            "removed {} deployments, {} blobs",
-            removed.len(),
-            blobs_removed
-        ),
-    );
+    if !how.dry_run {
+        em.progress(
+            "gc",
+            1,
+            1,
+            "files",
+            &format!(
+                "removed {} deployments, {} blobs",
+                removed.len(),
+                blobs_removed
+            ),
+        );
+    }
     Ok(
         json!({"deployments_removed": removed, "deployments_in_use": in_use, "blobs_removed": blobs_removed, "bytes_freed": freed}),
     )
@@ -1427,6 +1683,65 @@ mod tests {
     }
 
     #[test]
+    fn gc_keeps_a_pulled_images_blobs_until_it_is_forgotten() {
+        let (_d, root, ld) = setup();
+        let (em, _) = capture();
+        do_install(&root, &ld, "aaaa", image("A", "motd-A"), LinkKind::Copy);
+        // The installed deployment's own manifest, so gc can tell which blobs are in use at all.
+        let digest = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        fs::create_dir_all(root.blobs()).unwrap();
+        let own = json!({"config": {"digest": digest('c'), "size": 1}, "layers": []});
+        fs::write(
+            root.blob(&rec("aaaa").manifest_digest),
+            serde_json::to_vec(&own).unwrap(),
+        )
+        .unwrap();
+        // An image pulled ahead of use: its manifest names a config and one layer.
+        let (manifest, config, layer, stray) = (digest('5'), digest('6'), digest('7'), digest('8'));
+        let m = json!({"schemaVersion": 2,
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": config, "size": 2},
+            "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": layer, "size": 5}]});
+        fs::write(root.blob(&manifest), serde_json::to_vec(&m).unwrap()).unwrap();
+        fs::write(root.blob(&config), b"{}").unwrap();
+        fs::write(root.blob(&layer), b"layer").unwrap();
+        fs::write(root.blob(&stray), b"stray").unwrap();
+        let note = Pulled {
+            image_ref: "ghcr.io/pinniped-os/monk:latest".into(),
+            manifest_digest: manifest.clone(),
+            config_digest: config.clone(),
+            index_digest: None,
+            platform: "linux/arm64".into(),
+            bytes: 5,
+            pulled_at: now_rfc3339(),
+            signature: SignatureInfo::none(),
+        };
+        write_pulled(&root, &note).unwrap();
+        assert_eq!(pulled(&root), vec![note]);
+
+        // The gc a switch runs keeps the pulled image and still drops what nothing names.
+        gc(&root, &em).unwrap();
+        for kept in [&manifest, &config, &layer] {
+            assert!(root.blob(kept).is_file(), "{kept}");
+        }
+        assert!(!root.blob(&stray).exists());
+        // A note that doesn't parse keeps nothing and breaks nothing.
+        fs::write(root.pulled().join("junk.json"), b"not json").unwrap();
+        gc(&root, &em).unwrap();
+        assert!(root.blob(&layer).is_file());
+
+        // Forgetting the pulled images frees them, and leaves the installed container alone.
+        let g = gc_with_pulled(&root, &em).unwrap();
+        assert_eq!(g["pulled_forgotten"], 1);
+        for gone in [&manifest, &config, &layer] {
+            assert!(!root.blob(gone).exists(), "{gone}");
+        }
+        assert!(pulled(&root).is_empty());
+        assert_eq!(root.current_id().as_deref(), Some("aaaa"));
+        assert!(root.deployment("aaaa").join("rootfs").is_dir());
+        assert!(root.blob(&rec("aaaa").manifest_digest).is_file());
+    }
+
+    #[test]
     fn gc_keeps_a_deployment_something_still_runs_on() {
         let (_d, root, ld) = setup();
         let (em, _) = capture();
@@ -1466,6 +1781,59 @@ mod tests {
         assert_eq!(g["blobs_removed"], 1);
         assert!(root.blob(&l1).exists());
         assert!(!root.blobs().join("2".repeat(64)).exists());
+    }
+
+    #[test]
+    fn gc_plan_counts_what_gc_frees_and_removes_nothing() {
+        let (_d, root, ld) = setup();
+        let (em, _) = capture();
+        do_install(&root, &ld, "aaaa", image("A", "x"), LinkKind::Copy);
+        do_install(&root, &ld, "bbbb", image("B", "y"), LinkKind::Copy);
+        let (la, lb) = ("1".repeat(64), "2".repeat(64));
+        write_manifest(&root, "aaaa", &la);
+        write_manifest(&root, "bbbb", &lb);
+        fs::write(root.blobs().join("3".repeat(64)), b"orphan").unwrap();
+
+        let plan = gc_plan(&root, &em, false, false).unwrap();
+        assert_eq!(plan["dry_run"], true);
+        assert_eq!(plan["bytes_freed"], 6);
+        assert_eq!(plan["deployments_removed"], json!([]));
+        let dropping = gc_plan(&root, &em, false, true).unwrap();
+        assert_eq!(dropping["deployments_removed"], json!(["aaaa"]));
+        assert!(root.blobs().join("3".repeat(64)).exists());
+        assert_eq!(root.previous_id().as_deref(), Some("aaaa"));
+
+        // The plan is what then happens.
+        let g = gc_dropping_previous(&root, &em).unwrap();
+        assert_eq!(g["previous_dropped"], "aaaa");
+        assert_eq!(g["bytes_freed"], dropping["bytes_freed"]);
+        assert_eq!(g["blobs_removed"], dropping["blobs_removed"]);
+        assert!(root.previous_id().is_none());
+        assert!(!root.deployment("aaaa").exists());
+        assert!(!root.blob(&la).exists() && root.blob(&lb).exists());
+        assert_eq!(root.current_id().as_deref(), Some("bbbb"));
+        assert_eq!(
+            gc_dropping_previous(&root, &em).unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn dropping_one_containers_previous_leaves_the_others_layers() {
+        let (_d, root, ld) = setup();
+        let (em, _) = capture();
+        let dev = container(&root, "dev");
+        for c in [&root, &dev] {
+            do_install(c, &ld, "aaaa", image("A", "x"), LinkKind::Copy);
+            do_install(c, &ld, "bbbb", image("B", "y"), LinkKind::Copy);
+        }
+        let la = "1".repeat(64);
+        write_manifest(&root, "aaaa", &la);
+        write_manifest(&root, "bbbb", &"2".repeat(64));
+        gc_dropping_previous(&dev, &em).unwrap();
+        // `default` can still go back to it.
+        assert!(root.blob(&la).exists());
+        assert_eq!(root.previous_id().as_deref(), Some("aaaa"));
     }
 
     /// A manifest blob for `id` whose only layer is `layer` (64 hex chars).
@@ -1744,6 +2112,60 @@ mod tests {
     }
 
     #[test]
+    fn a_sealed_spec_shows_a_guest_only_its_own_containers_state() {
+        let (_d, root, ld) = setup();
+        do_install(&root, &ld, "aaaa", image("A", "x"), LinkKind::Copy);
+        let work = Root::with_container(&root.path, "work").unwrap();
+        work.init().unwrap();
+        do_install(&work, &ld, "bbbb", image("B", "y"), LinkKind::Copy);
+        fs::write(root.policy(), b"{}").unwrap();
+        let guests = |r: &Root| -> Vec<(String, String)> {
+            let spec = crate::status::shell_spec(r, Launcher::Proot).unwrap();
+            crate::status::seal(r, spec)
+                .unwrap()
+                .binds
+                .into_iter()
+                .map(|b| (b.guest, b.host))
+                .collect()
+        };
+        // A named container: its own directory, where the guest's droidc looks for it, and no
+        // bind of the root.
+        let named = guests(&work);
+        assert!(named.iter().all(|(g, _)| g != "/run/droidc/root"));
+        let own = named
+            .iter()
+            .find(|(g, _)| g == "/run/droidc/root/containers/work")
+            .expect("its own state");
+        assert!(own.1.ends_with("containers/work"), "{}", own.1);
+        // The default container lives in the root: the root stays, with everything that isn't its
+        // own covered by something empty.
+        let default = guests(&root);
+        assert!(default.iter().any(|(g, _)| g == "/run/droidc/root"));
+        for hidden in ["containers", "blobs", "policy.json"] {
+            let (_, host) = default
+                .iter()
+                .find(|(g, _)| g == &format!("/run/droidc/root/{hidden}"))
+                .unwrap_or_else(|| panic!("{hidden} is not covered"));
+            let p = Path::new(host);
+            assert!(p.starts_with(std::path::absolute(root.cdir.join("sealed")).unwrap()));
+            let nothing = if p.is_dir() {
+                fs::read_dir(p).unwrap().next().is_none()
+            } else {
+                fs::read(p).unwrap().is_empty()
+            };
+            assert!(nothing, "{hidden} is covered by something that isn't empty");
+        }
+        // Nothing to cover where nothing exists.
+        assert!(default.iter().all(|(g, _)| g != "/run/droidc/root/pulled"));
+        // Unsealed, the spec is as before.
+        let plain = crate::status::shell_spec(&root, Launcher::Proot).unwrap();
+        assert!(plain
+            .binds
+            .iter()
+            .all(|b| !b.guest.starts_with("/run/droidc/root/")));
+    }
+
+    #[test]
     fn status_and_shell_spec_use_relative_links() {
         let (_d, root, ld) = setup();
         do_install(&root, &ld, "aaaa", image("A", "x"), LinkKind::Copy);
@@ -1785,6 +2207,241 @@ mod tests {
         std::os::unix::fs::symlink(&root.path, &alias).unwrap();
         let s2 = crate::status::status(&Root::new(&alias)).unwrap();
         assert_eq!(s2["current"]["id"], "aaaa");
+    }
+
+    /// `enter --seal` for real: needs root, a kernel with user namespaces and id-mapped mounts,
+    /// and the built `droidc` beside the tests (`cargo build -p droidc`); skipped without them.
+    #[test]
+    fn a_sealed_container_is_root_inside_and_nobody_outside() {
+        let droidc = std::env::current_exe()
+            .ok()
+            .and_then(|p| Some(p.parent()?.parent()?.join("droidc")))
+            .filter(|p| p.is_file());
+        let Some(droidc) = droidc.filter(|_| rustix::process::geteuid().is_root()) else {
+            eprintln!("skipped: needs root and target/<profile>/droidc");
+            return;
+        };
+        let (_d, root, ld) = setup();
+        // The guest must be able to reach nothing through these, but root must: as on Android,
+        // where the store is in the app's private directory.
+        fs::set_permissions(_d.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        do_install(&root, &ld, "aaaa", image("A", "x"), LinkKind::Copy);
+        let rootfs = root.cdir.join("current/rootfs");
+        // The host's shell and what it needs, started through the loader so no path matters.
+        let tools = rootfs.join("opt/t");
+        fs::create_dir_all(&tools).unwrap();
+        let mut copied = false;
+        for bin in ["/bin/sh", "/bin/cat", "/usr/bin/stat"] {
+            let Ok(out) = std::process::Command::new("ldd").arg(bin).output() else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let libs = text
+                .split_whitespace()
+                .filter(|w| w.starts_with('/'))
+                .map(str::to_owned);
+            for f in libs.chain([bin.to_owned()]) {
+                let name = Path::new(&f).file_name().unwrap();
+                let name = if name.to_string_lossy().starts_with("ld-") {
+                    "ld.so".into()
+                } else {
+                    name.to_owned()
+                };
+                copied |= fs::copy(&f, tools.join(name)).is_ok();
+            }
+        }
+        if !copied || !tools.join("ld.so").exists() {
+            eprintln!("skipped: no dynamic shell to copy into the guest");
+            return;
+        }
+        let run_with = |container: &str, seal: &[&str], script: &str| {
+            let out = std::process::Command::new(&droidc)
+                .arg("--root")
+                .arg(&root.path)
+                .args(["--container", container, "enter"])
+                .args(seal)
+                .args(["--hostname", "box", "--"])
+                .args([
+                    "/opt/t/ld.so",
+                    "--library-path",
+                    "/opt/t",
+                    "/opt/t/sh",
+                    "-c",
+                    script,
+                ])
+                .env_remove("DROIDC_SELF")
+                .env_remove("DROIDC_LAUNCHER")
+                .output()
+                .unwrap();
+            (
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+                out.status.code(),
+            )
+        };
+        let run = |container: &str, script: &str| run_with(container, &["--seal"], script);
+        let tool = "/opt/t/ld.so --library-path /opt/t /opt/t/";
+        let host = _d.path().display().to_string();
+        let script = format!(
+            "read a b c < /proc/self/uid_map; echo map $a $b $c; \
+             echo owner $({tool}stat -c %u:%g /etc/motd); echo motd $({tool}cat /etc/motd); \
+             echo made > /var/lib/made && echo wrote; \
+             read h < /proc/sys/kernel/hostname; echo host $h; \
+             [ -e '{host}' ] && echo LEAK store; [ -e /home/user ] && echo LEAK home; \
+             read pid rest < /proc/self/stat; echo pid1 $([ -d /proc/1 ] && echo yes); \
+             echo x > /proc/sys/kernel/hostname 2>/dev/null; echo y > /sys/power/state 2>/dev/null; \
+             echo done"
+        );
+        let (out, err, code) = run("default", &script);
+        if err.contains("can't be sealed") {
+            eprintln!("skipped: {err}");
+            return;
+        }
+        assert_eq!(code, Some(0), "{out}\n{err}");
+        let base = crate::seal::FIRST;
+        assert!(out.contains(&format!("map 0 {base} 65536")), "{out}\n{err}");
+        assert!(
+            out.contains("owner 0:0"),
+            "the image's root is root inside: {out}\n{err}"
+        );
+        assert!(
+            out.contains("motd x") && out.contains("wrote") && out.contains("host box"),
+            "{out}\n{err}"
+        );
+        assert!(
+            out.contains("pid1 yes") && out.ends_with("done\n"),
+            "{out}\n{err}"
+        );
+        assert!(!out.contains("LEAK"), "{out}\n{err}");
+        // What the guest's root wrote is root's on disk, not the namespace's outside id: nothing
+        // was re-owned, and the unsealed launcher still finds the tree as it left it.
+        let made = fs::metadata(root.var().join("lib/made")).unwrap();
+        assert_eq!((made.uid(), made.gid()), (0, 0));
+        assert!(
+            !root.cdir.join("current/rootfs/proc/1").exists(),
+            "nothing stays mounted outside"
+        );
+
+        let check = crate::seal::check(&root).unwrap();
+        assert_eq!(check["sealed"], true, "{check}");
+        assert_eq!(check["base"], base);
+
+        // Unsealed, the same container still runs, as the machine's root.
+        let (out, err, code) = run_with(
+            "default",
+            &[],
+            "read a b c < /proc/self/uid_map; echo map $a $b $c",
+        );
+        assert_eq!(code, Some(0), "{out}\n{err}");
+        assert!(out.contains("map 0 0 "), "{out}\n{err}");
+        assert_eq!(
+            fs::read_to_string(root.var().join("lib/made")).unwrap(),
+            "made\n"
+        );
+
+        // A second command joins a running container: the same ids and the same `/run`.
+        for seal in [&["--seal"][..], &[]] {
+            use std::io::{BufRead, Write};
+            let mut keeper = std::process::Command::new(&droidc)
+                .arg("--root")
+                .arg(&root.path)
+                .arg("enter")
+                .args(seal)
+                .args([
+                    "--",
+                    "/opt/t/ld.so",
+                    "--library-path",
+                    "/opt/t",
+                    "/opt/t/sh",
+                    "-c",
+                ])
+                .arg(format!(
+                    "echo ready; read go; echo kept $({tool}cat /run/joined)"
+                ))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut lines = std::io::BufReader::new(keeper.stdout.take().unwrap()).lines();
+            assert_eq!(lines.next().unwrap().unwrap(), "ready");
+            // By a file holding the process id, as Selkie gives it.
+            let pid_file = _d.path().join("keeper.pid");
+            fs::write(&pid_file, format!("{}\n", keeper.id())).unwrap();
+            let joined = std::process::Command::new(&droidc)
+                .arg("--root")
+                .arg(&root.path)
+                .args([
+                    "enter",
+                    "--join",
+                    &pid_file.display().to_string(),
+                    "--env",
+                    "EXTRA=1",
+                    "--",
+                ])
+                .args([
+                    "/opt/t/ld.so",
+                    "--library-path",
+                    "/opt/t",
+                    "/opt/t/sh",
+                    "-c",
+                ])
+                .arg("read a b c < /proc/self/uid_map; echo $b-$EXTRA-$HOME > /run/joined; exit 7")
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&joined.stderr).into_owned();
+            assert_eq!(joined.status.code(), Some(7), "{seal:?}: {err}");
+            keeper.stdin.take().unwrap().write_all(b"go\n").unwrap();
+            let kept = lines.next().unwrap().unwrap();
+            let ids = if seal.is_empty() { 0 } else { base };
+            assert!(
+                kept.starts_with(&format!("kept {ids}-1-/")),
+                "{seal:?}: {kept}"
+            );
+            assert!(keeper.wait().unwrap().success());
+            // Another container's process is refused, and so is one that is nothing of ours.
+            let wrong = std::process::Command::new(&droidc)
+                .arg("--root")
+                .arg(&root.path)
+                .args([
+                    "enter",
+                    "--join",
+                    &std::process::id().to_string(),
+                    "--",
+                    "/bin/true",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(wrong.status.code(), Some(127));
+        }
+
+        // A bind on `/run` lies under the deployment's own binds below it, wherever it was given.
+        let o = crate::enter::EnterOpts {
+            binds: vec!["/a:/run".into(), "/b:/usr/bin/droidc".into()],
+            ..Default::default()
+        };
+        let (p, _) = crate::enter::plan(&root, &o).unwrap();
+        let depth = |g: &str| g.split('/').filter(|c| !c.is_empty()).count();
+        assert!(p
+            .binds
+            .windows(2)
+            .all(|w| depth(&w[0].guest) <= depth(&w[1].guest)));
+        assert!(p.binds.iter().any(|b| b.host == "/a" && b.guest == "/run"));
+
+        // Another container: other ids, so neither's root is anything to the other.
+        let other = Root::with_container(&root.path, "dev").unwrap();
+        other.init().unwrap();
+        do_install(&other, &ld, "bbbb", image("B", "y"), LinkKind::Copy);
+        let dst = other.cdir.join("current/rootfs/opt/t");
+        fs::create_dir_all(&dst).unwrap();
+        for e in fs::read_dir(&tools).unwrap().flatten() {
+            fs::copy(e.path(), dst.join(e.file_name())).unwrap();
+        }
+        let (out, err, code) = run("dev", "read a b c < /proc/self/uid_map; echo map $a $b $c");
+        assert_eq!(code, Some(0), "{out}\n{err}");
+        assert!(
+            out.contains(&format!("map 0 {} 65536", base + crate::seal::SLOT)),
+            "{out}\n{err}"
+        );
     }
 
     #[test]
@@ -1941,6 +2598,7 @@ mod tests {
             binds: vec!["/data/app/x/libdroidc-guest.so:/usr/bin/droidc".into()],
             env: vec!["TERM=dumb".into(), "WAYLAND_DISPLAY=wayland-0".into()],
             hostname: Some("selkie".into()),
+            seal: false,
         };
         let (p, _warnings) = plan(&root, &o).unwrap();
         let canon = fs::canonicalize(&root.path).unwrap();
@@ -2175,6 +2833,35 @@ mod tests {
         assert_eq!(uid(&su), 0);
         assert_eq!(uid(&dev.var().join("lib")), 0);
         assert_eq!(uid(&dev.deployment("aaaa").join("deployment.json")), 1000);
+    }
+
+    #[test]
+    fn an_unsigned_install_is_verified_at_upgrade_once_the_policy_covers_it() {
+        let policy = Policy::default_policy();
+        // Covered now: the upgrade has to check the signature, tag or digest alike.
+        for covered in [
+            "ghcr.io/pinniped-os/monk:45-droidc",
+            "ghcr.io/pinniped-os/monk",
+            "ghcr.io/projectbluefin/bluefin-lts:stable",
+        ] {
+            assert!(
+                !upgrade_stays_unverified(&policy, covered).unwrap(),
+                "{covered}"
+            );
+        }
+        // Nobody on the list signs these, so they upgrade as they were installed.
+        for uncovered in [
+            "quay.io/centos-bootc/centos-bootc:stream10",
+            "ghcr.io/pinniped-os-evil/monk:latest",
+            "ghcr.io/projectbluefin/bluefin:stable",
+        ] {
+            assert!(
+                upgrade_stays_unverified(&policy, uncovered).unwrap(),
+                "{uncovered}"
+            );
+        }
+        // A reference that doesn't parse is an error, never a reason to skip the check.
+        assert!(upgrade_stays_unverified(&policy, "").is_err());
     }
 
     #[test]

@@ -135,6 +135,15 @@ fn links_opened_in_the_guest_reach_the_host() {
     out.read_line(&mut line).unwrap();
     assert!(line.contains(r#""kind":"ready""#), "{line}");
 
+    // The guest's saved passwords are asked for on their own schedule; everything else is in order.
+    let mut next = |line: &mut String| loop {
+        line.clear();
+        assert_ne!(out.read_line(line).unwrap(), 0, "host-link ended");
+        if !line.contains(r#""kind":"secrets-open""#) {
+            break;
+        }
+    };
+
     let open = |uri: &str| {
         let mut c = droidc_in(dir.path());
         env(&mut c);
@@ -146,8 +155,7 @@ fn links_opened_in_the_guest_reach_the_host() {
         "{}",
         String::from_utf8_lossy(&ok.stderr)
     );
-    line.clear();
-    out.read_line(&mut line).unwrap();
+    next(&mut line);
     let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert_eq!(msg["kind"], "open-uri");
     assert_eq!(msg["uri"], "https://example.org/a?b=1");
@@ -157,8 +165,7 @@ fn links_opened_in_the_guest_reach_the_host() {
     assert!(!no.status.success());
     let mail = open("mailto:someone@example.org");
     assert!(mail.status.success());
-    line.clear();
-    out.read_line(&mut line).unwrap();
+    next(&mut line);
     assert!(line.contains("mailto:someone@example.org"), "{line}");
 
     // Battery: the host's line reaches GNOME as UPower's display device.

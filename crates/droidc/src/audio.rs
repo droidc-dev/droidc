@@ -48,7 +48,7 @@ impl Default for Opts {
 }
 
 /// Channel positions for a channel count, as PipeWire's `audio.position` spells them.
-fn positions(channels: u32) -> &'static str {
+pub(crate) fn positions(channels: u32) -> &'static str {
     match channels {
         1 => "[ MONO ]",
         2 => "[ FL FR ]",
@@ -200,7 +200,7 @@ impl Default for WavStrip {
 /// and the caller retries.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn run_tool(argv: &[String]) -> Result<String> {
+pub(crate) fn run_tool(argv: &[String]) -> Result<String> {
     run_tool_within(argv, TOOL_TIMEOUT)
 }
 
@@ -251,19 +251,19 @@ fn run_tool_within(argv: &[String], limit: Duration) -> Result<String> {
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
-fn dump() -> Result<String> {
+pub(crate) fn dump() -> Result<String> {
     run_tool(&["pw-dump".to_string()])
 }
 
 /// Waits until the guest's PipeWire answers `pw-dump`.
-fn wait_for_pipewire(timeout: Duration) -> Result<String> {
+pub(crate) fn wait_for_pipewire(who: &str, timeout: Duration) -> Result<String> {
     let deadline = Instant::now() + timeout;
     let mut said = false;
     loop {
         match dump() {
             Ok(d) => return Ok(d),
             Err(e) if !said && Instant::now() <= deadline => {
-                eprintln!("audio-out: waiting for PipeWire: {e}");
+                eprintln!("{who}: waiting for PipeWire: {e}");
                 said = true;
                 std::thread::sleep(Duration::from_millis(250));
             }
@@ -279,7 +279,7 @@ fn wait_for_pipewire(timeout: Duration) -> Result<String> {
 
 /// The sink, and whether this run created it (and so removes it).
 fn ensure_sink(o: &Opts, timeout: Duration) -> Result<(u32, bool)> {
-    let d = wait_for_pipewire(timeout)?;
+    let d = wait_for_pipewire("audio-out", timeout)?;
     if let Some(id) = node_id(&d, &o.sink) {
         eprintln!("audio-out: reusing sink {} ({id})", o.sink);
         return Ok((id, false));
