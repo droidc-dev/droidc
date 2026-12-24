@@ -124,6 +124,9 @@ the host already owns the process, so there is no peer to check and nothing to l
   The calendar needs no stand-in: while `/run/android/calendar/upcoming` holds a calendar,
   `calendar.rs` keeps one read-only source for the image's own Evolution Data Server
   (`~/.config/evolution/sources/droidc-android-calendar.source`) pointing at it.
+  Contacts are copied (`contacts.rs`): an address book source `droidc-android-contacts` is written
+  and, over the session bus, filled from `/run/android/contacts/all` whenever that changes; taken
+  back, the book is emptied and its source removed.
   Location is `org.freedesktop.GeoClue2` on the system bus (`geoclue.rs`), read from the host's
   `/run/android/location` files every few seconds while a client is started; with no fix there
   (`unknown`) a client simply gets none. There is no agent: the person's answer is the host's.

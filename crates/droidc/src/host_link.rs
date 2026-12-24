@@ -803,14 +803,32 @@ fn follow_calendar() {
     };
     let spawned = std::thread::Builder::new()
         .name("calendar".into())
-        .spawn(move || loop {
-            if let Err(e) =
-                crate::calendar::sync(&config, std::path::Path::new(crate::calendar::FILE))
-            {
-                eprintln!("host-link: warn: calendar: {e}");
-                return;
+        .spawn(move || {
+            let mut contacts = crate::contacts::State::default();
+            let mut bus: Option<zbus::blocking::Connection> = None;
+            let mut refused = 0;
+            loop {
+                let calendar = std::path::Path::new(crate::calendar::FILE);
+                if let Err(e) = crate::calendar::sync(&config, calendar) {
+                    eprintln!("host-link: warn: calendar: {e}");
+                    return;
+                }
+                // Contacts too (see [`crate::contacts`]); a book that keeps refusing is left alone.
+                if refused < 5 {
+                    bus = bus.or_else(|| zbus::blocking::Connection::session().ok());
+                    if let Some(bus) = &bus {
+                        let file = std::path::Path::new(crate::contacts::FILE);
+                        match crate::contacts::sync(bus, &config, file, &mut contacts) {
+                            Ok(_) => refused = 0,
+                            Err(e) => {
+                                refused += 1;
+                                eprintln!("host-link: warn: {e}");
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_secs(30));
             }
-            std::thread::sleep(std::time::Duration::from_secs(30));
         });
     if let Err(e) = spawned {
         eprintln!("host-link: warn: calendar: {e}");

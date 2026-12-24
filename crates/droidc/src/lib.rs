@@ -25,6 +25,7 @@ pub mod bwrap;
 pub mod calendar;
 pub mod camera_in;
 pub mod cgroups;
+pub mod contacts;
 pub mod data_dirs;
 pub mod dbus_properties;
 pub mod deploy;
