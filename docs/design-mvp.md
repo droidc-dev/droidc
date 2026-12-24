@@ -867,6 +867,26 @@ the real controller.
 - Not offered without root: nothing but root may open `/dev/uinput`. `version` lists `gamepad`.
 - Not yet tried on a device. The lines and the call numbers are tested; the calls are not.
 
+### Game controllers without root (`padshim`)
+
+Without root there is no kernel device to make. `/usr/lib/droidc/padshim.so` (`DROIDC_PADSHIM`,
+empty turns it off; `crates/padshim`) stands in for one inside each program: the host writes a
+placeholder file at `/dev/input/eventN` per controller (`selkie-pad 1 ID VENDOR PRODUCT TOKEN
+NAME`), and an `open` of it returns a socket to the host (`DROIDC_PAD_SOCKET`, abstract), on which
+the host writes `struct input_event`s. The shim answers evdev's `ioctl`s on that socket (name, ids,
+buttons, axes, ranges; the same layout as `droidc gamepad`), tells the host of rumble effects
+uploaded and erased as records on the socket (a play is the program's own `write`), and makes `stat`
+of a placeholder say it is a character device with its own number. The first record on the socket
+carries the placeholder's token, so the host knows which container is opening.
+
+- supervise preloads it only when `DROIDC_PAD_SOCKET` is set, and then sets
+  `SDL_JOYSTICK_DISABLE_UDEV=1`: nothing announces a placeholder, so SDL must look itself.
+- Not covered: `/dev/input/js*`, udev, a descriptor duplicated or passed to another process (answers
+  are kept by descriptor number), static and 32-bit programs, and anything that reads a controller
+  some way other than evdev (Steam Input's hidraw).
+- Tested by preloading it into a program that does what a game does, against a fake host. No game
+  and no SDL has been run against it.
+
 ### `--systemd=off|auto|on` (opt-in while it is proven)
 
 bootc images are systemd images, and GNOME depends on `systemd --user` (session services,

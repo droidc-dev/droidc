@@ -326,6 +326,11 @@ pub(crate) const DEFAULT_IFSHIM: &str = "/usr/lib/droidc/ifshim.so";
 /// `/dev/bus/usb` node the host wrote gets the usbfs fd Android granted (docs/design/usb.md).
 const DEFAULT_USBSHIM: &str = "/usr/lib/droidc/usbshim.so";
 
+/// The game-controller shim (`crates/padshim`, DROIDC_PADSHIM; empty turns it off): a placeholder
+/// `/dev/input/eventN` the host wrote reads as a controller. Preloaded only when the host says
+/// where it listens (`DROIDC_PAD_SOCKET`): it stands in front of every `stat` and `ioctl`.
+const DEFAULT_PADSHIM: &str = "/usr/lib/droidc/padshim.so";
+
 /// `shim` in front of an existing `LD_PRELOAD` list, once.
 fn prepend_preload(shim: &std::path::Path, existing: Option<&str>) -> String {
     let shim = shim.display().to_string();
@@ -378,7 +383,7 @@ pub(crate) fn runs_on_glibc(exe: &std::path::Path) -> bool {
         .is_some_and(|n| n.starts_with("ld-linux"))
 }
 
-/// Puts the guest shims (network interfaces, USB) in front of everything this supervisor starts
+/// Puts the guest shims (network interfaces, USB, game controllers) in front of everything this supervisor starts
 /// (the shell, the buses, the session), when they are installed and the guest is glibc. Done in our
 /// own environment rather than proot's: proot itself is a bionic binary.
 fn preload_shims() {
@@ -389,7 +394,12 @@ fn preload_shims() {
     for (var, default) in [
         ("DROIDC_USBSHIM", DEFAULT_USBSHIM),
         ("DROIDC_IFSHIM", DEFAULT_IFSHIM),
+        ("DROIDC_PADSHIM", DEFAULT_PADSHIM),
     ] {
+        let pad = var == "DROIDC_PADSHIM";
+        if pad && std::env::var_os("DROIDC_PAD_SOCKET").is_none_or(|s| s.is_empty()) {
+            continue;
+        }
         let shim = match std::env::var_os(var) {
             Some(v) if v.is_empty() => continue,
             Some(v) => PathBuf::from(v),
@@ -399,6 +409,10 @@ fn preload_shims() {
             continue;
         }
         usb |= var == "DROIDC_USBSHIM";
+        // Nothing announces a placeholder, so SDL must look in /dev/input itself.
+        if pad && std::env::var_os("SDL_JOYSTICK_DISABLE_UDEV").is_none() {
+            std::env::set_var("SDL_JOYSTICK_DISABLE_UDEV", "1");
+        }
         let preload = prepend_preload(&shim, std::env::var("LD_PRELOAD").ok().as_deref());
         std::env::set_var("LD_PRELOAD", preload);
     }

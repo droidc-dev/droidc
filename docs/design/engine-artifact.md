@@ -39,7 +39,7 @@ read it and droidc's own registry client can fetch it.
 - **Repository:** `ghcr.io/droidc-dev/droidc-engine`, published from this repository.
 - **`artifactType`:** `application/vnd.droidc.engine.v1`.
 - **Files per ABI:** `libdroidc.so` (bionic, run by the app), `libdroidc-guest.so` (static musl,
-  the guest's `/usr/bin/droidc`), `libcgshim.so`, `libifshim.so`, `libusbshim.so`.
+  the guest's `/usr/bin/droidc`), `libcgshim.so`, `libifshim.so`, `libusbshim.so`, `libpadshim.so`.
 
 - **Index.** Each tag points at an OCI image index with one manifest per ABI. Index descriptors
   carry `platform` `{"os": "android", "architecture": "arm64"}` or `"amd64"`, so Selkie picks its ABI

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/droidc", "crates/droidc-verify", "crates/cgshim", "crates/ifshim", "crates/usbshim"]
+members = ["crates/droidc", "crates/droidc-verify", "crates/cgshim", "crates/ifshim", "crates/usbshim", "crates/padshim"]
 
 [workspace.package]
 version = "0.1.0"
