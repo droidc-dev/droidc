@@ -1,0 +1,229 @@
+//! `droidc user-manager`: rookery's manager for the container's user units, where the image's own
+//! `systemd --user` doesn't run. It is started by the keeper (`usersvc.rs`) beside the session bus.
+//!
+//! Today it runs the user's timers: it starts `timers.target`, which brings up every enabled
+//! `.timer` unit, and starts their services when they elapse. The rest of the session's services
+//! are still started by the supervisor (`supervise.rs`); they move here as rookery learns what they
+//! need (`Type=dbus` readiness, `systemd1` on D-Bus).
+//!
+//! After every step it writes when the next timer elapses to `$XDG_RUNTIME_DIR/droidc/next-timer`
+//! (see [`wake_line`]), and removes the file when none will. The host reads it to wake the device
+//! for a timer that asked (`WakeSystem=`): nothing in the guest can do that on Android.
+//!
+//! Units are read once, at start. A timer enabled later is seen when the container's services next
+//! start.
+
+use crate::error::{Context, Result};
+use rookery::condition::Host;
+use rookery::graph::DependencyGraph;
+use rookery::job::{JobMode, JobType};
+use rookery::paths::{Scope, SearchPath, UserDirs};
+use rookery::runner::{Runner, RunnerConfig};
+use rookery::specifier::SpecContext;
+use rookery::{Loader, UnitName};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Under `$XDG_RUNTIME_DIR/droidc`.
+pub const NEXT_TIMER: &str = "next-timer";
+const ROOT: &str = "timers.target";
+/// The longest the manager sleeps: how soon it notices that the clock was set or the device slept,
+/// which the kernel doesn't tell it.
+const MAX_WAIT: Duration = Duration::from_secs(1);
+
+/// The line in [`NEXT_TIMER`]: seconds since 1970 at which the next timer elapses, then `wake` if a
+/// timer elapsing then set `WakeSystem=`, else `sleep`.
+pub fn wake_line(at: SystemTime, wake: bool) -> String {
+    let secs = at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    format!("{secs} {}\n", if wake { "wake" } else { "sleep" })
+}
+
+/// The manager and where it publishes.
+pub struct Manager {
+    runner: Runner,
+    next: PathBuf,
+    published: Option<String>,
+}
+
+impl Manager {
+    /// A manager for the units on `units`, publishing under `dir` (`$XDG_RUNTIME_DIR/droidc`).
+    /// `None` when no timer unit is enabled: there is nothing for it to do.
+    pub fn new(units: SearchPath, dir: &Path) -> Result<Option<Manager>> {
+        let root = UnitName::parse(ROOT).expect("a valid unit name");
+        let graph = DependencyGraph::load(&Loader::new(units), &root, Scope::User);
+        let next = dir.join(NEXT_TIMER);
+        if !graph
+            .units()
+            .keys()
+            .any(|n| n.to_string().ends_with(".timer"))
+        {
+            let _ = std::fs::remove_file(&next);
+            return Ok(None);
+        }
+        let config = RunnerConfig {
+            scope: Scope::User,
+            manager_environment: Vec::new(),
+            process_environment: std::env::vars().collect(),
+            home: std::env::var_os("HOME").map(PathBuf::from),
+            shell: std::env::var("SHELL").ok(),
+            notify_socket: None,
+            host: Host::default(),
+            facts: SpecContext::for_unit(root.clone(), Scope::User),
+        };
+        let mut runner = Runner::new(graph, config).context("user manager")?;
+        if let Err(e) = runner.request(&root, JobType::Start, JobMode::Replace) {
+            eprintln!("warn: user manager: {ROOT}: {e:?}");
+        }
+        Ok(Some(Manager {
+            runner,
+            next,
+            published: None,
+        }))
+    }
+
+    /// Waits for something to happen, at most [`MAX_WAIT`], handles it, and publishes the next timer.
+    pub fn step(&mut self) {
+        let now = Instant::now();
+        let due = self.runner.executor().next_timer();
+        let wait = due.map_or(MAX_WAIT, |(at, _)| {
+            at.saturating_duration_since(now).min(MAX_WAIT)
+        });
+        self.runner.step(wait);
+        for line in self.runner.take_log() {
+            eprintln!("user manager: {line}");
+        }
+        for (job, result) in self.runner.take_finished() {
+            if !matches!(result, rookery::executor::JobResult::Done) {
+                eprintln!("user manager: {job:?}: {result:?}");
+            }
+        }
+        self.publish();
+    }
+
+    fn publish(&mut self) {
+        let now = Instant::now();
+        let line = self.runner.executor().next_timer().map(|(at, wake)| {
+            wake_line(SystemTime::now() + at.saturating_duration_since(now), wake)
+        });
+        if line == self.published {
+            return;
+        }
+        let done = match &line {
+            Some(l) => write_whole(&self.next, l),
+            None => match std::fs::remove_file(&self.next) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
+        };
+        match done {
+            Ok(()) => self.published = line,
+            Err(e) => eprintln!("warn: user manager: {}: {e}", self.next.display()),
+        }
+    }
+}
+
+/// Replaces `path` in one step, so a reader never sees half a line.
+fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)
+}
+
+pub fn run() -> Result<i32> {
+    let dir = crate::supervise::runtime_dir()?.join(crate::usersvc::DIR);
+    std::fs::create_dir_all(&dir).context(dir.display())?;
+    // What its services leave behind comes back to it, not to the keeper.
+    crate::supervise::become_subreaper();
+    let units = SearchPath::new(Scope::User, &UserDirs::from_env(), None);
+    let Some(mut manager) = Manager::new(units, &dir)? else {
+        return Ok(0);
+    };
+    loop {
+        manager.step();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wake_line_says_when_and_whether_to_wake() {
+        let at = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        assert_eq!(wake_line(at, true), "1800000000 wake\n");
+        assert_eq!(wake_line(at, false), "1800000000 sleep\n");
+    }
+
+    #[test]
+    fn no_timers_means_no_manager_and_no_file() {
+        let d = tempfile::tempdir().unwrap();
+        let units = d.path().join("units");
+        std::fs::create_dir_all(&units).unwrap();
+        std::fs::write(d.path().join(NEXT_TIMER), "1 sleep\n").unwrap();
+        assert!(Manager::new(SearchPath::from_dirs([&units]), d.path())
+            .unwrap()
+            .is_none());
+        assert!(!d.path().join(NEXT_TIMER).exists());
+    }
+
+    #[test]
+    fn enabled_timers_run_and_the_next_one_is_published() {
+        let d = tempfile::tempdir().unwrap();
+        let units = d.path().join("units");
+        std::fs::create_dir_all(units.join("timers.target.wants")).unwrap();
+        let out = d.path().join("ran");
+        std::fs::write(
+            units.join("timers.target"),
+            "[Unit]\nDefaultDependencies=no\n",
+        )
+        .unwrap();
+        std::fs::write(
+            units.join("soon.timer"),
+            "[Unit]\nDefaultDependencies=no\n[Timer]\nOnActiveSec=200ms\n",
+        )
+        .unwrap();
+        std::fs::write(
+            units.join("soon.service"),
+            format!(
+                "[Unit]\nDefaultDependencies=no\n[Service]\nType=oneshot\nExecStart=/bin/sh -c 'echo x >> {}'\n",
+                out.display()
+            ),
+        )
+        .unwrap();
+        // Far off, and asking to wake the device for it.
+        std::fs::write(
+            units.join("yearly.timer"),
+            "[Unit]\nDefaultDependencies=no\n[Timer]\nOnCalendar=2099-01-01 00:00:00 UTC\nWakeSystem=yes\nUnit=soon.service\n",
+        )
+        .unwrap();
+        // Not enabled: nothing wants it.
+        std::fs::write(
+            units.join("never.timer"),
+            "[Unit]\nDefaultDependencies=no\n[Timer]\nOnActiveSec=1ms\nUnit=soon.service\n",
+        )
+        .unwrap();
+        for t in ["soon.timer", "yearly.timer"] {
+            std::os::unix::fs::symlink(units.join(t), units.join("timers.target.wants").join(t))
+                .unwrap();
+        }
+        let mut m = Manager::new(SearchPath::from_dirs([&units]), d.path())
+            .unwrap()
+            .expect("two timers are enabled");
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let ran = || std::fs::read_to_string(&out).map_or(0, |s| s.lines().count());
+        while ran() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the timer never started its service"
+            );
+            m.step();
+        }
+        for _ in 0..3 {
+            m.step();
+        }
+        assert_eq!(ran(), 1);
+        // What is left is the one in 2099.
+        let line = std::fs::read_to_string(d.path().join(NEXT_TIMER)).unwrap();
+        assert_eq!(line, "4070908800 wake\n");
+    }
+}

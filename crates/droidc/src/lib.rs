@@ -52,6 +52,7 @@ pub mod layout;
 pub mod link;
 pub mod logcat;
 pub mod login1;
+pub mod manager;
 pub mod media;
 pub mod modem;
 pub mod network;

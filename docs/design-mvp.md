@@ -752,6 +752,26 @@ the same with droidc's system service directory (see `system_bus_config`). Every
 with `posix_spawn`, never fork: musl's x86_64 `fork()` is the `fork` system call, which Android
 refuses an app (`ENOSYS` on the emulator).
 
+### User timers (`droidc user-manager`)
+
+Where the image's `systemd --user` doesn't run, the keeper starts `droidc user-manager` beside the
+session bus: [rookery](https://github.com/droidc-dev/rookery)'s manager, on the user's units. Today it
+runs the user's timers. It starts `timers.target`, which brings up every enabled `.timer` unit, and
+starts their services when they elapse (`OnCalendar=`, in the system's time zone, and the monotonic
+`On...Sec=` settings). The session's other services are still started by the supervisor; they move
+to the manager as rookery learns what they need (`Type=dbus` readiness, `systemd1` on D-Bus).
+
+- With no timer enabled it exits at once. Units are read at start: a timer enabled later runs when
+  the container's services next start.
+- After each step it writes when the next timer elapses to `$XDG_RUNTIME_DIR/droidc/next-timer`, as
+  one line: seconds since 1970, then `wake` if a timer elapsing then set `WakeSystem=`, else `sleep`.
+  The file is replaced in one step and removed when no timer is waiting. A host reads it to wake the
+  device for a timer that asked: nothing in the guest can do that on Android. With `systemd --user`
+  running, nothing writes the file yet.
+- It sleeps at most a second at a time, which is how soon it notices that the clock was set or the
+  device slept (a monotonic clock stops in suspend, and nothing tells a process that it did).
+- `Persistent=`, `AccuracySec=` and `RandomizedDelaySec=` are read and not acted on yet.
+
 ### Network interfaces (`ifshim`)
 
 Android refuses an app's `NETLINK_ROUTE` socket (apps targeting API 30 and up), so glibc's

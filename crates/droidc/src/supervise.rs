@@ -1366,6 +1366,10 @@ pub(crate) fn start_user_services(
                 format!("unix:path={}", dir.join("bus").display()),
             );
         }
+        // The image's user manager isn't running: rookery's runs the user's timers.
+        if let Some(c) = start_standin("user-manager", "DROIDC_USER_MANAGER") {
+            svc.children.push(c);
+        }
         match std::env::var("DBUS_SESSION_BUS_ADDRESS") {
             Ok(a) => svc.bus = a,
             Err(_) => {

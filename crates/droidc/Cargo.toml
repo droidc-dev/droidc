@@ -20,7 +20,7 @@ droidc-verify = { path = "../droidc-verify" }
 # The systemd stand-in: tmpfiles.d for `boot.rs` until it runs the image's units itself. Lives in its
 # own repository, pinned by revision; Renovate proposes bumps. To build against a local checkout, see
 # "Working on rookery alongside droidc" in the README.
-rookery = { git = "https://github.com/droidc-dev/rookery", rev = "e72ac5723e6db3690e18d282d3a777643397356c" }
+rookery = { git = "https://github.com/droidc-dev/rookery", rev = "7977d503f28990461215aa15da002d088ffbf589" }
 clap = { version = "4", features = ["derive", "env"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

@@ -186,6 +186,9 @@ enum Cmd {
         #[arg(long)]
         stay: bool,
     },
+    /// (inside the guest) run the container's user timers, where `systemd --user` doesn't
+    #[command(name = "user-manager", hide = true)]
+    UserManager,
     /// (inside the guest) show a headless session compositor on the host compositor
     Bridge {
         #[arg(long, default_value_t = 1280)]
@@ -668,6 +671,7 @@ fn run(cli: &Cli, em: &Emitter) -> Result<(&'static str, Value)> {
         | Cmd::ProbeUserNamespace
         | Cmd::Supervise { .. }
         | Cmd::UserServices { .. }
+        | Cmd::UserManager
         | Cmd::SpawnServer { .. }
         | Cmd::Spawn { .. }
         | Cmd::Bridge { .. }
@@ -777,6 +781,7 @@ fn main() {
                 droidc::usersvc::run(*systemd, root.as_ref(), *stay),
             ))
         }
+        Cmd::UserManager => Some(("user-manager", droidc::manager::run())),
         Cmd::Enter {
             binds,
             env,
