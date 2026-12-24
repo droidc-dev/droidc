@@ -1249,11 +1249,61 @@ fn referenced_blobs(root: &Root, ids: &[String]) -> Option<HashSet<String>> {
     Some(set)
 }
 
+/// What [`gc`] would remove, without removing anything: its answer, with `"dry_run": true`.
+/// `pulled` and `drop_previous` ask about [`gc_with_pulled`] and [`gc_dropping_previous`].
+pub fn gc_plan(target: &Root, em: &Emitter, pulled: bool, drop_previous: bool) -> Result<Value> {
+    let (root, _lock) = open_root(target)?;
+    let mut g = collect(
+        &root,
+        em,
+        Collect {
+            dry_run: true,
+            without_pulled: pulled,
+            without_previous: drop_previous,
+        },
+    )?;
+    g["dry_run"] = json!(true);
+    Ok(g)
+}
+
+/// Forget the version this container could go back to, then [`gc`]. The container keeps running
+/// what it runs; it only can't `rollback` until it is updated again.
+pub fn gc_dropping_previous(target: &Root, em: &Emitter) -> Result<Value> {
+    let (root, _lock) = open_root(target)?;
+    recover(&root, em)?;
+    let dropped = root.previous_id();
+    if dropped.is_none() {
+        return Err(Error::not_found("this container keeps no previous version"));
+    }
+    fs::remove_file(root.previous_link()).context(root.previous_link().display())?;
+    let mut g = gc_locked(&root, em)?;
+    g["previous_dropped"] = json!(dropped);
+    Ok(g)
+}
+
 pub fn gc_locked(root: &Root, em: &Emitter) -> Result<Value> {
-    em.progress("gc", 0, 1, "files", "collecting garbage");
+    collect(root, em, Collect::default())
+}
+
+#[derive(Default, Clone, Copy)]
+struct Collect {
+    /// Count what would go, and remove nothing.
+    dry_run: bool,
+    /// Count as if no image had been pulled ahead of use. Only for a dry run.
+    without_pulled: bool,
+    /// Count as if this container kept no previous version. Only for a dry run.
+    without_previous: bool,
+}
+
+fn collect(root: &Root, em: &Emitter, how: Collect) -> Result<Value> {
+    if !how.dry_run {
+        em.progress("gc", 0, 1, "files", "collecting garbage");
+    }
     let mut keep: Vec<String> = Vec::new();
     keep.extend(root.current_id());
-    keep.extend(root.previous_id());
+    if !how.without_previous {
+        keep.extend(root.previous_id());
+    }
     let mut removed = Vec::new();
     let mut in_use = Vec::new();
     let mut freed = 0u64;
@@ -1263,18 +1313,22 @@ pub fn gc_locked(root: &Root, em: &Emitter) -> Result<Value> {
             if !keep.contains(&name) && root.deployment_in_use(&name) {
                 // A session or the container's user services still run on it: deleting it would
                 // leave them on a rootfs that is gone. A later gc collects it once they have ended.
-                em.warn(&format!(
-                    "deployment {name} is still in use by a running session; kept until it ends"
-                ));
+                if !how.dry_run {
+                    em.warn(&format!(
+                        "deployment {name} is still in use by a running session; kept until it ends"
+                    ));
+                }
                 in_use.push(name);
             } else if !keep.contains(&name) {
                 freed += fsutil::disk_usage(&e.path());
-                fsutil::rmtree(&e.path())?;
+                if !how.dry_run {
+                    fsutil::rmtree(&e.path())?;
+                }
                 removed.push(name);
             }
         }
     }
-    if root.read_pending()?.is_none() {
+    if !how.dry_run && root.read_pending()?.is_none() {
         clear_staging(root)?;
     }
     let mut blobs_removed = 0u64;
@@ -1285,42 +1339,53 @@ pub fn gc_locked(root: &Root, em: &Emitter) -> Result<Value> {
         containers.push(root.clone());
     }
     let refs = containers.iter().try_fold(HashSet::new(), |mut acc, c| {
-        let ids: Vec<String> = c.current_id().into_iter().chain(c.previous_id()).collect();
+        let previous = c
+            .previous_id()
+            .filter(|_| !(how.without_previous && c.cdir == root.cdir));
+        let ids: Vec<String> = c.current_id().into_iter().chain(previous).collect();
         acc.extend(referenced_blobs(c, &ids)?);
         Some(acc)
     });
     match refs {
         Some(mut refs) => {
-            refs.extend(pulled_blobs(root));
+            if !how.without_pulled {
+                refs.extend(pulled_blobs(root));
+            }
             if let Ok(rd) = fs::read_dir(root.blobs()) {
                 for e in rd.flatten() {
                     let name = e.file_name().to_string_lossy().into_owned();
                     if !refs.contains(&name) {
                         freed += e.metadata().map(|m| m.len()).unwrap_or(0);
-                        fs::remove_file(e.path())?;
+                        if !how.dry_run {
+                            fs::remove_file(e.path())?;
+                        }
                         blobs_removed += 1;
                     }
                 }
             }
             if let Ok(rd) = fs::read_dir(root.blob_tmp()) {
                 for e in rd.flatten() {
-                    let _ = fs::remove_file(e.path());
+                    if !how.dry_run {
+                        let _ = fs::remove_file(e.path());
+                    }
                 }
             }
         }
         None => em.warn("could not read manifests of kept deployments; blob GC skipped"),
     }
-    em.progress(
-        "gc",
-        1,
-        1,
-        "files",
-        &format!(
-            "removed {} deployments, {} blobs",
-            removed.len(),
-            blobs_removed
-        ),
-    );
+    if !how.dry_run {
+        em.progress(
+            "gc",
+            1,
+            1,
+            "files",
+            &format!(
+                "removed {} deployments, {} blobs",
+                removed.len(),
+                blobs_removed
+            ),
+        );
+    }
     Ok(
         json!({"deployments_removed": removed, "deployments_in_use": in_use, "blobs_removed": blobs_removed, "bytes_freed": freed}),
     )
@@ -1716,6 +1781,59 @@ mod tests {
         assert_eq!(g["blobs_removed"], 1);
         assert!(root.blob(&l1).exists());
         assert!(!root.blobs().join("2".repeat(64)).exists());
+    }
+
+    #[test]
+    fn gc_plan_counts_what_gc_frees_and_removes_nothing() {
+        let (_d, root, ld) = setup();
+        let (em, _) = capture();
+        do_install(&root, &ld, "aaaa", image("A", "x"), LinkKind::Copy);
+        do_install(&root, &ld, "bbbb", image("B", "y"), LinkKind::Copy);
+        let (la, lb) = ("1".repeat(64), "2".repeat(64));
+        write_manifest(&root, "aaaa", &la);
+        write_manifest(&root, "bbbb", &lb);
+        fs::write(root.blobs().join("3".repeat(64)), b"orphan").unwrap();
+
+        let plan = gc_plan(&root, &em, false, false).unwrap();
+        assert_eq!(plan["dry_run"], true);
+        assert_eq!(plan["bytes_freed"], 6);
+        assert_eq!(plan["deployments_removed"], json!([]));
+        let dropping = gc_plan(&root, &em, false, true).unwrap();
+        assert_eq!(dropping["deployments_removed"], json!(["aaaa"]));
+        assert!(root.blobs().join("3".repeat(64)).exists());
+        assert_eq!(root.previous_id().as_deref(), Some("aaaa"));
+
+        // The plan is what then happens.
+        let g = gc_dropping_previous(&root, &em).unwrap();
+        assert_eq!(g["previous_dropped"], "aaaa");
+        assert_eq!(g["bytes_freed"], dropping["bytes_freed"]);
+        assert_eq!(g["blobs_removed"], dropping["blobs_removed"]);
+        assert!(root.previous_id().is_none());
+        assert!(!root.deployment("aaaa").exists());
+        assert!(!root.blob(&la).exists() && root.blob(&lb).exists());
+        assert_eq!(root.current_id().as_deref(), Some("bbbb"));
+        assert_eq!(
+            gc_dropping_previous(&root, &em).unwrap_err().kind,
+            ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn dropping_one_containers_previous_leaves_the_others_layers() {
+        let (_d, root, ld) = setup();
+        let (em, _) = capture();
+        let dev = container(&root, "dev");
+        for c in [&root, &dev] {
+            do_install(c, &ld, "aaaa", image("A", "x"), LinkKind::Copy);
+            do_install(c, &ld, "bbbb", image("B", "y"), LinkKind::Copy);
+        }
+        let la = "1".repeat(64);
+        write_manifest(&root, "aaaa", &la);
+        write_manifest(&root, "bbbb", &"2".repeat(64));
+        gc_dropping_previous(&dev, &em).unwrap();
+        // `default` can still go back to it.
+        assert!(root.blob(&la).exists());
+        assert_eq!(root.previous_id().as_deref(), Some("aaaa"));
     }
 
     /// A manifest blob for `id` whose only layer is `layer` (64 hex chars).

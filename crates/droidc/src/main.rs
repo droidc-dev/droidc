@@ -92,6 +92,12 @@ enum Cmd {
         /// Also forget images that `pull` downloaded, freeing those no container uses
         #[arg(long)]
         pulled: bool,
+        /// Also remove the version this container could go back to
+        #[arg(long)]
+        drop_previous: bool,
+        /// Only say what would be removed and how much that frees
+        #[arg(long)]
+        dry_run: bool,
     },
     /// How to enter the current deployment
     ShellSpec {
@@ -637,12 +643,22 @@ fn run(cli: &Cli, em: &Emitter) -> Result<(&'static str, Value)> {
                 &http,
             )?,
         )),
-        Cmd::Gc { pulled } => Ok((
+        Cmd::Gc {
+            pulled,
+            drop_previous,
+            dry_run,
+        } => Ok((
             "gc",
-            if *pulled {
-                deploy::gc_with_pulled(&root, em)?
-            } else {
-                deploy::gc(&root, em)?
+            match (*dry_run, *pulled, *drop_previous) {
+                (true, p, d) => deploy::gc_plan(&root, em, p, d)?,
+                (false, true, true) => {
+                    return Err(Error::invalid(
+                        "use --pulled and --drop-previous one at a time",
+                    ))
+                }
+                (false, false, true) => deploy::gc_dropping_previous(&root, em)?,
+                (false, true, false) => deploy::gc_with_pulled(&root, em)?,
+                (false, false, false) => deploy::gc(&root, em)?,
             },
         )),
         Cmd::ShellSpec { launcher, sealed } => {

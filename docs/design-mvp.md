@@ -223,7 +223,7 @@ droidc [--root DIR] [--container NAME] [--json] [--dns IPS] <command>
   rollback                      swap current and previous
   status                        current, previous, staged
   doctor                        check the current process's guest preload configuration
-  gc
+  gc [--pulled] [--drop-previous] [--dry-run]
   shell-spec [--launcher proot|chroot]  how to enter the current deployment (rootfs, binds, env, cwd)
   platform                      detected platform and probed host capabilities
   enter [--bind H:G] [--env K=V] [--hostname N] -- <cmd...>   (as root) run cmd in the deployment
@@ -272,11 +272,13 @@ syscall rejection, or a seccomp-killed child returns `false`; `true` does not gu
 containers work under proot or that other required kernel features exist.
 
 `version` data: `{"version":"0.1.0 (9cf69ff)", "git_rev":"9cf69ff"|null,
-"host_link_protocol":1, "features":["enter-seal","enter-join"]}`. The protocol is bumped on breaking changes to
+"host_link_protocol":1, "features":["enter-seal","enter-join","gamepad","openxr","gc-plan"]}`. The protocol is bumped on breaking changes to
 CLI output or NDJSON events that Selkie parses. `features` names what this engine can do that an
 older one with the same protocol could not, so Selkie asks for it only where it exists:
 `enter-seal` is [`enter --seal`](#enter---seal) and `seal-check`, `enter-join` is
-[`enter --join`](#enter---join). An engine without the list has none. Plain
+[`enter --join`](#enter---join). `gamepad` and
+`openxr` are those bridges, and `gc-plan` is `gc --dry-run` and `gc --drop-previous`. An engine
+without the list has none. Plain
 `version` prints the same data as a JSON object.
 
 `artifact pull` result data is the selected manifest's annotations as a JSON object mapping names
@@ -300,7 +302,9 @@ image in `<root>/pulled/<manifest digest>.json`, which keeps its blobs through `
 `{"pulled":{"image_ref","manifest_digest","config_digest","index_digest"?,"platform","bytes","pulled_at","signature"},"download_bytes":n}`.
 `rollback`: `{"changed":true,"current","previous"}`. `gc`: `{"deployments_removed":[...],
 "blobs_removed":n,"bytes_freed":n}`; `gc --pulled` forgets every pulled image first and adds
-`"pulled_forgotten":n`. `stats` additionally has `link_strategy_used`.
+`"pulled_forgotten":n`. `gc --drop-previous` forgets the version the container could `rollback` to and
+adds `"previous_dropped":id`. With `--dry-run` nothing is removed: the answer says what would go and
+how much that frees, with `"dry_run":true`. `stats` additionally has `link_strategy_used`.
 `container list`: `{"containers":[{"name","current":{"id","image_ref"}|null,"previous":...|null}]}`
 (`default` is listed only when it has a deployment). `container rm`: `{"removed","bytes_freed","gc":{...}}`.
 

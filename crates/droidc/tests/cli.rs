@@ -242,7 +242,7 @@ fn version_reports_the_host_link_protocol() {
         "version": droidc::VERSION,
         "git_rev": droidc::git_rev(),
         "host_link_protocol": 1,
-        "features": ["enter-seal", "enter-join", "gamepad", "openxr"],
+        "features": ["enter-seal", "enter-join", "gamepad", "openxr", "gc-plan"],
     });
     for json in [false, true] {
         let mut cmd = droidc();
