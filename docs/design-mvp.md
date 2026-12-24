@@ -422,6 +422,9 @@ inside the rootfs (directories, or an empty file when the source is a file) and 
 parent directory's owner, so the app-uid `gc` can still delete the deployment; a dangling symlink is
 followed inside the rootfs and its target created. A failing `optional` mount is a warning.
 
+Binds are made shallowest guest path first (stable, so of two on one path the later wins): a
+`--bind DIR:/run` then lies under the deployment's own binds below `/run` instead of over them.
+
 `DROIDC_ENTER_NO_NS=pid,ipc,...` skips those namespaces as if the kernel lacked them (testing).
 
 ### `enter --join`
@@ -429,7 +432,8 @@ followed inside the rootfs and its target created. A failing `optional` mount is
 Each `enter` makes a container of its own: its own `/run`, `/tmp` and processes. A session is
 several commands that must share them (the session bus and its services, the link to Android, each
 terminal), so all but the first are run with `droidc enter --join PID -- cmd...`, where PID is the
-first `enter`'s process id. It finds that `enter`'s init among its children, reads the plan from
+first `enter`'s process id, or a file that holds it (waited for up to 20 seconds, as is the
+container behind it: whatever starts a container and what joins it are started together). It finds that `enter`'s init among its children, reads the plan from
 its command line, and refuses unless the plan's rootfs is this container's current one (a process
 id can be reused). It then joins each of the init's namespaces that isn't its own already (the
 user namespace first, as its root, when the container is sealed), `chroot`s to the rootfs when the

@@ -2246,13 +2246,16 @@ mod tests {
                 .unwrap();
             let mut lines = std::io::BufReader::new(keeper.stdout.take().unwrap()).lines();
             assert_eq!(lines.next().unwrap().unwrap(), "ready");
+            // By a file holding the process id, as Selkie gives it.
+            let pid_file = _d.path().join("keeper.pid");
+            fs::write(&pid_file, format!("{}\n", keeper.id())).unwrap();
             let joined = std::process::Command::new(&droidc)
                 .arg("--root")
                 .arg(&root.path)
                 .args([
                     "enter",
                     "--join",
-                    &keeper.id().to_string(),
+                    &pid_file.display().to_string(),
                     "--env",
                     "EXTRA=1",
                     "--",
@@ -2292,6 +2295,19 @@ mod tests {
                 .unwrap();
             assert_eq!(wrong.status.code(), Some(127));
         }
+
+        // A bind on `/run` lies under the deployment's own binds below it, wherever it was given.
+        let o = crate::enter::EnterOpts {
+            binds: vec!["/a:/run".into(), "/b:/usr/bin/droidc".into()],
+            ..Default::default()
+        };
+        let (p, _) = crate::enter::plan(&root, &o).unwrap();
+        let depth = |g: &str| g.split('/').filter(|c| !c.is_empty()).count();
+        assert!(p
+            .binds
+            .windows(2)
+            .all(|w| depth(&w[0].guest) <= depth(&w[1].guest)));
+        assert!(p.binds.iter().any(|b| b.host == "/a" && b.guest == "/run"));
 
         // Another container: other ids, so neither's root is anything to the other.
         let other = Root::with_container(&root.path, "dev").unwrap();

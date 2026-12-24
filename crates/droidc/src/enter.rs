@@ -95,6 +95,10 @@ pub fn plan(root: &Root, opts: &EnterOpts) -> Result<(Plan, Vec<String>)> {
     for b in &opts.binds {
         binds.push(parse_bind(b)?);
     }
+    // A bind covers what was mounted under its mount point before it. So the shallower first:
+    // `--bind DIR:/run` must not hide the deployment's own binds under `/run`. Stable, so of two
+    // binds on one path the later still wins.
+    binds.sort_by_key(|b| b.guest.split('/').filter(|c| !c.is_empty()).count());
     let mut env = spec.env;
     for e in &opts.env {
         let (k, v) = e
@@ -232,10 +236,35 @@ fn running(pid: i32) -> Result<(i32, Plan)> {
         .ok_or_else(|| Error::not_found(format!("no container is running under process {pid}")))
 }
 
+/// How long `--join FILE` waits for the file and the container behind it.
+const JOIN_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The container `of` names: a process id, or a file holding one. A file is waited for, since
+/// whoever starts a container and what joins it start together.
+fn find_running(of: &str) -> Result<(i32, i32, Plan)> {
+    if let Ok(pid) = of.parse::<i32>() {
+        return running(pid).map(|(init, plan)| (pid, init, plan));
+    }
+    let deadline = std::time::Instant::now() + JOIN_WAIT;
+    loop {
+        let pid = fs::read_to_string(of)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok());
+        let found = match pid {
+            Some(pid) => running(pid).map(|(init, plan)| (pid, init, plan)),
+            None => Err(Error::not_found(format!("{of}: no process id in it"))),
+        };
+        if found.is_ok() || std::time::Instant::now() >= deadline {
+            return found;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 /// `enter --join PID -- cmd...`: run a command inside the container a running `enter` made, with
 /// its namespaces, its mounts (the same `/run` and `/tmp`) and its root, sealed if it is.
 /// Returns the command's exit status. The command dies with this process, and with the container.
-pub fn join(root: &Root, opts: &EnterOpts, pid: i32, cmd: &[String]) -> Result<i32> {
+pub fn join(root: &Root, opts: &EnterOpts, of: &str, cmd: &[String]) -> Result<i32> {
     if cmd.is_empty() {
         return Err(Error::invalid("enter needs a command after --"));
     }
@@ -244,7 +273,7 @@ pub fn join(root: &Root, opts: &EnterOpts, pid: i32, cmd: &[String]) -> Result<i
         // SAFETY: plain signal(2) to the default action; no handler runs.
         unsafe { libc::signal(sig, libc::SIG_DFL) };
     }
-    let (init, theirs) = running(pid)?;
+    let (pid, init, theirs) = find_running(of)?;
     // A process id can be reused: what runs there must be this container's current deployment.
     let (mine, _) = plan(root, opts)?;
     if mine.rootfs != theirs.rootfs {

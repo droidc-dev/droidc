@@ -130,10 +130,11 @@ enum Cmd {
         /// outside it
         #[arg(long)]
         seal: bool,
-        /// Run the command in the container a running `enter` (this process id) already made,
-        /// instead of making another
-        #[arg(long, value_name = "PID", conflicts_with_all = ["seal", "hostname", "binds"])]
-        join: Option<i32>,
+        /// Run the command in the container a running `enter` already made, instead of making
+        /// another: that `enter`'s process id, or a file that holds it (waited for, for a
+        /// container that is still starting)
+        #[arg(long, value_name = "PID|FILE", conflicts_with_all = ["seal", "hostname", "binds"])]
+        join: Option<String>,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         cmd: Vec<String>,
     },
@@ -793,7 +794,7 @@ fn main() {
             Some((
                 "enter",
                 target(&cli).and_then(|root| match join {
-                    Some(pid) => enter::join(&root, &opts, *pid, cmd),
+                    Some(pid) => enter::join(&root, &opts, pid, cmd),
                     None => enter::enter(&root, &opts, cmd),
                 }),
             ))
