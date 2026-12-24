@@ -126,6 +126,10 @@ pub enum HostMsg {
     PowerSave {
         on: bool,
     },
+    /// The device is running short of memory (see [`crate::memory`]).
+    Memory {
+        level: crate::memory::Level,
+    },
     /// Android's default network, served to GLib's network monitor as NetworkManager
     /// (see [`crate::network`]).
     Network(crate::network::Network),
@@ -231,6 +235,8 @@ pub enum GuestMsg {
     /// Set Android's wallpaper to the image `name` in the picks directory's `wallpaper` folder
     /// (see [`crate::wallpaper`]); `on` is `background`, `lockscreen` or `both`.
     SetWallpaper { name: String, on: &'static str },
+    /// Print the PDF `name` in the picks directory's `print` folder (see [`crate::print`]).
+    Print { name: String, title: String },
     /// The sensors something in the guest reads: listen to these and send `sensors` lines.
     SensorsWanted(crate::sensors::Wanted),
     /// A guest-runtime socket address, or null if the desktop has no usable AT-SPI bus.
@@ -612,6 +618,8 @@ pub struct Link {
     pub upower: Option<crate::upower::Server>,
     /// The power-profiles-daemon stand-in, likewise.
     pub power_profiles: Option<crate::power_profiles::Server>,
+    /// The low-memory-monitor stand-in, likewise.
+    pub memory: Option<crate::memory::Server>,
     /// Kept so the location stand-in keeps serving.
     pub geoclue: Option<crate::geoclue::Server>,
     /// Kept so the Bluetooth stand-in keeps serving.
@@ -645,6 +653,7 @@ impl Link {
             settings,
             upower: None,
             power_profiles: None,
+            memory: None,
             geoclue: None,
             bluez: None,
             modem: None,
@@ -722,6 +731,11 @@ impl Link {
             Ok(HostMsg::PowerSave { on }) => {
                 if let Some(p) = &self.power_profiles {
                     p.set(on);
+                }
+            }
+            Ok(HostMsg::Memory { level }) => {
+                if let Some(Err(e)) = self.memory.as_ref().map(|m| m.warn(level)) {
+                    eprintln!("host-link: warn: memory: {e}");
                 }
             }
             Ok(HostMsg::Network(n)) => {
@@ -1131,6 +1145,9 @@ pub fn run() -> Result<i32> {
             link.system = Some(conn.clone());
             link.power_profiles = crate::power_profiles::Server::serve(conn.clone())
                 .map_err(|e| eprintln!("host-link: warn: power mode: {e}"))
+                .ok();
+            link.memory = crate::memory::Server::serve(conn.clone())
+                .map_err(|e| eprintln!("host-link: warn: memory: {e}"))
                 .ok();
             follow_calendar();
             // Location: GeoClue from the host's files, on a connection of its own.
