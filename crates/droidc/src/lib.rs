@@ -82,6 +82,7 @@ pub mod status;
 pub mod storage;
 pub mod supervise;
 pub mod system_settings;
+pub mod systemd1;
 #[doc(hidden)]
 pub mod test_support;
 pub mod unpack;

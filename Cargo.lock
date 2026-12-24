@@ -1794,7 +1794,7 @@ dependencies = [
 [[package]]
 name = "rookery"
 version = "0.1.0"
-source = "git+https://github.com/droidc-dev/rookery?rev=7977d503f28990461215aa15da002d088ffbf589#7977d503f28990461215aa15da002d088ffbf589"
+source = "git+https://github.com/droidc-dev/rookery?rev=7e428ac308d4eeef0bff26f6381de3362b980961#7e428ac308d4eeef0bff26f6381de3362b980961"
 dependencies = [
  "rustix",
 ]

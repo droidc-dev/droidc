@@ -752,24 +752,40 @@ the same with droidc's system service directory (see `system_bus_config`). Every
 with `posix_spawn`, never fork: musl's x86_64 `fork()` is the `fork` system call, which Android
 refuses an app (`ENOSYS` on the emulator).
 
-### User timers (`droidc user-manager`)
+### The user manager (`droidc user-manager`)
 
 Where the image's `systemd --user` doesn't run, the keeper starts `droidc user-manager` beside the
-session bus: [rookery](https://github.com/droidc-dev/rookery)'s manager, on the user's units. Today it
-runs the user's timers. It starts `timers.target`, which brings up every enabled `.timer` unit, and
+session bus: [rookery](https://github.com/droidc-dev/rookery)'s manager, on the user's units. It
+runs the user's timers: it starts `timers.target`, which brings up every enabled `.timer` unit, and
 starts their services when they elapse (`OnCalendar=`, in the system's time zone, and the monotonic
-`On...Sec=` settings). The session's other services are still started by the supervisor; they move
-to the manager as rookery learns what they need (`Type=dbus` readiness, `systemd1` on D-Bus).
+`On...Sec=` settings). And it answers as `org.freedesktop.systemd1`, so units can be started,
+stopped and looked at by name. The session's own services (the desktop, sound, portals) are still
+started by the supervisor and by bus activation: the manager doesn't start `default.target`.
 
-- With no timer enabled it exits at once. Units are read at start: a timer enabled later runs when
-  the container's services next start.
+- `systemd1` is served under its name on the session bus and on
+  `$XDG_RUNTIME_DIR/systemd/private`, the socket `systemctl --user` connects to; neither is taken
+  where something already answers. It is a part of the interface: `StartUnit`, `StopUnit`,
+  `RestartUnit`, `TryRestartUnit`, `ReloadUnit`, `ReloadOrRestartUnit`, `GetUnit`, `LoadUnit`,
+  `ListUnits` (and `Filtered`, `ByPatterns`), `ResetFailed`, `ResetFailedUnit`, the `JobNew` and
+  `JobRemoved` signals, and a unit's `Id`, `Description`, `LoadState`, `ActiveState` and
+  `SubState`. That carries `systemctl --user start|stop|restart|is-active|list-units`. There is no
+  `enable`, no transient units (`systemd-run`), and `daemon-reload` answers without doing anything.
+- A unit is read when it is first asked for, with what it requires, and stays as it was read.
+  `systemctl is-active` on a unit that was never asked for is told there is no such object, where
+  systemd says `inactive`.
+- A `Type=dbus` service counts as started once its `BusName=` has an owner on the session bus; the
+  manager asks the bus four times a second while one is starting. Such a unit requires
+  `dbus.socket`, as under systemd, so the image's unit of that name must be there; rookery takes a
+  socket unit as up without listening on it, and the bus is the keeper's.
+- With no timer enabled and nothing to answer on, it exits at once. The timers are read at start:
+  one enabled later runs when the container's services next start, or when it is started by name.
 - After each step it writes when the next timer elapses to `$XDG_RUNTIME_DIR/droidc/next-timer`, as
   one line: seconds since 1970, then `wake` if a timer elapsing then set `WakeSystem=`, else `sleep`.
   The file is replaced in one step and removed when no timer is waiting. A host reads it to wake the
   device for a timer that asked: nothing in the guest can do that on Android. With `systemd --user`
   running the timers, the keeper starts `droidc user-timers` instead, which asks it every 30 seconds
   when its next timer elapses and writes the same line.
-- It sleeps at most a second at a time, which is how soon it notices that the clock was set or the
+- While a timer is waiting it sleeps at most a second at a time, which is how soon it notices that the clock was set or the
   device slept (a monotonic clock stops in suspend, and nothing tells a process that it did).
 - `Persistent=`, `AccuracySec=` and `RandomizedDelaySec=` are read and not acted on yet.
 
