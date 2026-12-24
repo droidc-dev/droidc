@@ -104,6 +104,9 @@ the host already owns the process, so there is no peer to check and nothing to l
 - Guest to host (stdout): `ready` with droidc's `version` and host-link `protocol`, first; then `open-uri` (`uri`) for each link
   the desktop opens. host-link serves `dev.droidc.HostLink1.OpenUri` on the session bus for
   `droidc open` to call, and only passes the schemes in `open::SCHEMES` (no `file:`, no `intent:`).
+  Location is `org.freedesktop.GeoClue2` on the system bus (`geoclue.rs`), read from the host's
+  `/run/android/location` files every few seconds while a client is started; with no fix there
+  (`unknown`) a client simply gets none. There is no agent: the person's answer is the host's.
   "Set as wallpaper" goes through `org.freedesktop.impl.portal.Wallpaper`, served beside the
   FileChooser (`wallpaper.rs`): the image is copied to `wallpaper/image` in the picks directory and
   one `set-wallpaper` line (`name`, `on`) tells the host, which decides whether to apply it.

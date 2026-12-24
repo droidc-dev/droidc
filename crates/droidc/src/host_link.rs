@@ -580,6 +580,8 @@ pub struct Link {
     pub upower: Option<crate::upower::Server>,
     /// The power-profiles-daemon stand-in, likewise.
     pub power_profiles: Option<crate::power_profiles::Server>,
+    /// Kept so the location stand-in keeps serving.
+    pub geoclue: Option<crate::geoclue::Server>,
     /// The NetworkManager stand-in, likewise.
     pub network: Option<crate::network::Server>,
     /// The system bus, for login1's lock and idle hints.
@@ -603,6 +605,7 @@ impl Link {
             settings,
             upower: None,
             power_profiles: None,
+            geoclue: None,
             network: None,
             system: None,
             sensors: None,
@@ -1024,6 +1027,11 @@ pub fn run() -> Result<i32> {
             link.system = Some(conn.clone());
             link.power_profiles = crate::power_profiles::Server::serve(conn.clone())
                 .map_err(|e| eprintln!("host-link: warn: power mode: {e}"))
+                .ok();
+            // Location: GeoClue from the host's files, on a connection of its own.
+            link.geoclue = system_bus()
+                .and_then(|c| crate::geoclue::Server::serve(c, crate::geoclue::FILES.into()))
+                .map_err(|e| eprintln!("host-link: warn: location: {e}"))
                 .ok();
             // Its own connection: its object manager on /org/freedesktop lists only its objects.
             link.network = system_bus()
