@@ -46,6 +46,7 @@ pub mod link;
 pub mod logcat;
 pub mod login1;
 pub mod media;
+pub mod modem;
 pub mod network;
 pub mod notification_settings;
 pub mod notifications;

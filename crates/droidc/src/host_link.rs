@@ -584,6 +584,8 @@ pub struct Link {
     pub geoclue: Option<crate::geoclue::Server>,
     /// Kept so the Bluetooth stand-in keeps serving.
     pub bluez: Option<crate::bluez::Server>,
+    /// Kept so the modem stand-in keeps serving.
+    pub modem: Option<crate::modem::Server>,
     /// The NetworkManager stand-in, likewise.
     pub network: Option<crate::network::Server>,
     /// The system bus, for login1's lock and idle hints.
@@ -609,6 +611,7 @@ impl Link {
             power_profiles: None,
             geoclue: None,
             bluez: None,
+            modem: None,
             network: None,
             system: None,
             sensors: None,
@@ -1042,6 +1045,13 @@ pub fn run() -> Result<i32> {
                 link.bluez = system_bus()
                     .and_then(|c| crate::bluez::Server::serve(c, crate::bluez::FILES.into()))
                     .map_err(|e| eprintln!("host-link: warn: bluetooth: {e}"))
+                    .ok();
+            }
+            // The phone's operator and signal, where the host says; as quiet as Bluetooth without.
+            if crate::modem::read(std::path::Path::new(crate::modem::FILES)).is_some() {
+                link.modem = system_bus()
+                    .and_then(|c| crate::modem::Server::serve(c, crate::modem::FILES.into()))
+                    .map_err(|e| eprintln!("host-link: warn: modem: {e}"))
                     .ok();
             }
             // Its own connection: its object manager on /org/freedesktop lists only its objects.

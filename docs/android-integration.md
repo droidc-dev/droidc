@@ -107,6 +107,9 @@ the host already owns the process, so there is no peer to check and nothing to l
   Bluetooth is a read-only `org.bluez` (`bluez.rs`): one adapter and the phone's paired devices from
   `/run/android/bluetooth`, served only when those files are readable as host-link starts. Nothing
   can be powered, found, paired or connected from the guest.
+  The phone's operator and signal are a read-only `org.freedesktop.ModemManager1` (`modem.rs`): one
+  modem from `/run/android/telephony`, served only when those files say something as host-link
+  starts. No SIM, messaging or voice: calls and texts stay Android's.
   Location is `org.freedesktop.GeoClue2` on the system bus (`geoclue.rs`), read from the host's
   `/run/android/location` files every few seconds while a client is started; with no fix there
   (`unknown`) a client simply gets none. There is no agent: the person's answer is the host's.
