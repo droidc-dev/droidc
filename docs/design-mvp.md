@@ -767,7 +767,8 @@ to the manager as rookery learns what they need (`Type=dbus` readiness, `systemd
   one line: seconds since 1970, then `wake` if a timer elapsing then set `WakeSystem=`, else `sleep`.
   The file is replaced in one step and removed when no timer is waiting. A host reads it to wake the
   device for a timer that asked: nothing in the guest can do that on Android. With `systemd --user`
-  running, nothing writes the file yet.
+  running the timers, the keeper starts `droidc user-timers` instead, which asks it every 30 seconds
+  when its next timer elapses and writes the same line.
 - It sleeps at most a second at a time, which is how soon it notices that the clock was set or the
   device slept (a monotonic clock stops in suspend, and nothing tells a process that it did).
 - `Persistent=`, `AccuracySec=` and `RandomizedDelaySec=` are read and not acted on yet.

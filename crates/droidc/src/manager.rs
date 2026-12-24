@@ -122,6 +122,145 @@ impl Manager {
     }
 }
 
+/// A timer as `systemd --user` reports it (`org.freedesktop.systemd1.Timer`): when it next elapses
+/// on the wall clock and on the monotonic one, in microseconds, and `WakeSystem=`. systemd writes 0
+/// or the largest number for "never".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SystemdTimer {
+    pub realtime: u64,
+    pub monotonic: u64,
+    pub wake: bool,
+}
+
+fn set(usec: u64) -> Option<u64> {
+    (usec != 0 && usec != u64::MAX).then_some(usec)
+}
+
+/// The earliest elapse among `timers`, as [`Manager`] would publish it: a waking timer before a
+/// sleeping one at the same instant. `monotonic_now` is the monotonic clock, in microseconds.
+pub fn systemd_next(
+    timers: &[SystemdTimer],
+    now: SystemTime,
+    monotonic_now: u64,
+) -> Option<(SystemTime, bool)> {
+    timers
+        .iter()
+        .flat_map(|t| {
+            let wall = set(t.realtime).map(|u| UNIX_EPOCH + Duration::from_micros(u));
+            let mono = set(t.monotonic)
+                .map(|u| now + Duration::from_micros(u.saturating_sub(monotonic_now)));
+            [wall, mono].into_iter().flatten().map(|at| (at, t.wake))
+        })
+        .min_by_key(|&(at, wake)| (at, !wake))
+}
+
+const SYSTEMD: &str = "org.freedesktop.systemd1";
+/// How often `systemd --user` is asked: it has no signal for "the next timer changed".
+const FOLLOW_EVERY: Duration = Duration::from_secs(30);
+
+type UnitRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    zbus::zvariant::OwnedObjectPath,
+    u32,
+    String,
+    zbus::zvariant::OwnedObjectPath,
+);
+
+fn systemd_timers(c: &zbus::blocking::Connection) -> zbus::Result<Vec<SystemdTimer>> {
+    let units: Vec<UnitRow> = c
+        .call_method(
+            Some(SYSTEMD),
+            "/org/freedesktop/systemd1",
+            Some("org.freedesktop.systemd1.Manager"),
+            "ListUnitsByPatterns",
+            &(vec!["active"], vec!["*.timer"]),
+        )?
+        .body()
+        .deserialize()?;
+    let mut timers = Vec::new();
+    for unit in units {
+        let props: std::collections::HashMap<String, zbus::zvariant::OwnedValue> = c
+            .call_method(
+                Some(SYSTEMD),
+                unit.6.as_str(),
+                Some("org.freedesktop.DBus.Properties"),
+                "GetAll",
+                &("org.freedesktop.systemd1.Timer",),
+            )?
+            .body()
+            .deserialize()?;
+        let number = |k: &str| {
+            props
+                .get(k)
+                .and_then(|v| u64::try_from(v).ok())
+                .unwrap_or(0)
+        };
+        timers.push(SystemdTimer {
+            realtime: number("NextElapseUSecRealtime"),
+            monotonic: number("NextElapseUSecMonotonic"),
+            wake: props
+                .get("WakeSystem")
+                .and_then(|v| bool::try_from(v).ok())
+                .unwrap_or(false),
+        });
+    }
+    Ok(timers)
+}
+
+fn monotonic_usec() -> u64 {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    (t.tv_sec as u64) * 1_000_000 + (t.tv_nsec as u64) / 1000
+}
+
+/// `droidc user-timers`: where the image's `systemd --user` runs the timers itself, asks it every
+/// [`FOLLOW_EVERY`] when the next one elapses and publishes that as [`Manager`] does. Ends when the
+/// bus does.
+pub fn follow_systemd() -> Result<i32> {
+    let dir = crate::supervise::runtime_dir()?.join(crate::usersvc::DIR);
+    std::fs::create_dir_all(&dir).context(dir.display())?;
+    let next = dir.join(NEXT_TIMER);
+    let c = zbus::blocking::Connection::session()
+        .map_err(|e| crate::error::Error::not_found(format!("session bus: {e}")))?;
+    let mut published: Option<String> = None;
+    let mut failures = 0;
+    loop {
+        match systemd_timers(&c) {
+            Ok(timers) => {
+                failures = 0;
+                let line = systemd_next(&timers, SystemTime::now(), monotonic_usec())
+                    .map(|(at, wake)| wake_line(at, wake));
+                if line != published {
+                    let done = match &line {
+                        Some(l) => write_whole(&next, l),
+                        None => {
+                            let _ = std::fs::remove_file(&next);
+                            Ok(())
+                        }
+                    };
+                    match done {
+                        Ok(()) => published = line,
+                        Err(e) => eprintln!("warn: user timers: {}: {e}", next.display()),
+                    }
+                }
+            }
+            Err(e) => {
+                failures += 1;
+                if failures >= 4 {
+                    let _ = std::fs::remove_file(&next);
+                    eprintln!("warn: user timers: systemd --user stopped answering: {e}");
+                    return Ok(1);
+                }
+            }
+        }
+        std::thread::sleep(FOLLOW_EVERY);
+    }
+}
+
 /// Replaces `path` in one step, so a reader never sees half a line.
 fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
@@ -152,6 +291,31 @@ mod tests {
         let at = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         assert_eq!(wake_line(at, true), "1800000000 wake\n");
         assert_eq!(wake_line(at, false), "1800000000 sleep\n");
+    }
+
+    #[test]
+    fn systemd_s_timers_give_the_same_line() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_000);
+        let t = |realtime, monotonic, wake| SystemdTimer {
+            realtime,
+            monotonic,
+            wake,
+        };
+        assert_eq!(systemd_next(&[], now, 0), None);
+        // Never, both ways systemd writes it.
+        assert_eq!(systemd_next(&[t(0, u64::MAX, true)], now, 0), None);
+        // A monotonic timer 30 s from now beats a calendar one at 2000 s.
+        let timers = [t(2_000_000_000, 0, true), t(0, 90_000_000, false)];
+        assert_eq!(
+            systemd_next(&timers, now, 60_000_000),
+            Some((now + Duration::from_secs(30), false))
+        );
+        // At the same instant, the one that wakes is the one reported.
+        let both = [t(2_000_000_000, 0, false), t(2_000_000_000, 0, true)];
+        assert_eq!(
+            systemd_next(&both, now, 0),
+            Some((UNIX_EPOCH + Duration::from_secs(2_000), true))
+        );
     }
 
     #[test]

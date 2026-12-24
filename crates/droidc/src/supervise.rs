@@ -1335,6 +1335,10 @@ pub(crate) fn start_user_services(
                         );
                         svc.bus = format!("unix:path={}", bus.display());
                         std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &svc.bus);
+                        // systemd runs the timers; a host that sets alarms hears of them from this.
+                        if let Some(c) = start_standin("user-timers", "DROIDC_USER_TIMERS") {
+                            svc.children.push(c);
+                        }
                         return Ok(svc);
                     }
                     eprintln!("warn: {why}; stopping systemd --user and starting a bus itself");
