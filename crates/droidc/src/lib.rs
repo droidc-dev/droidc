@@ -15,6 +15,7 @@ pub mod adb;
 pub mod apps;
 pub mod artifact;
 pub mod audio;
+pub mod audio_in;
 pub mod awake;
 pub mod boot;
 pub mod bridge;

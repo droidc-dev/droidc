@@ -74,6 +74,14 @@ a live bus check or a guarantee of successful launch. In particular, actual sess
 Flatpak runtime and permissions may differ, and user installations are checked across the guest
 homes because the inventory is not scoped to one user.
 
+## The microphone
+
+`droidc audio-in` is the mirror of `audio-out`: it creates a virtual PipeWire source (`selkie-in`),
+makes it the default, and plays into it the raw S16LE PCM the host writes to its stdin (48 kHz mono
+by default). The host starts it only after the person allowed the microphone and stops it by closing
+stdin, which removes the source again. Nothing reaches the guest that the host did not write there.
+Not yet run against a real guest.
+
 ## The host link
 
 `droidc host-link` is the one channel for everything above that is neither sound (`audio-out`) nor

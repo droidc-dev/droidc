@@ -210,6 +210,25 @@ enum Cmd {
         #[arg(long, default_value_t = 60)]
         timeout: u64,
     },
+    /// (inside the guest) give the guest a microphone: a PipeWire source made the default, fed with
+    /// raw S16LE PCM from stdin; status goes to stderr
+    #[command(name = "audio-in")]
+    AudioIn {
+        /// `node.name` of the source to create (or reuse)
+        #[arg(long, default_value = "selkie-in")]
+        source: String,
+        #[arg(long, default_value_t = 48_000)]
+        rate: u32,
+        /// 1 or 2
+        #[arg(long, default_value_t = 1)]
+        channels: u32,
+        /// Player latency, as pw-play takes it
+        #[arg(long, default_value = "20ms")]
+        latency: String,
+        /// Seconds to wait for the guest's PipeWire
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+    },
     /// (inside the guest) the guest's MPRIS media players as JSON lines on stdout, one each time
     /// they change; commands such as `play-pause <player>` on stdin
     Media {
@@ -614,6 +633,7 @@ fn run(cli: &Cli, em: &Emitter) -> Result<(&'static str, Value)> {
         | Cmd::Spawn { .. }
         | Cmd::Bridge { .. }
         | Cmd::AudioOut { .. }
+        | Cmd::AudioIn { .. }
         | Cmd::Media { .. }
         | Cmd::Login1
         | Cmd::HostLink
@@ -789,6 +809,29 @@ fn main() {
             Ok(code) => std::process::exit(code),
             Err(e) => {
                 eprintln!("droidc audio-out: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Cmd::AudioIn {
+        source,
+        rate,
+        channels,
+        latency,
+        timeout,
+    } = &cli.cmd
+    {
+        let opts = droidc::audio_in::Opts {
+            source: source.clone(),
+            rate: *rate,
+            channels: *channels,
+            latency: latency.clone(),
+            timeout: std::time::Duration::from_secs(*timeout),
+        };
+        match droidc::audio_in::run(&opts) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                eprintln!("droidc audio-in: {e}");
                 std::process::exit(1);
             }
         }
