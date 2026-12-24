@@ -236,6 +236,91 @@ fn running(pid: i32) -> Result<(i32, Plan)> {
         .ok_or_else(|| Error::not_found(format!("no container is running under process {pid}")))
 }
 
+/// Runs `work` in a child that has joined the mount namespace of the container `of` names, with
+/// that container's root (as a path there) to work under. Root's, outside any user namespace: it
+/// is what may attach a mount the container couldn't make.
+fn in_mounts_of(of: &str, work: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<()> {
+    crate::ownership::require_root("a container's mounts")?;
+    let (_, init, theirs) = find_running(of)?;
+    let ns = format!("/proc/{init}/ns/mnt");
+    let space = fs::File::open(&ns).context(&ns)?;
+    // Sealed, the namespace's root is the container's; otherwise it is still the host's.
+    let sealed = fs::read_link(format!("/proc/{init}/ns/user")).ok()
+        != fs::read_link("/proc/self/ns/user").ok();
+    let root = if sealed {
+        "/".to_string()
+    } else {
+        theirs.rootfs
+    };
+    // SAFETY: fork(2); the child only makes system calls and leaves through _exit.
+    match unsafe { libc::fork() } {
+        -1 => Err(Error::internal(format!(
+            "fork: {}",
+            std::io::Error::last_os_error()
+        ))),
+        0 => {
+            // SAFETY: a valid namespace fd; the child has the one thread.
+            let joined = unsafe { libc::setns(space.as_raw_fd(), libc::CLONE_NEWNS) } == 0;
+            let ok = joined && work(Path::new(&root)).is_ok();
+            // SAFETY: leaves the child without running the parent's destructors.
+            unsafe { libc::_exit(i32::from(!ok)) }
+        }
+        child => {
+            let mut status = 0;
+            // SAFETY: waits for the child made above.
+            unsafe { libc::waitpid(child, &mut status, 0) };
+            if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+                Ok(())
+            } else {
+                Err(Error::internal(
+                    "could not change the container's mounts".to_string(),
+                ))
+            }
+        }
+    }
+}
+
+/// Shows the host's device node `host` at `guest` in the running container `of` names, as a
+/// bind mount: a sealed container can't make a device node of its own, and its `/dev` isn't the
+/// host's. The node is opened to everyone first, since inside the container its owner is nobody.
+pub fn place_node(of: &str, host: &Path, guest: &str) -> Result<()> {
+    use rustix::mount::{move_mount, open_tree, MoveMountFlags, OpenTreeFlags};
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(host, fs::Permissions::from_mode(0o666)).context(host.display())?;
+    let tree = open_tree(
+        rustix::fs::CWD,
+        host,
+        OpenTreeFlags::OPEN_TREE_CLONE | OpenTreeFlags::OPEN_TREE_CLOEXEC,
+    )
+    .map_err(|e| sys("open_tree", e))?;
+    in_mounts_of(of, |root| {
+        let target = root.join(guest.trim_start_matches('/'));
+        if let Some(dir) = target.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        if !target.exists() {
+            fs::File::create(&target)?;
+        }
+        move_mount(
+            &tree,
+            "",
+            rustix::fs::CWD,
+            &target,
+            MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
+        )?;
+        Ok(())
+    })
+}
+
+/// Takes away what [`place_node`] put at `guest`.
+pub fn remove_node(of: &str, guest: &str) -> Result<()> {
+    in_mounts_of(of, |root| {
+        let target = root.join(guest.trim_start_matches('/'));
+        let _ = rustix::mount::unmount(&target, rustix::mount::UnmountFlags::DETACH);
+        fs::remove_file(&target)
+    })
+}
+
 /// How long `--join FILE` waits for the file and the container behind it.
 const JOIN_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 

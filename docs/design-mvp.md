@@ -847,6 +847,26 @@ with `SCM_RIGHTS`. supervise preloads it the same way as ifshim, and sets `ADB_L
 uses its usbfs backend. Details, including re-enumeration into the bootloader:
 [design/usb.md](design/usb.md).
 
+### Game controllers in root mode (`droidc gamepad`)
+
+Android gives a controller's input to the app on screen, so the host has it and the guest doesn't.
+In root mode the host runs `droidc gamepad --join PIDFILE` as root and writes what each controller
+does to its standard input, a line at a time (`add ID VENDOR PRODUCT NAME`, `key ID CODE 0|1`,
+`abs ID CODE VALUE`, `syn ID`, `remove ID`; `gamepad.rs` has the codes and ranges). Each controller
+becomes a kernel input device made through `/dev/uinput`, with the buttons and axes of the
+kernel's gamepad layout and `FF_RUMBLE`, so a game reads it as one plugged into a PC. Rumble a game
+uploads and plays is written back (`rumble ID STRONG WEAK MS`, `stop ID`) for the host to play on
+the real controller.
+
+- The container's `/dev` is its own, and a sealed container can't make a device node, so the new
+  `/dev/input/eventN` is bind-mounted into the container the pid file names, from outside, and
+  opened to everyone first (inside, its owner is nobody). Nothing announces it: a program that
+  waits for udev to tell it about a new device won't see it; one that looks in `/dev/input` will.
+- The device is the whole machine's while it exists. Android sees it too, as another controller,
+  so the host must tell its own devices apart (Selkie names them).
+- Not offered without root: nothing but root may open `/dev/uinput`. `version` lists `gamepad`.
+- Not yet tried on a device. The lines and the call numbers are tested; the calls are not.
+
 ### `--systemd=off|auto|on` (opt-in while it is proven)
 
 bootc images are systemd images, and GNOME depends on `systemd --user` (session services,
