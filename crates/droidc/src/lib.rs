@@ -33,6 +33,7 @@ pub mod data_dirs;
 pub mod dbus_properties;
 pub mod deploy;
 pub mod displays;
+pub mod dnd;
 pub mod doctor;
 pub mod documents;
 pub mod enter;

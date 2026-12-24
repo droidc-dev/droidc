@@ -174,7 +174,9 @@ the host already owns the process, so there is no peer to check and nothing to l
   It never calls `Lock`, so GNOME doesn't show a second lock screen.
 - Host to guest also: `do-not-disturb` (`on`, true for any interruption filter but "all") writes
   `org.gnome.desktop.notifications show-banners`, which GNOME's and Phosh's Do Not Disturb toggles
-  use. A guest toggle isn't sent back to Android yet.
+  use. A guest toggle goes back the other way as a write of `priority` or `off` to the host's
+  `/run/android/dnd/mode`, once the host has said what Android's state is and where it made that file
+  writable (`dnd.rs`).
 - Host to guest also: `notification-action` (`key`, optional `action` id, optional `text` for a
   reply) and `notification-closed` (`key`, optional `reason`), for a mirrored notification tapped or
   taken down on Android. `reason` is `dismissed` (the user swiped it; also when absent) or `expired`
