@@ -20,7 +20,9 @@ cat > "$tmp/bin/oras" <<'EOF'
 set -euo pipefail
 echo "oras $*" >> "$TEST_LOG"
 case $1 in
-  cp) exec "$REAL_ORAS" cp --from-oci-layout --to-oci-layout "$3" "$TEST_DEST:${4##*:}" ;;
+  cp)
+    if [ -e "${TEST_CP_FAIL_ONCE:-/nonexistent}" ]; then rm "$TEST_CP_FAIL_ONCE"; exit 1; fi
+    exec "$REAL_ORAS" cp --from-oci-layout --to-oci-layout "$3" "$TEST_DEST:${4##*:}" ;;
   tag) exec "$REAL_ORAS" tag --oci-layout "$TEST_DEST@${2#*@}" "$3" ;;
   *) exit 1 ;;
 esac
@@ -56,4 +58,12 @@ if grep -q '^oras tag ' "$TEST_LOG"; then
   echo "Published an alias after signing failed" >&2
   exit 1
 fi
+
+# A registry that fails once is asked again.
+rm -rf "$TEST_DEST"
+: > "$TEST_LOG"
+touch "$tmp/once"
+"$root/scripts/pack-engine-artifact.sh" "$tmp/dist" "$tmp/again"
+TEST_CP_FAIL_ONCE="$tmp/once" ENGINE_RETRY_WAIT=0 "$root/scripts/publish-engine-artifact.sh" "$tmp/again" example.test/engine staging main
+[ "$(grep -c '^oras cp ' "$TEST_LOG")" = 2 ]
 echo "Engine publication checks passed"
