@@ -16,3 +16,5 @@ crate-type = ["cdylib", "rlib"]
 libc = "0.2"
 # The OpenXR types and function signatures only; nothing is linked.
 openxr-sys = { version = "0.11", default-features = false }
+# Vulkan's types and function tables, filled from the app's own Vulkan; nothing is linked or loaded.
+ash = { version = "0.38", default-features = false, features = ["std"] }

@@ -1,12 +1,14 @@
 //! Putting the two eyes' images side by side for the host.
 
-/// The part of a swapchain image a layer shows: its pixels as OpenGL reads them back (RGBA, bottom
-/// row first), the image's size, and the rectangle within it (origin at the bottom left).
+/// The part of a swapchain image a layer shows: its RGBA pixels, the image's size, and the
+/// rectangle within it, whose `y` counts from the first row there is.
 pub struct EyeImage<'a> {
     pub pixels: &'a [u8],
     pub width: u32,
     pub height: u32,
     pub rect: (i32, i32, i32, i32),
+    /// Whether the first row is the top one (Vulkan) or the bottom one (OpenGL).
+    pub top_first: bool,
 }
 
 /// The largest eye the host takes.
@@ -43,9 +45,12 @@ pub fn side_by_side(eyes: [EyeImage; 2]) -> Option<(u32, u32, Vec<u8>)> {
         );
         let stride = e.width as usize * 4;
         for row in 0..h {
-            // The top row of the output is the last row OpenGL returned.
             let from_top = if eh == h { row } else { row * eh / h };
-            let src_row = y + eh - 1 - from_top;
+            let src_row = if e.top_first {
+                y + from_top
+            } else {
+                y + eh - 1 - from_top
+            };
             let dst = (row * w * 2 + i * w) * 4;
             if ew == w {
                 let src = src_row * stride + x * 4;
@@ -81,12 +86,14 @@ mod tests {
                 width: 2,
                 height: 2,
                 rect: (0, 0, 2, 2),
+                top_first: false,
             },
             EyeImage {
                 pixels: &r,
                 width: 2,
                 height: 2,
                 rect: (0, 0, 2, 2),
+                top_first: false,
             },
         ])
         .unwrap();
@@ -103,6 +110,25 @@ mod tests {
     }
 
     #[test]
+    fn an_image_that_starts_at_the_top_is_not_turned_over() {
+        // Four rows, of which the layer shows the middle two.
+        let img = image(1, 4, 9);
+        let eye = || EyeImage {
+            pixels: &img,
+            width: 1,
+            height: 4,
+            rect: (0, 1, 1, 2),
+            top_first: true,
+        };
+        let (w, h, out) = side_by_side([eye(), eye()]).unwrap();
+        assert_eq!((w, h), (1, 2));
+        assert_eq!(
+            out.chunks(4).map(|p| p[1]).collect::<Vec<_>>(),
+            [1, 1, 2, 2]
+        );
+    }
+
+    #[test]
     fn both_eyes_can_share_one_image() {
         // One 4 by 2 image: the left eye is its left half, the right eye its right half.
         let both = image(4, 2, 7);
@@ -112,12 +138,14 @@ mod tests {
                 width: 4,
                 height: 2,
                 rect: (0, 0, 2, 2),
+                top_first: false,
             },
             EyeImage {
                 pixels: &both,
                 width: 4,
                 height: 2,
                 rect: (2, 0, 2, 2),
+                top_first: false,
             },
         ])
         .unwrap();
@@ -137,12 +165,14 @@ mod tests {
                 width: 2,
                 height: 2,
                 rect: (0, 0, 2, 2),
+                top_first: false,
             },
             EyeImage {
                 pixels: &r,
                 width: 4,
                 height: 4,
                 rect: (0, 0, 4, 4),
+                top_first: false,
             },
         ])
         .unwrap();
@@ -159,6 +189,7 @@ mod tests {
             width: 2,
             height: 2,
             rect,
+            top_first: false,
         };
         for bad in [
             (0, 0, 3, 2),
@@ -183,7 +214,8 @@ mod tests {
                 pixels: &img[..8],
                 width: 2,
                 height: 2,
-                rect: (0, 0, 2, 2)
+                rect: (0, 0, 2, 2),
+                top_first: false,
             },
             eye((0, 0, 2, 2)),
         ])

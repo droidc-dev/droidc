@@ -3,9 +3,11 @@
 
 use crate::conn::Conn;
 use crate::frame::{self, EyeImage};
-use crate::gl::{self, Gl};
+use crate::gl;
+use crate::graphics::{Graphics, Spec};
 use crate::life::{Life, State};
 use crate::proto::{self, Msg, Pose, Target};
+use crate::vk;
 use openxr_sys as xr;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, CStr};
@@ -21,8 +23,10 @@ const IMAGES: usize = 3;
 const SYSTEM_WAIT: Duration = Duration::from_secs(5);
 const FRAME_WAIT: Duration = Duration::from_secs(2);
 
-const EXTENSIONS: [(&str, u32); 3] = [
+const EXTENSIONS: [(&str, u32); 5] = [
     ("XR_KHR_opengl_enable", 10),
+    ("XR_KHR_vulkan_enable", 8),
+    ("XR_KHR_vulkan_enable2", 2),
     ("XR_MND_headless", 2),
     ("XR_MNDX_egl_enable", 2),
 ];
@@ -35,13 +39,12 @@ enum SpaceKind {
 }
 
 struct Chain {
-    width: u32,
-    height: u32,
-    textures: Vec<u32>,
+    spec: Spec,
+    images: Vec<u64>,
     next: usize,
     /// Acquired and not yet released, oldest first.
     held: VecDeque<usize>,
-    /// The last released image's pixels, once there is one.
+    /// The last released image's pixels, layer after layer, once there is one.
     pixels: Vec<u8>,
     drawn: bool,
 }
@@ -49,7 +52,7 @@ struct Chain {
 struct Session {
     handle: u64,
     life: Life,
-    gl: Option<Box<dyn Gl>>,
+    graphics: Option<Box<dyn Graphics>>,
     spaces: HashMap<u64, SpaceKind>,
     chains: HashMap<u64, Chain>,
     frame: Option<proto::Frame>,
@@ -71,12 +74,17 @@ struct Runtime {
     action_sets: Vec<u64>,
     actions: HashMap<u64, xr::ActionType>,
     profiles: Vec<String>,
+    /// How the app said it reaches Vulkan, and the instance it made through here.
+    vulkan: Option<(vk::Loader, xr::platform::VkInstance)>,
 }
+
+// The Vulkan instance is the app's, and only ever handed back to its own Vulkan.
+unsafe impl Send for Runtime {}
 
 static RUNTIME: Mutex<Option<Runtime>> = Mutex::new(None);
 
 /// What a test puts in place of OpenGL: the next session draws with it.
-pub static TEST_GL: Mutex<Option<Box<dyn Gl>>> = Mutex::new(None);
+pub static TEST_GL: Mutex<Option<Box<dyn Graphics>>> = Mutex::new(None);
 
 fn lock() -> std::sync::MutexGuard<'static, Option<Runtime>> {
     RUNTIME.lock().unwrap_or_else(|e| e.into_inner())
@@ -316,6 +324,9 @@ unsafe extern "system" fn create_instance(
     {
         flags |= proto::OPENGL;
     }
+    if extensions.iter().any(|e| e.contains("vulkan")) {
+        flags |= proto::VULKAN;
+    }
     let hello = proto::Hello {
         version: proto::VERSION,
         app: read_str(&info.application_info.application_name),
@@ -339,6 +350,7 @@ unsafe extern "system" fn create_instance(
         action_sets: Vec::new(),
         actions: HashMap::new(),
         profiles: Vec::new(),
+        vulkan: None,
     });
     *out = xr::Instance::from_raw(0x1000);
     R::SUCCESS
@@ -639,6 +651,138 @@ unsafe extern "system" fn get_opengl_graphics_requirements(
     R::SUCCESS
 }
 
+/// The Vulkan extensions the runtime needs of the app's instance or device, as a list with spaces: none.
+unsafe extern "system" fn get_vulkan_extensions(
+    instance: xr::Instance,
+    id: xr::SystemId,
+    capacity: u32,
+    count: *mut u32,
+    out: *mut c_char,
+) -> R {
+    let mut guard = lock();
+    let rt = runtime!(guard, instance);
+    let _ = system!(rt, id);
+    list(capacity, count, out, 1, |_, p| *p = 0)
+}
+
+unsafe extern "system" fn get_vulkan_graphics_requirements(
+    instance: xr::Instance,
+    id: xr::SystemId,
+    out: *mut xr::GraphicsRequirementsVulkanKHR,
+) -> R {
+    let mut guard = lock();
+    let rt = runtime!(guard, instance);
+    let _ = system!(rt, id);
+    if out.is_null() {
+        return R::ERROR_VALIDATION_FAILURE;
+    }
+    (*out).min_api_version_supported = xr::Version::new(1, 0, 0);
+    (*out).max_api_version_supported = xr::Version::new(1, 4, 0);
+    R::SUCCESS
+}
+
+unsafe extern "system" fn get_vulkan_graphics_device(
+    instance: xr::Instance,
+    id: xr::SystemId,
+    vulkan: xr::platform::VkInstance,
+    out: *mut xr::platform::VkPhysicalDevice,
+) -> R {
+    let mut guard = lock();
+    let rt = runtime!(guard, instance);
+    let _ = system!(rt, id);
+    if vulkan.is_null() || out.is_null() {
+        return R::ERROR_VALIDATION_FAILURE;
+    }
+    let loader = rt.vulkan.map(|(l, _)| l).or_else(vk::system_loader);
+    match loader.and_then(|l| vk::graphics_device(l, vulkan)) {
+        Some(device) => {
+            *out = device;
+            R::SUCCESS
+        }
+        None => R::ERROR_RUNTIME_FAILURE,
+    }
+}
+
+unsafe extern "system" fn get_vulkan_graphics_device2(
+    instance: xr::Instance,
+    info: *const xr::VulkanGraphicsDeviceGetInfoKHR,
+    out: *mut xr::platform::VkPhysicalDevice,
+) -> R {
+    if info.is_null() {
+        return R::ERROR_VALIDATION_FAILURE;
+    }
+    get_vulkan_graphics_device(instance, (*info).system_id, (*info).vulkan_instance, out)
+}
+
+unsafe extern "system" fn create_vulkan_instance(
+    instance: xr::Instance,
+    info: *const xr::VulkanInstanceCreateInfoKHR,
+    out: *mut xr::platform::VkInstance,
+    result: *mut xr::platform::VkResult,
+) -> R {
+    let mut guard = lock();
+    let rt = runtime!(guard, instance);
+    if info.is_null() || out.is_null() || result.is_null() {
+        return R::ERROR_VALIDATION_FAILURE;
+    }
+    let info = &*info;
+    let _ = system!(rt, info.system_id);
+    let Some(loader) = info.pfn_get_instance_proc_addr else {
+        return R::ERROR_VALIDATION_FAILURE;
+    };
+    if info.vulkan_create_info.is_null() {
+        return R::ERROR_VALIDATION_FAILURE;
+    }
+    match vk::create_instance(loader, info.vulkan_create_info, info.vulkan_allocator, out) {
+        Some(r) => {
+            *result = r;
+            if r == 0 {
+                rt.vulkan = Some((loader, *out));
+            }
+            // What Vulkan said is in `result`; OpenXR's own answer is that it was asked.
+            R::SUCCESS
+        }
+        None => R::ERROR_RUNTIME_FAILURE,
+    }
+}
+
+unsafe extern "system" fn create_vulkan_device(
+    instance: xr::Instance,
+    info: *const xr::VulkanDeviceCreateInfoKHR,
+    out: *mut xr::platform::VkDevice,
+    result: *mut xr::platform::VkResult,
+) -> R {
+    let mut guard = lock();
+    let rt = runtime!(guard, instance);
+    if info.is_null() || out.is_null() || result.is_null() {
+        return R::ERROR_VALIDATION_FAILURE;
+    }
+    let info = &*info;
+    let _ = system!(rt, info.system_id);
+    if info.vulkan_physical_device.is_null() || info.vulkan_create_info.is_null() {
+        return R::ERROR_VALIDATION_FAILURE;
+    }
+    // The physical device came from the instance made through here.
+    let (Some(loader), Some((_, vulkan))) = (info.pfn_get_instance_proc_addr, rt.vulkan) else {
+        return R::ERROR_VALIDATION_FAILURE;
+    };
+    let made = vk::create_device(
+        loader,
+        vulkan,
+        info.vulkan_physical_device,
+        info.vulkan_create_info,
+        info.vulkan_allocator,
+        out,
+    );
+    match made {
+        Some(r) => {
+            *result = r;
+            R::SUCCESS
+        }
+        None => R::ERROR_RUNTIME_FAILURE,
+    }
+}
+
 unsafe extern "system" fn create_session(
     instance: xr::Instance,
     info: *const xr::SessionCreateInfo,
@@ -655,19 +799,29 @@ unsafe extern "system" fn create_session(
     }
     // Which window system the app's context belongs to doesn't matter here: the runtime only ever
     // uses the context that is current on the app's own thread.
-    let mut graphics = false;
+    let mut opengl = false;
+    let mut vulkan = None;
     let mut next = (*info).next.cast::<xr::BaseInStructure>();
     while !next.is_null() {
         let ty = (*next).ty;
-        graphics |= ty == xr::StructureType::GRAPHICS_BINDING_OPENGL_XLIB_KHR
+        opengl |= ty == xr::StructureType::GRAPHICS_BINDING_OPENGL_XLIB_KHR
             || ty == xr::StructureType::GRAPHICS_BINDING_OPENGL_XCB_KHR
             || ty == xr::StructureType::GRAPHICS_BINDING_OPENGL_WAYLAND_KHR
             || ty == xr::StructureType::GRAPHICS_BINDING_EGL_MNDX;
+        if ty == xr::StructureType::GRAPHICS_BINDING_VULKAN_KHR {
+            vulkan = Some(&*next.cast::<xr::GraphicsBindingVulkanKHR>());
+        }
         next = (*next).next;
     }
-    let gl: Option<Box<dyn Gl>> = if graphics {
+    let graphics: Option<Box<dyn Graphics>> = if let Some(binding) = vulkan {
+        let loader = rt.vulkan.map(|(l, _)| l).or_else(vk::system_loader);
+        match loader.and_then(|l| vk::Vulkan::new(l, binding)) {
+            Some(v) => Some(Box::new(v)),
+            None => return R::ERROR_GRAPHICS_DEVICE_INVALID,
+        }
+    } else if opengl {
         let test = TEST_GL.lock().unwrap_or_else(|e| e.into_inner()).take();
-        match test.or_else(|| gl::RealGl::load().map(|g| Box::new(g) as Box<dyn Gl>)) {
+        match test.or_else(|| gl::RealGl::load().map(|g| Box::new(g) as Box<dyn Graphics>)) {
             Some(g) => Some(g),
             None => return R::ERROR_GRAPHICS_DEVICE_INVALID,
         }
@@ -680,7 +834,7 @@ unsafe extern "system" fn create_session(
     rt.session = Some(Session {
         handle,
         life: Life::default(),
-        gl,
+        graphics,
         spaces: HashMap::new(),
         chains: HashMap::new(),
         frame: None,
@@ -700,10 +854,10 @@ unsafe extern "system" fn destroy_session(session: xr::Session) -> R {
     let mut guard = lock();
     let rt = any!(guard);
     let s = session!(rt, session);
-    if let Some(gl) = &s.gl {
+    if let Some(g) = &s.graphics {
         for chain in s.chains.values() {
-            for t in &chain.textures {
-                gl.delete(*t);
+            for i in &chain.images {
+                g.delete(*i);
             }
         }
     }
@@ -950,7 +1104,7 @@ unsafe extern "system" fn enumerate_swapchain_formats(
     let mut guard = lock();
     let rt = any!(guard);
     let s = session!(rt, session);
-    let formats: &[i64] = if s.gl.is_some() { &gl::FORMATS } else { &[] };
+    let formats = s.graphics.as_ref().map_or(&[][..], |g| g.formats());
     list(capacity, count, out, formats.len(), |i, p| *p = formats[i])
 }
 
@@ -967,13 +1121,17 @@ unsafe extern "system" fn create_swapchain(
     let info = &*info;
     let id = rt.id();
     let s = session!(rt, session);
-    let Some(gl) = &s.gl else {
+    let Some(g) = &s.graphics else {
         return R::ERROR_FEATURE_UNSUPPORTED;
     };
-    if !gl::FORMATS.contains(&info.format) {
+    if !g.formats().contains(&info.format) {
         return R::ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED;
     }
-    if info.face_count != 1 || info.array_size != 1 || info.sample_count != 1 {
+    if info.face_count != 1
+        || info.array_size == 0
+        || info.array_size > g.max_layers()
+        || info.sample_count != 1
+    {
         return R::ERROR_FEATURE_UNSUPPORTED;
     }
     if info.width == 0
@@ -983,25 +1141,31 @@ unsafe extern "system" fn create_swapchain(
     {
         return R::ERROR_SWAPCHAIN_RECT_INVALID;
     }
-    let mut textures = Vec::new();
+    let spec = Spec {
+        format: info.format,
+        width: info.width,
+        height: info.height,
+        layers: info.array_size,
+        usage: info.usage_flags.into_raw(),
+    };
+    let mut images = Vec::new();
     for _ in 0..IMAGES {
-        match gl.create(info.format, info.width, info.height) {
+        match g.create(&spec) {
             0 => {
-                textures.iter().for_each(|t| gl.delete(*t));
+                images.iter().for_each(|i| g.delete(*i));
                 return R::ERROR_RUNTIME_FAILURE;
             }
-            t => textures.push(t),
+            i => images.push(i),
         }
     }
     s.chains.insert(
         id,
         Chain {
-            width: info.width,
-            height: info.height,
-            textures,
+            spec,
+            images,
             next: 0,
             held: VecDeque::new(),
-            pixels: vec![0; info.width as usize * info.height as usize * 4],
+            pixels: vec![0; spec.bytes()],
             drawn: false,
         },
     );
@@ -1014,7 +1178,7 @@ macro_rules! chain {
         match $rt
             .session
             .as_mut()
-            .and_then(|s| Some((s.chains.get_mut(&$handle.into_raw())?, &s.gl)))
+            .and_then(|s| Some((s.chains.get_mut(&$handle.into_raw())?, &s.graphics)))
         {
             Some(c) => c,
             None => return R::ERROR_HANDLE_INVALID,
@@ -1031,8 +1195,8 @@ unsafe extern "system" fn destroy_swapchain(chain: xr::Swapchain) -> R {
     let Some(c) = s.chains.remove(&chain.into_raw()) else {
         return R::ERROR_HANDLE_INVALID;
     };
-    if let Some(gl) = &s.gl {
-        c.textures.iter().for_each(|t| gl.delete(*t));
+    if let Some(g) = &s.graphics {
+        c.images.iter().for_each(|i| g.delete(*i));
     }
     R::SUCCESS
 }
@@ -1045,14 +1209,12 @@ unsafe extern "system" fn enumerate_swapchain_images(
 ) -> R {
     let mut guard = lock();
     let rt = any!(guard);
-    let (c, _) = chain!(rt, chain);
-    list(
-        capacity,
-        count,
-        out.cast::<xr::SwapchainImageOpenGLKHR>(),
-        c.textures.len(),
-        |i, p| (*p).image = c.textures[i],
-    )
+    let (c, g) = chain!(rt, chain);
+    let vulkan = g.as_ref().is_some_and(|g| g.top_first());
+    list(capacity, count, out, c.images.len(), |i, _| match vulkan {
+        true => (*out.cast::<xr::SwapchainImageVulkanKHR>().add(i)).image = c.images[i],
+        false => (*out.cast::<xr::SwapchainImageOpenGLKHR>().add(i)).image = c.images[i] as u32,
+    })
 }
 
 unsafe extern "system" fn acquire_swapchain_image(
@@ -1062,15 +1224,18 @@ unsafe extern "system" fn acquire_swapchain_image(
 ) -> R {
     let mut guard = lock();
     let rt = any!(guard);
-    let (c, _) = chain!(rt, chain);
+    let (c, g) = chain!(rt, chain);
     if out.is_null() {
         return R::ERROR_VALIDATION_FAILURE;
     }
-    if c.held.len() >= c.textures.len() {
+    if c.held.len() >= c.images.len() {
         return R::ERROR_CALL_ORDER_INVALID;
     }
     let i = c.next;
-    c.next = (c.next + 1) % c.textures.len();
+    if g.as_ref().is_some_and(|g| !g.acquire(c.images[i])) {
+        return R::ERROR_RUNTIME_FAILURE;
+    }
+    c.next = (c.next + 1) % c.images.len();
     c.held.push_back(i);
     *out = i as u32;
     R::SUCCESS
@@ -1096,13 +1261,14 @@ unsafe extern "system" fn release_swapchain_image(
 ) -> R {
     let mut guard = lock();
     let rt = any!(guard);
-    let (c, gl) = chain!(rt, chain);
+    let (c, g) = chain!(rt, chain);
     let Some(i) = c.held.pop_front() else {
         return R::ERROR_CALL_ORDER_INVALID;
     };
-    // The app has just drawn into it and its context is current: the one moment the pixels can be had.
-    if let Some(gl) = gl {
-        c.drawn = gl.read(c.textures[i], c.width, c.height, &mut c.pixels);
+    // The app has just drawn into it, and has its OpenGL context current or leaves its Vulkan queue
+    // alone: the one moment the pixels can be had.
+    if let Some(g) = g {
+        c.drawn = g.read(c.images[i], &c.spec, &mut c.pixels);
     }
     R::SUCCESS
 }
@@ -1204,6 +1370,7 @@ unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::Frame
         return R::ERROR_ENVIRONMENT_BLEND_MODE_UNSUPPORTED;
     }
     s.begun = false;
+    let top_first = s.graphics.as_ref().is_some_and(|g| g.top_first());
     let mut image = None;
     for i in 0..info.layer_count as usize {
         let layer = *info.layers.add(i);
@@ -1220,15 +1387,17 @@ unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::Frame
             let Some(c) = s.chains.get(&v.sub_image.swapchain.into_raw()) else {
                 return R::ERROR_HANDLE_INVALID;
             };
-            if v.sub_image.image_array_index != 0 {
+            let layer = v.sub_image.image_array_index;
+            if layer >= c.spec.layers {
                 return R::ERROR_VALIDATION_FAILURE;
             }
             let r = v.sub_image.image_rect;
             if c.drawn {
                 eyes.push(EyeImage {
-                    pixels: &c.pixels,
-                    width: c.width,
-                    height: c.height,
+                    pixels: &c.pixels[c.spec.layer_bytes() * layer as usize..],
+                    width: c.spec.width,
+                    height: c.spec.height,
+                    top_first,
                     rect: (r.offset.x, r.offset.y, r.extent.width, r.extent.height),
                 });
             }
@@ -1589,6 +1758,14 @@ unsafe extern "system" fn get_instance_proc_addr(
         b"xrGetInputSourceLocalizedName" => get_input_source_localized_name: GetInputSourceLocalizedName,
         b"xrApplyHapticFeedback" => apply_haptic_feedback: ApplyHapticFeedback,
         b"xrStopHapticFeedback" => stop_haptic_feedback: StopHapticFeedback,
+        b"xrGetVulkanInstanceExtensionsKHR" => get_vulkan_extensions: GetVulkanInstanceExtensionsKHR,
+        b"xrGetVulkanDeviceExtensionsKHR" => get_vulkan_extensions: GetVulkanDeviceExtensionsKHR,
+        b"xrGetVulkanGraphicsDeviceKHR" => get_vulkan_graphics_device: GetVulkanGraphicsDeviceKHR,
+        b"xrGetVulkanGraphicsRequirementsKHR" => get_vulkan_graphics_requirements: GetVulkanGraphicsRequirementsKHR,
+        b"xrGetVulkanGraphicsRequirements2KHR" => get_vulkan_graphics_requirements: GetVulkanGraphicsRequirementsKHR,
+        b"xrCreateVulkanInstanceKHR" => create_vulkan_instance: CreateVulkanInstanceKHR,
+        b"xrCreateVulkanDeviceKHR" => create_vulkan_device: CreateVulkanDeviceKHR,
+        b"xrGetVulkanGraphicsDevice2KHR" => get_vulkan_graphics_device2: GetVulkanGraphicsDevice2KHR,
         b"xrGetOpenGLGraphicsRequirementsKHR" => get_opengl_graphics_requirements: GetOpenGLGraphicsRequirementsKHR,
     };
     let _ = instance;

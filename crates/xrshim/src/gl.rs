@@ -2,20 +2,13 @@
 //! Everything runs on the app's thread with the app's context current, and leaves the bindings it
 //! touches as it found them.
 
+use crate::graphics::{Graphics, Spec};
 use std::ffi::{c_void, CStr};
 
 pub const RGBA8: i64 = 0x8058;
 pub const SRGB8_ALPHA8: i64 = 0x8C43;
 /// The formats a swapchain can have, the one to prefer first.
 pub const FORMATS: [i64; 2] = [SRGB8_ALPHA8, RGBA8];
-
-pub trait Gl: Send {
-    /// A new 2D texture of `format`, or 0.
-    fn create(&self, format: i64, width: u32, height: u32) -> u32;
-    fn delete(&self, texture: u32);
-    /// The texture's pixels as RGBA, bottom row first. False when OpenGL refused.
-    fn read(&self, texture: u32, width: u32, height: u32, into: &mut [u8]) -> bool;
-}
 
 type F0 = unsafe extern "C" fn() -> u32;
 type FGenDel = unsafe extern "C" fn(i32, *mut u32);
@@ -119,8 +112,12 @@ const PIXEL_PACK_BUFFER_BINDING: u32 = 0x88ED;
 const PACK_ALIGNMENT: u32 = 0x0D05;
 const PACK_ROW_LENGTH: u32 = 0x0D02;
 
-impl Gl for RealGl {
-    fn create(&self, format: i64, width: u32, height: u32) -> u32 {
+impl Graphics for RealGl {
+    fn formats(&self) -> &'static [i64] {
+        &FORMATS
+    }
+
+    fn create(&self, spec: &Spec) -> u64 {
         let before = self.get(TEXTURE_BINDING_2D);
         self.clear_errors();
         let mut texture = 0;
@@ -130,9 +127,9 @@ impl Gl for RealGl {
             (self.tex_image)(
                 TEXTURE_2D,
                 0,
-                format as i32,
-                width as i32,
-                height as i32,
+                spec.format as i32,
+                spec.width as i32,
+                spec.height as i32,
                 0,
                 RGBA,
                 UNSIGNED_BYTE,
@@ -148,17 +145,19 @@ impl Gl for RealGl {
                 return 0;
             }
         }
-        texture
+        u64::from(texture)
     }
 
-    fn delete(&self, mut texture: u32) {
+    fn delete(&self, image: u64) {
+        let mut texture = image as u32;
         unsafe { (self.delete_textures)(1, &mut texture) }
     }
 
-    fn read(&self, texture: u32, width: u32, height: u32, into: &mut [u8]) -> bool {
-        if into.len() < width as usize * height as usize * 4 {
+    fn read(&self, image: u64, spec: &Spec, into: &mut [u8]) -> bool {
+        if into.len() < spec.bytes() {
             return false;
         }
+        let (texture, width, height) = (image as u32, spec.width, spec.height);
         let (fb, pack, align, row) = (
             self.get(READ_FRAMEBUFFER_BINDING),
             self.get(PIXEL_PACK_BUFFER_BINDING),

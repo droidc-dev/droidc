@@ -23,6 +23,8 @@ pub const FRAME: u16 = 0x83;
 pub const HEADLESS: u32 = 1;
 /// [`Hello::flags`]: the app draws with OpenGL.
 pub const OPENGL: u32 = 2;
+/// [`Hello::flags`]: the app draws with Vulkan.
+pub const VULKAN: u32 = 4;
 
 /// Where the host wants the session: [`Target`] as a byte.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

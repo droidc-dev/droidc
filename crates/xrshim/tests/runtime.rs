@@ -1,149 +1,38 @@
 //! The runtime as an app's OpenXR loader would drive it, against a host played by the test.
 
 use openxr_sys as xr;
-use std::ffi::{c_char, c_void, CString};
-use std::io::Write;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::ffi::c_void;
 use xr::Result as R;
-use xrshim::gl::Gl;
-use xrshim::proto::{self, Eye, Frame, Msg, Pose, System, Target};
+use xrshim::graphics::{Graphics, Spec};
+use xrshim::proto::{self, Frame, Msg, Pose, System, Target};
 
-/// A listener on an abstract name, as the host app has.
-fn listen(name: &str) -> UnixListener {
-    unsafe {
-        let fd = OwnedFd::from_raw_fd(libc::socket(
-            libc::AF_UNIX,
-            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
-            0,
-        ));
-        let mut addr: libc::sockaddr_un = std::mem::zeroed();
-        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-        for (i, b) in name.bytes().enumerate() {
-            addr.sun_path[i + 1] = b as c_char;
-        }
-        let len = (std::mem::size_of::<libc::sa_family_t>() + 1 + name.len()) as libc::socklen_t;
-        assert_eq!(
-            libc::bind(
-                fd.as_raw_fd(),
-                (&addr as *const libc::sockaddr_un).cast(),
-                len
-            ),
-            0
-        );
-        assert_eq!(libc::listen(fd.as_raw_fd(), 1), 0);
-        UnixListener::from(fd)
-    }
-}
-
-struct Host(UnixStream);
-impl Host {
-    fn send(&mut self, m: Msg) {
-        self.0.write_all(&m.encode()).unwrap();
-    }
-    fn recv(&mut self) -> Msg {
-        proto::read(&mut self.0)
-            .unwrap()
-            .expect("a message the host knows")
-    }
-}
+mod common;
+use common::*;
 
 /// OpenGL for the test: texture `n` reads back as pixels whose first byte is `n` and second is the row.
-struct FakeGl(std::sync::Arc<std::sync::Mutex<Vec<u32>>>);
-impl Gl for FakeGl {
-    fn create(&self, _: i64, _: u32, _: u32) -> u32 {
-        let mut made = self.0.lock().unwrap();
-        let next = made.len() as u32 + 10;
-        made.push(next);
-        *made.last().unwrap()
+struct FakeGl(std::sync::Arc<std::sync::Mutex<Vec<u64>>>);
+impl Graphics for FakeGl {
+    fn formats(&self) -> &'static [i64] {
+        &xrshim::gl::FORMATS
     }
-    fn delete(&self, texture: u32) {
+    fn create(&self, _: &Spec) -> u64 {
+        let mut made = self.0.lock().unwrap();
+        let next = made.len() as u64 + 10;
+        made.push(next);
+        next
+    }
+    fn delete(&self, texture: u64) {
         self.0.lock().unwrap().retain(|t| *t != texture);
     }
-    fn read(&self, texture: u32, width: u32, height: u32, into: &mut [u8]) -> bool {
-        for y in 0..height as usize {
-            for x in 0..width as usize {
-                let at = (y * width as usize + x) * 4;
+    fn read(&self, texture: u64, spec: &Spec, into: &mut [u8]) -> bool {
+        let width = spec.width as usize;
+        for y in 0..spec.height as usize {
+            for x in 0..width {
+                let at = (y * width + x) * 4;
                 into[at..at + 4].copy_from_slice(&[texture as u8, y as u8, x as u8, 255]);
             }
         }
         true
-    }
-}
-
-struct Api(xr::pfn::GetInstanceProcAddr);
-impl Api {
-    unsafe fn get<T: Copy>(&self, name: &str) -> T {
-        let mut out = None;
-        let name = CString::new(name).unwrap();
-        assert_eq!(
-            (self.0)(xr::Instance::NULL, name.as_ptr(), &mut out),
-            R::SUCCESS,
-            "{name:?}"
-        );
-        std::mem::transmute_copy(&out.unwrap())
-    }
-}
-
-fn eye(x: f32) -> Eye {
-    Eye {
-        pose: Pose {
-            pos: [x, 1.5, 0.0],
-            rot: [0.0, 0.0, 0.0, 1.0],
-        },
-        fov: [-0.8, 0.8, 0.7, -0.7],
-    }
-}
-
-/// The next `want` session states the app is told of, and that no more follow them.
-unsafe fn states<const N: usize>(api: &Api, instance: xr::Instance, want: [xr::SessionState; N]) {
-    let poll: xr::pfn::PollEvent = api.get("xrPollEvent");
-    let mut seen = Vec::new();
-    let next = || {
-        let mut buf: xr::EventDataBuffer = std::mem::zeroed();
-        buf.ty = xr::StructureType::EVENT_DATA_BUFFER;
-        match poll(instance, &mut buf) {
-            R::SUCCESS => Some(
-                (*(&buf as *const xr::EventDataBuffer).cast::<xr::EventDataSessionStateChanged>())
-                    .state,
-            ),
-            R::EVENT_UNAVAILABLE => None,
-            other => panic!("{other:?}"),
-        }
-    };
-    // The host's word travels through a thread: give it a moment.
-    for _ in 0..400 {
-        if seen.len() >= N {
-            break;
-        }
-        match next() {
-            Some(s) => seen.push(s),
-            None => std::thread::sleep(std::time::Duration::from_millis(5)),
-        }
-    }
-    seen.extend(next());
-    assert_eq!(seen, want);
-}
-
-unsafe fn instance(api: &Api, extensions: &[&str]) -> Result<xr::Instance, R> {
-    let create: xr::pfn::CreateInstance = api.get("xrCreateInstance");
-    let names: Vec<CString> = extensions
-        .iter()
-        .map(|e| CString::new(*e).unwrap())
-        .collect();
-    let ptrs: Vec<*const c_char> = names.iter().map(|n| n.as_ptr()).collect();
-    let mut info: xr::InstanceCreateInfo = std::mem::zeroed();
-    info.ty = xr::StructureType::INSTANCE_CREATE_INFO;
-    for (i, b) in b"cube".iter().enumerate() {
-        info.application_info.application_name[i] = *b as c_char;
-    }
-    info.application_info.api_version = xr::Version::new(1, 0, 0);
-    info.enabled_extension_count = ptrs.len() as u32;
-    info.enabled_extension_names = ptrs.as_ptr();
-    let mut out = xr::Instance::NULL;
-    match create(&info, &mut out) {
-        R::SUCCESS => Ok(out),
-        e => Err(e),
     }
 }
 
@@ -179,7 +68,7 @@ fn an_app_runs_a_session_through_the_host() {
         assert_eq!(
             (api.0)(
                 xr::Instance::NULL,
-                c"xrCreateVulkanInstanceKHR".as_ptr(),
+                c"xrGetVisibilityMaskKHR".as_ptr(),
                 &mut none
             ),
             R::ERROR_FUNCTION_UNSUPPORTED
@@ -203,7 +92,7 @@ fn an_app_runs_a_session_through_the_host() {
         drop(listener.accept().unwrap());
         std::env::set_var("DROIDC_XR_UID", libc::getuid().to_string());
         assert_eq!(
-            instance(&api, &["XR_KHR_vulkan_enable"]).unwrap_err(),
+            instance(&api, &["XR_KHR_D3D11_enable"]).unwrap_err(),
             R::ERROR_EXTENSION_NOT_PRESENT
         );
 
@@ -502,7 +391,10 @@ fn an_app_runs_a_session_through_the_host() {
             R::SUCCESS
         );
         assert_eq!(
-            textures.iter().map(|t| t.image).collect::<Vec<_>>(),
+            textures
+                .iter()
+                .map(|t| u64::from(t.image))
+                .collect::<Vec<_>>(),
             *made.lock().unwrap()
         );
         let acquire: xr::pfn::AcquireSwapchainImage = api.get("xrAcquireSwapchainImage");

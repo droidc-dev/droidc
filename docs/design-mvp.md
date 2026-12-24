@@ -905,22 +905,27 @@ that closes the socket is an exit. The host paces the app: `xrWaitFrame` returns
 arrives, or after two seconds with "don't draw". Time is `CLOCK_MONOTONIC` on both sides.
 
 What an app gets: OpenXR 1.0, one stereo session, head tracking, `VIEW` and `LOCAL` spaces, and
-either no graphics (`XR_MND_headless`) or OpenGL (`XR_KHR_opengl_enable`, `XR_MNDX_egl_enable`).
-A swapchain image is an ordinary texture in the app's context; the runtime reads it back with
-`glReadPixels` when the app releases it, on the app's thread, and sends the two eyes at
-`xrEndFrame`. That is a copy per frame, which costs little next to the software rendering the
-guest does anyway. Frames of a session the host has hidden are not sent.
+one of no graphics (`XR_MND_headless`), OpenGL (`XR_KHR_opengl_enable`, `XR_MNDX_egl_enable`) and
+Vulkan (`XR_KHR_vulkan_enable`, `XR_KHR_vulkan_enable2`). A swapchain image is an ordinary texture
+or `VkImage` in the app's own context or device; the runtime reads it back when the app releases
+it, on the app's thread, with `glReadPixels` or a copy on the app's queue that it waits for, and
+sends the two eyes at `xrEndFrame`. A Vulkan image can have two layers, one for each eye, for an
+app that draws both at once. That is a copy per frame, which costs little next to software
+rendering, and more where the guest has a GPU. It needs no Vulkan extension, so any driver will do,
+Mesa's Venus over a host's socket included; which one is the app's environment to say. Frames of a session the host has hidden are not sent.
 
-Limits, on purpose and known: no Vulkan, so most commercial titles won't start; actions can be
-created and attached but are never active (no controller or hand reaches the guest); one projection
-layer, no depth, no quad layers, opaque blending only; `STAGE` space is not offered because the
+Limits, on purpose and known: actions can be created and attached but are never active (no
+controller or hand reaches the guest); one projection layer, no depth, no quad layers, opaque
+blending only; `STAGE` space is not offered because the
 host's floor height isn't known. An abstract socket's name can be taken by any program on the
 device, so when the host sets `DROIDC_XR_UID` the runtime refuses a listener of any other user.
 
 Checked here: the protocol, the lifecycle and the frame copy by unit tests; the whole API against
 a host played by the test (`tests/runtime.rs`); and once by hand with the stock loader and
 `hello_xr -g OpenGL` on Mesa's llvmpipe, which ran a session from start to stop and delivered
-stereo frames. Not checked: inside a guest under proot, on arm64, with EGL or Wayland contexts, or
+stereo frames. Vulkan is checked by a small app in `tests/vulkan.rs` against Mesa's lavapipe, a real
+driver in software. Not checked: Vulkan through the stock loader or from an engine, on a hardware
+GPU or over Venus; anything inside a guest under proot, on arm64, with EGL or Wayland contexts, or
 with any host on a real headset.
 
 ### Buffers for a nested compositor (`bufshim`)
