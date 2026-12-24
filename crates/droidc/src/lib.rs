@@ -75,3 +75,4 @@ pub mod upower;
 pub mod usb;
 pub mod usersvc;
 pub mod verify_glue;
+pub mod wallpaper;

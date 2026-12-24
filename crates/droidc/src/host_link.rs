@@ -196,6 +196,9 @@ pub enum GuestMsg {
     FileChooser(crate::file_chooser::Request),
     /// An app finished writing a file saved through the picker: copy it back to Android.
     FileSaved { id: String, path: String },
+    /// Set Android's wallpaper to the image `name` in the picks directory's `wallpaper` folder
+    /// (see [`crate::wallpaper`]); `on` is `background`, `lockscreen` or `both`.
+    SetWallpaper { name: String, on: &'static str },
     /// The sensors something in the guest reads: listen to these and send `sensors` lines.
     SensorsWanted(crate::sensors::Wanted),
     /// A guest-runtime socket address, or null if the desktop has no usable AT-SPI bus.

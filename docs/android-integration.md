@@ -104,6 +104,9 @@ the host already owns the process, so there is no peer to check and nothing to l
 - Guest to host (stdout): `ready` with droidc's `version` and host-link `protocol`, first; then `open-uri` (`uri`) for each link
   the desktop opens. host-link serves `dev.droidc.HostLink1.OpenUri` on the session bus for
   `droidc open` to call, and only passes the schemes in `open::SCHEMES` (no `file:`, no `intent:`).
+  "Set as wallpaper" goes through `org.freedesktop.impl.portal.Wallpaper`, served beside the
+  FileChooser (`wallpaper.rs`): the image is copied to `wallpaper/image` in the picks directory and
+  one `set-wallpaper` line (`name`, `on`) tells the host, which decides whether to apply it.
   `android-app://<package>` is one of them (capability `open-android-app`): the host starts that
   package's launcher activity and nothing else.
   The host opens it with `ACTION_VIEW`. `ready` comes after the bus name is taken, so a host that has
