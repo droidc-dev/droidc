@@ -80,8 +80,19 @@ enum Cmd {
         #[arg(long)]
         available: bool,
     },
+    /// Download an image and check its signature, without unpacking it or changing any container
+    Pull {
+        reference: String,
+        /// os/arch, default from uname(2)
+        #[arg(long)]
+        platform: Option<String>,
+    },
     /// Remove unreferenced deployments and blobs
-    Gc,
+    Gc {
+        /// Also forget images that `pull` downloaded, freeing those no container uses
+        #[arg(long)]
+        pulled: bool,
+    },
     /// How to enter the current deployment
     ShellSpec {
         /// proot|chroot (chroot needs real root)
@@ -544,7 +555,27 @@ fn run(cli: &Cli, em: &Emitter) -> Result<(&'static str, Value)> {
         Cmd::Rollback => Ok(("rollback", deploy::rollback(&root, em)?)),
         Cmd::Status => Ok(("status", status::status(&root)?)),
         Cmd::Apps { available } => Ok(("apps", apps::list(&root, *available)?)),
-        Cmd::Gc => Ok(("gc", deploy::gc(&root, em)?)),
+        Cmd::Pull {
+            reference,
+            platform,
+        } => Ok((
+            "pull",
+            deploy::pull(
+                &root,
+                em,
+                reference,
+                platform.as_deref().map(Platform::parse).transpose()?,
+                &http,
+            )?,
+        )),
+        Cmd::Gc { pulled } => Ok((
+            "gc",
+            if *pulled {
+                deploy::gc_with_pulled(&root, em)?
+            } else {
+                deploy::gc(&root, em)?
+            },
+        )),
         Cmd::ShellSpec { launcher } => {
             let l = status::Launcher::parse(launcher)
                 .ok_or_else(|| Error::invalid(format!("unknown --launcher '{launcher}'")))?;

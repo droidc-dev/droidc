@@ -103,6 +103,11 @@ impl Root {
     pub fn policy(&self) -> PathBuf {
         self.path.join("policy.json")
     }
+    /// Notes of images downloaded by `pull` that no container may use yet: one `<digest>.json` each.
+    /// They keep the image's blobs through the gc that follows a switch.
+    pub fn pulled(&self) -> PathBuf {
+        self.path.join("pulled")
+    }
     pub fn blobs(&self) -> PathBuf {
         self.path.join("blobs/sha256")
     }

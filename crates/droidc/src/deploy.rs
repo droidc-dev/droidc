@@ -1065,6 +1065,171 @@ pub fn gc(target: &Root, em: &Emitter) -> Result<Value> {
     gc_locked(&root, em)
 }
 
+// ------------------------------------------------------------------ pull
+
+/// An image `pull` downloaded ahead of any container using it, as noted under [`Root::pulled`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct Pulled {
+    pub image_ref: String,
+    pub manifest_digest: String,
+    pub config_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_digest: Option<String>,
+    pub platform: String,
+    /// The compressed size of its layers.
+    pub bytes: u64,
+    pub pulled_at: String,
+    pub signature: SignatureInfo,
+}
+
+/// Download an image and check its signature without unpacking or activating it, so a later
+/// `switch` to it has nothing left to fetch. The signature is always required: an image nobody
+/// trusts is not kept around on the chance that it is wanted.
+pub fn pull(
+    target: &Root,
+    em: &Emitter,
+    reference: &str,
+    platform: Option<Platform>,
+    http: &HttpConfig,
+) -> Result<Value> {
+    let (root, _lock) = open_root(target)?;
+    recover(&root, em)?;
+    let reg = Registry::new(http)?;
+    let plat = match platform {
+        Some(p) => p,
+        None => Platform::detect()?,
+    };
+    let image = ImageRef::parse(reference)?;
+    em.progress("resolve", 0, 1, "layers", &format!("resolving {reference}"));
+    let res = reg.resolve(&image, &plat)?;
+    em.progress(
+        "resolve",
+        1,
+        1,
+        "layers",
+        &format!("{reference} -> {}", res.manifest_digest),
+    );
+    em.progress("verify", 0, 1, "layers", "checking cosign signature");
+    let policy = load_policy(&root)?;
+    let sig = verify_image(&reg, &policy, &res, em)?;
+    em.progress(
+        "verify",
+        1,
+        1,
+        "layers",
+        &format!("verified ({})", sig.mode),
+    );
+
+    let uncached: u64 = res
+        .manifest
+        .layers
+        .iter()
+        .filter(|l| !root.blob(&l.digest).is_file())
+        .map(|l| l.size)
+        .sum();
+    let free = fsutil::free_space(&root.path)?;
+    if free < uncached {
+        return Err(Error::storage(format!(
+            "not enough free space under {}: the download needs {} MiB, have {} MiB",
+            root.path.display(),
+            uncached >> 20,
+            free >> 20
+        )));
+    }
+    // The note goes first: a gc that another container runs mid-download then keeps what is here.
+    store_bytes(&root, &res.manifest_digest, &res.manifest_bytes)?;
+    store_bytes(&root, &res.manifest.config.digest, &res.config_bytes)?;
+    if let (Some(d), Some(b)) = (&res.index_digest, &res.index_bytes) {
+        store_bytes(&root, d, b)?;
+    }
+    let note = Pulled {
+        image_ref: reference.to_string(),
+        manifest_digest: res.manifest_digest.clone(),
+        config_digest: res.manifest.config.digest.clone(),
+        index_digest: res.index_digest.clone(),
+        platform: res.platform.to_string(),
+        bytes: res.manifest.layers.iter().map(|l| l.size).sum(),
+        pulled_at: now_rfc3339(),
+        signature: sig,
+    };
+    write_pulled(&root, &note)?;
+    let dl = download_layers(&root, em, &reg, &res)?;
+    Ok(json!({"pulled": note, "download_bytes": dl}))
+}
+
+fn pulled_path(root: &Root, manifest_digest: &str) -> PathBuf {
+    root.pulled().join(format!(
+        "{}.json",
+        manifest_digest
+            .strip_prefix("sha256:")
+            .unwrap_or(manifest_digest)
+    ))
+}
+
+fn write_pulled(root: &Root, note: &Pulled) -> Result<()> {
+    fs::create_dir_all(root.pulled()).context(root.pulled().display())?;
+    let p = pulled_path(root, &note.manifest_digest);
+    let tmp = p.with_extension("json.tmp");
+    fs::write(
+        &tmp,
+        serde_json::to_vec_pretty(note).expect("note serializes"),
+    )
+    .context(tmp.display())?;
+    fs::rename(&tmp, &p).context(p.display())?;
+    Ok(())
+}
+
+/// Every image `pull` noted. A note that doesn't parse is skipped: it then keeps nothing.
+pub fn pulled(root: &Root) -> Vec<Pulled> {
+    let mut out: Vec<Pulled> = fs::read_dir(root.pulled())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| serde_json::from_slice(&fs::read(e.path()).ok()?).ok())
+        .collect();
+    out.sort_by(|a, b| a.image_ref.cmp(&b.image_ref));
+    out
+}
+
+/// The blobs the pulled images need, so gc keeps them. A manifest that can't be read keeps only
+/// what the note names.
+fn pulled_blobs(root: &Root) -> HashSet<String> {
+    let h = |d: &str| d.strip_prefix("sha256:").unwrap_or(d).to_string();
+    let mut set = HashSet::new();
+    for p in pulled(root) {
+        set.insert(h(&p.manifest_digest));
+        set.insert(h(&p.config_digest));
+        if let Some(i) = &p.index_digest {
+            set.insert(h(i));
+        }
+        let layers = fs::read(root.blob(&p.manifest_digest))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Manifest>(&b).ok())
+            .map(|m| m.layers)
+            .unwrap_or_default();
+        for l in layers {
+            set.insert(h(&l.digest));
+        }
+    }
+    set
+}
+
+/// `gc --pulled`: forget every pulled image first, so the gc frees what no container uses.
+pub fn gc_with_pulled(target: &Root, em: &Emitter) -> Result<Value> {
+    let (root, _lock) = open_root(target)?;
+    recover(&root, em)?;
+    let forgotten = pulled(&root).len();
+    match fs::remove_dir_all(root.pulled()) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context(root.pulled().display()),
+    }
+    let mut g = gc_locked(&root, em)?;
+    g["pulled_forgotten"] = json!(forgotten);
+    Ok(g)
+}
+
 fn referenced_blobs(root: &Root, ids: &[String]) -> Option<HashSet<String>> {
     let mut set = HashSet::new();
     for id in ids {
@@ -1125,7 +1290,8 @@ pub fn gc_locked(root: &Root, em: &Emitter) -> Result<Value> {
         Some(acc)
     });
     match refs {
-        Some(refs) => {
+        Some(mut refs) => {
+            refs.extend(pulled_blobs(root));
             if let Ok(rd) = fs::read_dir(root.blobs()) {
                 for e in rd.flatten() {
                     let name = e.file_name().to_string_lossy().into_owned();
@@ -1449,6 +1615,65 @@ mod tests {
         assert_eq!(g["deployments_removed"], json!(["aaaa"]));
         assert!(!root.deployment("aaaa").exists());
         assert!(root.deployment("bbbb").exists() && root.deployment("cccc").exists());
+    }
+
+    #[test]
+    fn gc_keeps_a_pulled_images_blobs_until_it_is_forgotten() {
+        let (_d, root, ld) = setup();
+        let (em, _) = capture();
+        do_install(&root, &ld, "aaaa", image("A", "motd-A"), LinkKind::Copy);
+        // The installed deployment's own manifest, so gc can tell which blobs are in use at all.
+        let digest = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        fs::create_dir_all(root.blobs()).unwrap();
+        let own = json!({"config": {"digest": digest('c'), "size": 1}, "layers": []});
+        fs::write(
+            root.blob(&rec("aaaa").manifest_digest),
+            serde_json::to_vec(&own).unwrap(),
+        )
+        .unwrap();
+        // An image pulled ahead of use: its manifest names a config and one layer.
+        let (manifest, config, layer, stray) = (digest('5'), digest('6'), digest('7'), digest('8'));
+        let m = json!({"schemaVersion": 2,
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": config, "size": 2},
+            "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": layer, "size": 5}]});
+        fs::write(root.blob(&manifest), serde_json::to_vec(&m).unwrap()).unwrap();
+        fs::write(root.blob(&config), b"{}").unwrap();
+        fs::write(root.blob(&layer), b"layer").unwrap();
+        fs::write(root.blob(&stray), b"stray").unwrap();
+        let note = Pulled {
+            image_ref: "ghcr.io/pinniped-os/monk:latest".into(),
+            manifest_digest: manifest.clone(),
+            config_digest: config.clone(),
+            index_digest: None,
+            platform: "linux/arm64".into(),
+            bytes: 5,
+            pulled_at: now_rfc3339(),
+            signature: SignatureInfo::none(),
+        };
+        write_pulled(&root, &note).unwrap();
+        assert_eq!(pulled(&root), vec![note]);
+
+        // The gc a switch runs keeps the pulled image and still drops what nothing names.
+        gc(&root, &em).unwrap();
+        for kept in [&manifest, &config, &layer] {
+            assert!(root.blob(kept).is_file(), "{kept}");
+        }
+        assert!(!root.blob(&stray).exists());
+        // A note that doesn't parse keeps nothing and breaks nothing.
+        fs::write(root.pulled().join("junk.json"), b"not json").unwrap();
+        gc(&root, &em).unwrap();
+        assert!(root.blob(&layer).is_file());
+
+        // Forgetting the pulled images frees them, and leaves the installed container alone.
+        let g = gc_with_pulled(&root, &em).unwrap();
+        assert_eq!(g["pulled_forgotten"], 1);
+        for gone in [&manifest, &config, &layer] {
+            assert!(!root.blob(gone).exists(), "{gone}");
+        }
+        assert!(pulled(&root).is_empty());
+        assert_eq!(root.current_id().as_deref(), Some("aaaa"));
+        assert!(root.deployment("aaaa").join("rootfs").is_dir());
+        assert!(root.blob(&rec("aaaa").manifest_digest).is_file());
     }
 
     #[test]

@@ -290,8 +290,13 @@ guest-to-host line; `protocol` is the same host-link protocol version.
 `{"changed":false,"id","manifest_digest","deployment"}` when the digest is already current.
 `switch --verify-only` resolves and verifies the signature (manifests and cosign `.sig` only, no
 layers) and returns `{"changed":false,"verify_only":true,"id","manifest_digest","signature",...}`.
+`pull <ref>` downloads an image and checks its signature without unpacking it or changing any
+container, so a later `switch` to it fetches nothing; the signature is always required. It notes the
+image in `<root>/pulled/<manifest digest>.json`, which keeps its blobs through `gc`, and returns
+`{"pulled":{"image_ref","manifest_digest","config_digest","index_digest"?,"platform","bytes","pulled_at","signature"},"download_bytes":n}`.
 `rollback`: `{"changed":true,"current","previous"}`. `gc`: `{"deployments_removed":[...],
-"blobs_removed":n,"bytes_freed":n}`. `stats` additionally has `link_strategy_used`.
+"blobs_removed":n,"bytes_freed":n}`; `gc --pulled` forgets every pulled image first and adds
+`"pulled_forgotten":n`. `stats` additionally has `link_strategy_used`.
 `container list`: `{"containers":[{"name","current":{"id","image_ref"}|null,"previous":...|null}]}`
 (`default` is listed only when it has a deployment). `container rm`: `{"removed","bytes_freed","gc":{...}}`.
 
