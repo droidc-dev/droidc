@@ -893,6 +893,15 @@ fn apply_ownership_if_needed(
     Ok(r)
 }
 
+/// Whether upgrading a deployment that was switched with `--insecure-allow-unsigned` may skip the
+/// signature check again. Only while no policy entry covers its image: once one does, the upgrade
+/// must verify like any other, and the new deployment is recorded as verified. Otherwise a
+/// container installed unsigned would never be checked again, whatever its publisher signs later.
+fn upgrade_stays_unverified(policy: &Policy, image_ref: &str) -> Result<bool> {
+    let image = ImageRef::parse(image_ref)?;
+    Ok(policy.find(&image.full_name()).is_none())
+}
+
 pub fn upgrade(target: &Root, em: &Emitter, http: HttpConfig, l2s_prefix: &str) -> Result<Value> {
     let (root, _lock) = open_root(target)?;
     recover(&root, em)?;
@@ -900,9 +909,25 @@ pub fn upgrade(target: &Root, em: &Emitter, http: HttpConfig, l2s_prefix: &str) 
         .current_id()
         .ok_or_else(|| Error::not_found("no current deployment to upgrade"))?;
     let rec = root.read_record(&cur)?;
+    let insecure = rec.insecure
+        && {
+            let skip = upgrade_stays_unverified(&load_policy(&root)?, &rec.image_ref)?;
+            if skip {
+                em.warn(&format!(
+                "no trust policy covers {}: upgrading without a signature check, as it was installed",
+                rec.image_ref
+            ));
+            } else {
+                em.info(&format!(
+                "{} was installed without a signature check, and the trust policy covers it now: checking its signature",
+                rec.image_ref
+            ));
+            }
+            skip
+        };
     let opts = SwitchOpts {
         reference: rec.image_ref.clone(),
-        insecure: rec.insecure,
+        insecure,
         platform: Some(Platform::parse(&rec.platform)?),
         links: LinkKind::parse(&rec.stats.link_strategy).unwrap_or(LinkKind::Auto),
         http,
@@ -2175,6 +2200,35 @@ mod tests {
         assert_eq!(uid(&su), 0);
         assert_eq!(uid(&dev.var().join("lib")), 0);
         assert_eq!(uid(&dev.deployment("aaaa").join("deployment.json")), 1000);
+    }
+
+    #[test]
+    fn an_unsigned_install_is_verified_at_upgrade_once_the_policy_covers_it() {
+        let policy = Policy::default_policy();
+        // Covered now: the upgrade has to check the signature, tag or digest alike.
+        for covered in [
+            "ghcr.io/pinniped-os/monk:45-droidc",
+            "ghcr.io/pinniped-os/monk",
+            "ghcr.io/projectbluefin/bluefin-lts:stable",
+        ] {
+            assert!(
+                !upgrade_stays_unverified(&policy, covered).unwrap(),
+                "{covered}"
+            );
+        }
+        // Nobody on the list signs these, so they upgrade as they were installed.
+        for uncovered in [
+            "quay.io/centos-bootc/centos-bootc:stream10",
+            "ghcr.io/pinniped-os-evil/monk:latest",
+            "ghcr.io/projectbluefin/bluefin:stable",
+        ] {
+            assert!(
+                upgrade_stays_unverified(&policy, uncovered).unwrap(),
+                "{uncovered}"
+            );
+        }
+        // A reference that doesn't parse is an error, never a reason to skip the check.
+        assert!(upgrade_stays_unverified(&policy, "").is_err());
     }
 
     #[test]
