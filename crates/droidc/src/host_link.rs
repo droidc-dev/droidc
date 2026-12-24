@@ -1050,7 +1050,15 @@ pub fn run() -> Result<i32> {
             // The phone's operator and signal, where the host says; as quiet as Bluetooth without.
             if crate::modem::read(std::path::Path::new(crate::modem::FILES)).is_some() {
                 link.modem = system_bus()
-                    .and_then(|c| crate::modem::Server::serve(c, crate::modem::FILES.into()))
+                    .and_then(|c| {
+                        let send = send.clone();
+                        let dial: crate::modem::Dial = Arc::new(move |uri: &str| {
+                            send(&GuestMsg::OpenUri {
+                                uri: uri.to_string(),
+                            })
+                        });
+                        crate::modem::Server::serve(c, crate::modem::FILES.into(), Some(dial))
+                    })
                     .map_err(|e| eprintln!("host-link: warn: modem: {e}"))
                     .ok();
             }

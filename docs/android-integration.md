@@ -109,7 +109,8 @@ the host already owns the process, so there is no peer to check and nothing to l
   can be powered, found, paired or connected from the guest.
   The phone's operator and signal are a read-only `org.freedesktop.ModemManager1` (`modem.rs`): one
   modem from `/run/android/telephony`, served only when those files say something as host-link
-  starts. No SIM, messaging or voice: calls and texts stay Android's.
+  starts. No SIM or messaging. `Modem.Voice` only starts a call: a call's `Start` goes to the host
+  as a `tel:` link for Android's dialer to confirm, and the call object ends there.
   Location is `org.freedesktop.GeoClue2` on the system bus (`geoclue.rs`), read from the host's
   `/run/android/location` files every few seconds while a client is started; with no fix there
   (`unknown`) a client simply gets none. There is no agent: the person's answer is the host's.

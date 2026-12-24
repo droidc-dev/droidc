@@ -8,9 +8,13 @@
 //! `signal` (Android's 0 to 4, served as 0 to 100 percent) and `call_state`. The files are read
 //! again every [`POLL`], and a change goes out as `PropertiesChanged`.
 //!
-//! The modem can't be enabled, disabled, reset or commanded, and there is no SIM, messaging or
-//! voice interface: calls and texts stay Android's (a `tel:` or `sms:` link opens Android's own
-//! app, see `open.rs`). With the files unreadable (phone status not allowed) nothing is served. A
+//! The modem can't be enabled, disabled, reset or commanded, and there is no SIM or messaging
+//! interface: texts stay Android's (an `sms:` link opens Android's own app, see `open.rs`).
+//!
+//! `Modem.Voice` lets a Linux dialer (GNOME Calls) start a call: `CreateCall` makes a call object,
+//! and its `Start` hands the number to the host as a `tel:` link, which Android's own dialer shows
+//! for the person to confirm. The call is Android's from there, so the object ends at once
+//! (`terminated`) and no audio, incoming call or call state ever comes through here. With the files unreadable (phone status not allowed) nothing is served. A
 //! real ModemManager that owns the name is left in charge.
 
 use crate::error::{Error, Result};
@@ -35,6 +39,202 @@ const STATE_REGISTERED: i32 = 8;
 /// `MM_MODEM_3GPP_REGISTRATION_STATE_*`.
 const REGISTRATION_IDLE: u32 = 0;
 const REGISTRATION_HOME: u32 = 1;
+
+/// `MM_CALL_STATE_UNKNOWN` and `MM_CALL_STATE_TERMINATED`.
+const CALL_UNKNOWN: i32 = 0;
+const CALL_TERMINATED: i32 = 7;
+/// `MM_CALL_DIRECTION_OUTGOING`.
+const CALL_OUTGOING: i32 = 2;
+pub const CALL_INTERFACE: &str = "org.freedesktop.ModemManager1.Call";
+pub const VOICE_INTERFACE: &str = "org.freedesktop.ModemManager1.Modem.Voice";
+/// Calls kept at once; a dialer deletes its own, this bounds one that doesn't.
+const MAX_CALLS: usize = 16;
+
+/// Hands a `tel:` link to the host.
+pub type Dial = Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
+
+/// A number as a `tel:` link: digits with `+` first if at all, `*` and `#`; spaces, dashes, dots and
+/// brackets are dropped. None for anything else, or for nothing to dial.
+#[must_use]
+pub fn tel(number: &str) -> Option<String> {
+    let mut out = String::new();
+    for c in number.trim().chars() {
+        match c {
+            '0'..='9' | '*' | '#' => out.push(c),
+            '+' if out.is_empty() => out.push(c),
+            ' ' | '-' | '.' | '(' | ')' => {}
+            _ => return None,
+        }
+    }
+    (out.len() <= 32 && out.chars().any(|c| c.is_ascii_digit()))
+        .then(|| format!("tel:{}", out.replace('#', "%23")))
+}
+
+struct Call {
+    number: String,
+    state: Arc<Mutex<i32>>,
+    dial: Dial,
+}
+
+#[zbus::interface(name = "org.freedesktop.ModemManager1.Call")]
+impl Call {
+    /// Hands the number to the host; the call is Android's from there.
+    async fn start(
+        &self,
+        #[zbus(signal_emitter)] emitter: zbus::object_server::SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let uri = tel(&self.number)
+            .ok_or_else(|| zbus::fdo::Error::InvalidArgs("not a phone number".into()))?;
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if *state != CALL_UNKNOWN {
+                return Err(zbus::fdo::Error::Failed(
+                    "the call was already started".into(),
+                ));
+            }
+            *state = CALL_TERMINATED;
+        }
+        (self.dial)(&uri).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        // Reason 0, unknown: what became of it is Android's to know.
+        let _ = Self::call_state_changed(&emitter, CALL_UNKNOWN, CALL_TERMINATED, 0).await;
+        Ok(())
+    }
+    fn accept(&self) -> zbus::fdo::Result<()> {
+        unsupported()
+    }
+    fn hangup(&self) -> zbus::fdo::Result<()> {
+        unsupported()
+    }
+    fn send_dtmf(&self, _dtmf: &str) -> zbus::fdo::Result<()> {
+        unsupported()
+    }
+
+    // Named apart from the `State` property's own change notifier.
+    #[zbus(signal, name = "StateChanged")]
+    async fn call_state_changed(
+        emitter: &zbus::object_server::SignalEmitter<'_>,
+        old: i32,
+        new: i32,
+        reason: u32,
+    ) -> zbus::Result<()>;
+
+    #[zbus(property)]
+    fn state(&self) -> i32 {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    #[zbus(property)]
+    fn state_reason(&self) -> i32 {
+        0
+    }
+    #[zbus(property)]
+    fn direction(&self) -> i32 {
+        CALL_OUTGOING
+    }
+    #[zbus(property)]
+    fn number(&self) -> &str {
+        &self.number
+    }
+    #[zbus(property)]
+    fn multiparty(&self) -> bool {
+        false
+    }
+}
+
+struct Voice {
+    dial: Dial,
+    calls: Mutex<(u32, Vec<String>)>,
+}
+
+#[zbus::interface(name = "org.freedesktop.ModemManager1.Modem.Voice")]
+impl Voice {
+    fn list_calls(&self) -> Vec<OwnedObjectPath> {
+        let calls = self.calls.lock().unwrap_or_else(|e| e.into_inner());
+        calls
+            .1
+            .iter()
+            .filter_map(|p| OwnedObjectPath::try_from(p.as_str()).ok())
+            .collect()
+    }
+
+    /// `properties` must hold `number`; the call starts with its own `Start`.
+    async fn create_call(
+        &self,
+        properties: HashMap<String, zbus::zvariant::OwnedValue>,
+        #[zbus(object_server)] server: &zbus::ObjectServer,
+        #[zbus(signal_emitter)] emitter: zbus::object_server::SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<OwnedObjectPath> {
+        let number = properties
+            .get("number")
+            .and_then(|v| <&str>::try_from(v).ok())
+            .filter(|n| tel(n).is_some())
+            .ok_or_else(|| zbus::fdo::Error::InvalidArgs("number: not a phone number".into()))?
+            .to_string();
+        let (path, oldest) = {
+            let mut calls = self.calls.lock().unwrap_or_else(|e| e.into_inner());
+            calls.0 += 1;
+            let path = format!("{ROOT}/Call/{}", calls.0);
+            calls.1.push(path.clone());
+            let oldest = (calls.1.len() > MAX_CALLS).then(|| calls.1.remove(0));
+            (path, oldest)
+        };
+        if let Some(old) = oldest {
+            let _ = server.remove::<Call, _>(old.as_str()).await;
+        }
+        let call = Call {
+            number,
+            state: Arc::new(Mutex::new(CALL_UNKNOWN)),
+            dial: self.dial.clone(),
+        };
+        server
+            .at(path.as_str(), call)
+            .await
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        let path =
+            OwnedObjectPath::try_from(path).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        let _ = Self::call_added(&emitter, path.clone()).await;
+        Ok(path)
+    }
+
+    async fn delete_call(
+        &self,
+        path: OwnedObjectPath,
+        #[zbus(object_server)] server: &zbus::ObjectServer,
+        #[zbus(signal_emitter)] emitter: zbus::object_server::SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let known = {
+            let mut calls = self.calls.lock().unwrap_or_else(|e| e.into_inner());
+            let before = calls.1.len();
+            calls.1.retain(|p| p != path.as_str());
+            calls.1.len() != before
+        };
+        if !known {
+            return Err(zbus::fdo::Error::UnknownObject("no such call".into()));
+        }
+        let _ = server.remove::<Call, _>(path.as_str()).await;
+        let _ = Self::call_deleted(&emitter, path).await;
+        Ok(())
+    }
+
+    #[zbus(signal)]
+    async fn call_added(
+        emitter: &zbus::object_server::SignalEmitter<'_>,
+        path: OwnedObjectPath,
+    ) -> zbus::Result<()>;
+    #[zbus(signal)]
+    async fn call_deleted(
+        emitter: &zbus::object_server::SignalEmitter<'_>,
+        path: OwnedObjectPath,
+    ) -> zbus::Result<()>;
+
+    #[zbus(property)]
+    fn calls(&self) -> Vec<OwnedObjectPath> {
+        self.list_calls()
+    }
+    #[zbus(property)]
+    fn emergency_only(&self) -> bool {
+        false
+    }
+}
 
 /// What the host's files say.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -219,11 +419,16 @@ pub struct Server {
 }
 
 impl Server {
-    /// Serves ModemManager on `conn` from the files in `dir`.
+    /// Serves ModemManager on `conn` from the files in `dir`. With `dial`, a call a Linux dialer
+    /// starts is handed to it as a `tel:` link; without, there is no voice interface.
     ///
     /// # Errors
     /// The files say nothing, or another service owns the name.
-    pub fn serve(conn: zbus::blocking::Connection, dir: PathBuf) -> Result<Server> {
+    pub fn serve(
+        conn: zbus::blocking::Connection,
+        dir: PathBuf,
+        dial: Option<Dial>,
+    ) -> Result<Server> {
         let ctx = |e: zbus::Error| Error::internal(format!("system bus: {e}"));
         let Some(status) = read(&dir) else {
             return Err(Error::new(
@@ -236,6 +441,13 @@ impl Server {
             let os = conn.object_server();
             os.at(MODEM_PATH, Modem(status.clone())).map_err(ctx)?;
             os.at(MODEM_PATH, Modem3gpp(status.clone())).map_err(ctx)?;
+            if let Some(dial) = dial {
+                let voice = Voice {
+                    dial,
+                    calls: Mutex::new((0, Vec::new())),
+                };
+                os.at(MODEM_PATH, voice).map_err(ctx)?;
+            }
             os.at(ROOT, zbus::fdo::ObjectManager).map_err(ctx)?;
         }
         use zbus::fdo::RequestNameFlags as F;
@@ -338,6 +550,22 @@ mod tests {
     }
 
     #[test]
+    fn only_a_phone_number_becomes_a_tel_link() {
+        assert_eq!(
+            tel("+44 20 7946 0958").as_deref(),
+            Some("tel:+442079460958")
+        );
+        assert_eq!(tel("*100#").as_deref(), Some("tel:*100%23"));
+        assert_eq!(tel("555-0100").as_deref(), Some("tel:5550100"));
+        assert_eq!(tel(""), None);
+        assert_eq!(tel("+"), None);
+        assert_eq!(tel("12+3"), None);
+        assert_eq!(tel("5550100;ext=1"), None);
+        assert_eq!(tel("tel:5550100"), None);
+        assert_eq!(tel(&"1".repeat(40)), None);
+    }
+
+    #[test]
     fn serves_the_operator_and_signal_on_a_bus() {
         let Some(daemon) = crate::test_support::BusGuard::session() else {
             eprintln!("skipped: no dbus-daemon");
@@ -351,9 +579,17 @@ mod tests {
                 .unwrap()
         };
         let tmp = tempfile::tempdir().unwrap();
-        assert!(Server::serve(conn(addr.trim()), tmp.path().into()).is_err());
+        assert!(Server::serve(conn(addr.trim()), tmp.path().into(), None).is_err());
         write(tmp.path(), "Example Mobile\n", "2\n", "idle\n");
-        let server = Server::serve(conn(addr.trim()), tmp.path().into()).unwrap();
+        let dialled = Arc::new(Mutex::new(Vec::<String>::new()));
+        let dial: Dial = {
+            let d = dialled.clone();
+            Arc::new(move |uri: &str| {
+                d.lock().unwrap().push(uri.to_string());
+                Ok(())
+            })
+        };
+        let server = Server::serve(conn(addr.trim()), tmp.path().into(), Some(dial)).unwrap();
 
         let app = conn(addr.trim());
         let get = |iface: &str, prop: &str| -> OwnedValue {
@@ -402,6 +638,68 @@ mod tests {
                 Some(MODEM_INTERFACE),
                 "Enable",
                 &(false,)
+            )
+            .is_err());
+
+        // A Linux dialer starts a call: the number goes to the host once, and the call ends here.
+        let number = |n: &str| -> HashMap<&str, Value<'_>> {
+            HashMap::from([("number", Value::from(n.to_string()))])
+        };
+        assert!(app
+            .call_method(
+                Some(NAME),
+                MODEM_PATH,
+                Some(VOICE_INTERFACE),
+                "CreateCall",
+                &(number("call mum"),)
+            )
+            .is_err());
+        let call: OwnedObjectPath = app
+            .call_method(
+                Some(NAME),
+                MODEM_PATH,
+                Some(VOICE_INTERFACE),
+                "CreateCall",
+                &(number("+1 (555) 010-0199"),),
+            )
+            .unwrap()
+            .body()
+            .deserialize()
+            .unwrap();
+        assert!(dialled.lock().unwrap().is_empty(), "not before Start");
+        app.call_method(
+            Some(NAME),
+            call.as_str(),
+            Some(CALL_INTERFACE),
+            "Start",
+            &(),
+        )
+        .unwrap();
+        assert!(app
+            .call_method(
+                Some(NAME),
+                call.as_str(),
+                Some(CALL_INTERFACE),
+                "Start",
+                &()
+            )
+            .is_err());
+        assert_eq!(*dialled.lock().unwrap(), ["tel:+15550100199"]);
+        app.call_method(
+            Some(NAME),
+            MODEM_PATH,
+            Some(VOICE_INTERFACE),
+            "DeleteCall",
+            &(call.clone(),),
+        )
+        .unwrap();
+        assert!(app
+            .call_method(
+                Some(NAME),
+                call.as_str(),
+                Some(CALL_INTERFACE),
+                "Start",
+                &()
             )
             .is_err());
 
