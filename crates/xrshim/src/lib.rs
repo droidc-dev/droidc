@@ -1,0 +1,17 @@
+//! An OpenXR runtime for the guest. The app's own OpenXR loader finds it through
+//! `XR_RUNTIME_JSON` (which `droidc supervise` sets when the host offers a headset), and it hands
+//! the session to the host app over the socket named by `DROIDC_XR_SOCKET`: the host decides
+//! whether and when the app is shown, sends the head's and the eyes' poses for every frame, and
+//! gets the frames back as pixels.
+//!
+//! What an app can use: OpenXR 1.0, one stereo session, head tracking, `VIEW` and `LOCAL` spaces,
+//! and OpenGL swapchains (`XR_KHR_opengl_enable`, `XR_MNDX_egl_enable`) whose images are read back
+//! when the app releases them, or no drawing at all (`XR_MND_headless`). Actions exist but are
+//! never active: no controller or hand reaches the guest yet. Vulkan is not offered.
+
+pub mod conn;
+pub mod ffi;
+pub mod frame;
+pub mod gl;
+pub mod life;
+pub mod proto;

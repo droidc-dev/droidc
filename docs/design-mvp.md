@@ -887,6 +887,57 @@ carries the placeholder's token, so the host knows which container is opening.
 - Tested by preloading it into a program that does what a game does, against a fake host. No game
   and no SDL has been run against it.
 
+### A headset for the guest's apps (`xrshim`)
+
+`crates/xrshim` is an OpenXR runtime: a library the guest's own OpenXR loader loads into an app, in
+place of Monado or SteamVR. It owns no display and no tracking. It hands the session to the host
+app over the abstract socket named by `DROIDC_XR_SOCKET`, and the host decides whether and when
+the app is shown.
+
+`droidc supervise` offers it when the host named a socket, the library is installed
+(`/usr/lib/droidc/xrshim.so`, or `DROIDC_XRSHIM`; empty turns it off) and the image didn't choose a
+runtime itself: it writes the runtime's manifest to `$XDG_RUNTIME_DIR/droidc-openxr.json` and sets
+`XR_RUNTIME_JSON` for everything it starts. `droidc --version` lists the feature as `openxr`.
+
+The protocol (`crates/xrshim/src/proto.rs`, version 1) is one stream of length-prefixed
+little-endian messages; the guest speaks first:
+
+| From | Message | Carries |
+|---|---|---|
+| guest | `Hello` | protocol version, the app's and engine's names, headless or OpenGL, the extensions it enabled |
+| host | `System` | whether there is a headset for this app (and why not), one eye's recommended size |
+| guest | `Session` | a session exists; the interaction profiles the app has bindings for |
+| host | `State` | where the host wants the session: hidden, visible, focused, or exit, with a reason. Any time |
+| guest | `Wait` | the app is ready for its next frame |
+| host | `Frame` | when it will show, the frame period, whether to draw, the head's pose, each eye's pose and field of view |
+| guest | `Submit` | both eyes side by side as RGBA, top row first (0 by 0: nothing drawn) |
+| guest | `Ended`, `Bye` | the session, then the instance, is gone |
+
+The app sees a session that stays `IDLE` until the host's first `State` (the user's answer), and
+that then moves only by OpenXR's legal steps: `READY`, and after `xrBeginSession` `SYNCHRONIZED`,
+`VISIBLE`, `FOCUSED`; back down through `STOPPING` to `EXITING` when the host says exit. A host
+that closes the socket is an exit. The host paces the app: `xrWaitFrame` returns when `Frame`
+arrives, or after two seconds with "don't draw". Time is `CLOCK_MONOTONIC` on both sides.
+
+What an app gets: OpenXR 1.0, one stereo session, head tracking, `VIEW` and `LOCAL` spaces, and
+either no graphics (`XR_MND_headless`) or OpenGL (`XR_KHR_opengl_enable`, `XR_MNDX_egl_enable`).
+A swapchain image is an ordinary texture in the app's context; the runtime reads it back with
+`glReadPixels` when the app releases it, on the app's thread, and sends the two eyes at
+`xrEndFrame`. That is a copy per frame, which costs little next to the software rendering the
+guest does anyway. Frames of a session the host has hidden are not sent.
+
+Limits, on purpose and known: no Vulkan, so most commercial titles won't start; actions can be
+created and attached but are never active (no controller or hand reaches the guest); one projection
+layer, no depth, no quad layers, opaque blending only; `STAGE` space is not offered because the
+host's floor height isn't known. An abstract socket's name can be taken by any program on the
+device, so when the host sets `DROIDC_XR_UID` the runtime refuses a listener of any other user.
+
+Checked here: the protocol, the lifecycle and the frame copy by unit tests; the whole API against
+a host played by the test (`tests/runtime.rs`); and once by hand with the stock loader and
+`hello_xr -g OpenGL` on Mesa's llvmpipe, which ran a session from start to stop and delivered
+stereo frames. Not checked: inside a guest under proot, on arm64, with EGL or Wayland contexts, or
+with any host on a real headset.
+
 ### `--systemd=off|auto|on` (opt-in while it is proven)
 
 bootc images are systemd images, and GNOME depends on `systemd --user` (session services,

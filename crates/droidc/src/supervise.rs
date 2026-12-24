@@ -331,6 +331,43 @@ const DEFAULT_USBSHIM: &str = "/usr/lib/droidc/usbshim.so";
 /// where it listens (`DROIDC_PAD_SOCKET`): it stands in front of every `stat` and `ioctl`.
 const DEFAULT_PADSHIM: &str = "/usr/lib/droidc/padshim.so";
 
+/// The OpenXR runtime for the guest's apps (`crates/xrshim`, DROIDC_XRSHIM; empty turns it off).
+/// Offered only when the host says where it listens for one (`DROIDC_XR_SOCKET`).
+const DEFAULT_XRSHIM: &str = "/usr/lib/droidc/xrshim.so";
+
+/// The manifest an OpenXR loader reads to find its runtime (`XR_RUNTIME_JSON`).
+fn openxr_manifest(library: &std::path::Path) -> String {
+    serde_json::json!({
+        "file_format_version": "1.0.0",
+        "runtime": { "name": "droidc xrshim", "library_path": library },
+    })
+    .to_string()
+}
+
+/// Points the guest's OpenXR loaders at the host's headset: writes the runtime's manifest into
+/// `dir` and names it in `XR_RUNTIME_JSON`, for everything this supervisor starts. Not when the
+/// host offers no headset, the library isn't installed, or the image chose a runtime itself.
+fn offer_openxr(dir: &std::path::Path) {
+    if std::env::var_os("DROIDC_XR_SOCKET").is_none_or(|s| s.is_empty())
+        || std::env::var_os("XR_RUNTIME_JSON").is_some()
+    {
+        return;
+    }
+    let library = match std::env::var_os("DROIDC_XRSHIM") {
+        Some(v) if v.is_empty() => return,
+        Some(v) => PathBuf::from(v),
+        None => PathBuf::from(DEFAULT_XRSHIM),
+    };
+    if !library.is_file() {
+        return;
+    }
+    let manifest = dir.join("droidc-openxr.json");
+    match fs::write(&manifest, openxr_manifest(&library)) {
+        Ok(()) => std::env::set_var("XR_RUNTIME_JSON", &manifest),
+        Err(e) => eprintln!("warn: could not write {}: {e}", manifest.display()),
+    }
+}
+
 /// `shim` in front of an existing `LD_PRELOAD` list, once.
 fn prepend_preload(shim: &std::path::Path, existing: Option<&str>) -> String {
     let shim = shim.display().to_string();
@@ -1221,6 +1258,7 @@ pub(crate) fn start_user_services(
     // The keeper may be its own process: give the buses and their activated services the
     // network-interface shim too (a no-op where its supervisor already did).
     preload_shims();
+    offer_openxr(dir);
     if let Err(e) = ensure_machine_id(std::path::Path::new(MACHINE_ID)) {
         eprintln!("warn: could not initialise {MACHINE_ID}: {e}");
     }
@@ -1453,6 +1491,7 @@ pub fn supervise_with(cmd: &[String], opts: &Opts) -> Result<i32> {
     // Before anything is started (and before any thread): every child inherits it, the
     // container's user services included when this supervisor is the one that starts them.
     preload_shims();
+    offer_openxr(&dir);
     shared_tmp_dirs(&TMP_DIRS.map(std::path::Path::new));
     if let Some(e) = &entry {
         std::env::set_var("XDG_SESSION_TYPE", "wayland");
@@ -2227,6 +2266,16 @@ pub(crate) static CHILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_openxr_manifest_names_the_runtime_library() {
+        let m: serde_json::Value = serde_json::from_str(&openxr_manifest(std::path::Path::new(
+            "/usr/lib/droidc/xrshim.so",
+        )))
+        .unwrap();
+        assert_eq!(m["file_format_version"], "1.0.0");
+        assert_eq!(m["runtime"]["library_path"], "/usr/lib/droidc/xrshim.so");
+    }
     use std::os::unix::net::UnixListener;
 
     #[test]
