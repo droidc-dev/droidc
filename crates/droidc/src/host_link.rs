@@ -13,7 +13,7 @@
 //!   (see [`crate::awake`]). From the host, `screen-lock` leaves locking and blanking to Android,
 //!   `lock-state` marks the session locked and idle in login1 while Android is (see
 //!   [`crate::login1::set_hints`]), `do-not-disturb` turns the desktop's notification banners off and
-//!   on with Android's, `battery` feeds the UPower stand-in on the system bus (see
+//!   on with Android's (the desktop's own switch goes the other way, see [`crate::dnd`]), `battery` feeds the UPower stand-in on the system bus (see
 //!   [`crate::upower`]), `power-save` the power-profiles-daemon stand-in (see
 //!   [`crate::power_profiles`]), `network` the `NetworkManager` connectivity stand-in beside them
 //!   (see [`crate::network`]), and `sensors` the iio-sensor-proxy stand-in (see [`crate::sensors`]),
@@ -645,12 +645,18 @@ pub struct Link {
     /// Where the guest's user dirs and bookmarks are, for `storage` lines; none without a home.
     pub storage: Option<crate::storage::Files>,
     accessibility_requests: Option<Box<dyn Fn(AccessibilityRequest) + Send + Sync>>,
+    /// Android's Do Not Disturb, for the desktop's own switch.
+    dnd: Arc<crate::dnd::Android>,
+    /// The host's file for it, until the switch is followed; none in tests.
+    dnd_file: Option<std::path::PathBuf>,
 }
 
 impl Link {
     pub fn new(settings: Settings) -> Self {
         Link {
             settings,
+            dnd: Arc::default(),
+            dnd_file: None,
             upower: None,
             power_profiles: None,
             memory: None,
@@ -718,6 +724,11 @@ impl Link {
                 }
             }
             Ok(HostMsg::DoNotDisturb { on }) => {
+                self.dnd.set(on);
+                // Followed from the first word of Android's state on: before it nothing would be sent.
+                if let Some(file) = self.dnd_file.take() {
+                    crate::dnd::start(self.dnd.clone(), file);
+                }
                 if self.settings.apply(&do_not_disturb_settings(on)) > 0 {
                     let state = if on { "on" } else { "off" };
                     eprintln!("host-link: do not disturb: {state}");
@@ -1293,6 +1304,7 @@ pub fn run() -> Result<i32> {
             eprintln!("host-link: warn: haptics: {e}");
         }
     }
+    link.dnd_file = Some(crate::dnd::FILE.into());
     link.accessibility_requests = Some(Box::new(accessibility_requests(send)));
     eprintln!("host-link: ready");
     for line in std::io::stdin().lock().lines() {

@@ -441,17 +441,11 @@ pub fn install(root: &Root, em: &Emitter, input: InstallInput<'_>) -> Result<Dep
     );
     let n = input.layers.len() as u64;
     for (i, l) in input.layers.iter().enumerate() {
-        em.progress(
-            "unpack",
-            i as u64,
-            n,
-            "layers",
-            &format!("layer {}/{}", i + 1, n),
-        );
+        u.start_layer(i as u64, n);
         let r = open_layer(l)?;
         u.apply_layer(r).context(format!("layer {}", i + 1))?;
     }
-    em.progress("unpack", n, n, "layers", &format!("layer {n}/{n}"));
+    u.start_layer(n, n);
     let (meta, ustats, used) = u.finish()?;
 
     // /etc 3-way merge

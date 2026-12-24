@@ -74,6 +74,8 @@ pub struct Unpacker<'a> {
     pub stats: UnpackStats,
     em: &'a Emitter,
     verified_parent: Option<String>,
+    /// The layer being applied and how many there are, for the progress lines.
+    layer: (u64, u64),
 }
 
 enum Flow {
@@ -128,6 +130,7 @@ impl<'a> Unpacker<'a> {
             stats: UnpackStats::default(),
             em,
             verified_parent: None,
+            layer: (0, 0),
         }
     }
 
@@ -244,8 +247,30 @@ impl<'a> Unpacker<'a> {
                     self.em.warn(&format!("skipped entry: {why}"));
                 }
             }
+            self.progress();
         }
         Ok(())
+    }
+
+    /// Says which layer comes next, before [`Self::apply_layer`]; `index == of` once all are done.
+    pub fn start_layer(&mut self, index: u64, of: u64) {
+        self.layer = (index, of);
+        self.em
+            .progress("unpack", index, of, "layers", &self.said());
+    }
+
+    fn said(&self) -> String {
+        let (i, n) = self.layer;
+        format!("layer {}/{n}, {} files", (i + 1).min(n), self.stats.files)
+    }
+
+    /// The files so far, now and then: one layer can hold most of an image.
+    fn progress(&self) {
+        let (i, n) = self.layer;
+        if n > 0 && self.stats.files & 63 == 0 {
+            self.em
+                .progress_throttled("unpack", i, n, "layers", &self.said());
+        }
     }
 
     fn apply_entry<R: Read>(&mut self, mut entry: tar::Entry<'_, R>) -> Result<Flow> {
