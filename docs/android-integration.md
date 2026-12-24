@@ -111,6 +111,9 @@ the host already owns the process, so there is no peer to check and nothing to l
   modem from `/run/android/telephony`, served only when those files say something as host-link
   starts. No SIM or messaging. `Modem.Voice` only starts a call: a call's `Start` goes to the host
   as a `tel:` link for Android's dialer to confirm, and the call object ends there.
+  Haptics are `org.sigxcpu.Feedback` on the session bus (`feedback.rs`): a feedbackd event or a
+  `Vibrate` pattern becomes milliseconds written to `/run/android/haptics/vibrate`, which buzzes
+  the phone where the host made that file writable. No sounds or LEDs.
   Location is `org.freedesktop.GeoClue2` on the system bus (`geoclue.rs`), read from the host's
   `/run/android/location` files every few seconds while a client is started; with no fix there
   (`unknown`) a client simply gets none. There is no agent: the person's answer is the host's.

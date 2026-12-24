@@ -34,6 +34,7 @@ pub mod enter;
 pub mod error;
 pub mod etcmerge;
 pub mod events;
+pub mod feedback;
 pub mod file_chooser;
 mod fonts;
 pub mod fsutil;

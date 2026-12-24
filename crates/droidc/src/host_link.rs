@@ -1138,6 +1138,12 @@ pub fn run() -> Result<i32> {
             eprintln!("host-link: warn: keep-awake: {e}");
         }
     }
+    // Haptics for phone shells, on the same connection (kept in `bus`).
+    if let Some(conn) = &bus {
+        if let Err(e) = crate::feedback::serve(conn, crate::feedback::FILE.into()) {
+            eprintln!("host-link: warn: haptics: {e}");
+        }
+    }
     link.accessibility_requests = Some(Box::new(accessibility_requests(send)));
     eprintln!("host-link: ready");
     for line in std::io::stdin().lock().lines() {
