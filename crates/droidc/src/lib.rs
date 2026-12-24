@@ -65,6 +65,7 @@ pub mod power_profiles;
 pub mod record;
 pub mod registry;
 pub mod screencast;
+pub mod seal;
 mod self_exec;
 pub mod sensors;
 pub mod session;

@@ -83,6 +83,7 @@ droidc supervise --session --width 1920 --height 1200   # inside the guest: the 
 droidc session set --renderer screencast --exec '["gnome-shell","--headless"]' \
   --services '[["pipewire"],["wireplumber"]]' --name GNOME   # for images without session labels
 sudo droidc --root ~/droidc enter -- bash -l   # with root: namespaces + chroot instead of proot
+sudo droidc --root ~/droidc enter --seal -- bash -l   # the same, sealed: root only inside
 sudo droidc --root ~/droidc fix-ownership [--undo]   # apply the image's owners/setuid (root only from then on)
 sudo droidc --root ~/droidc switch <ref> --apply-ownership   # same, for the deployment switch activates
 ```

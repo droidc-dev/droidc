@@ -124,6 +124,10 @@ enum Cmd {
         /// Hostname in the new UTS namespace
         #[arg(long)]
         hostname: Option<String>,
+        /// Seal the container: a user namespace with ids of its own, so guest root is nobody
+        /// outside it
+        #[arg(long)]
+        seal: bool,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         cmd: Vec<String>,
     },
@@ -768,12 +772,14 @@ fn main() {
             binds,
             env,
             hostname,
+            seal,
             cmd,
         } => {
             let opts = enter::EnterOpts {
                 binds: binds.clone(),
                 env: env.clone(),
                 hostname: hostname.clone(),
+                seal: *seal,
             };
             Some((
                 "enter",

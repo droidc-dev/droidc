@@ -2091,6 +2091,149 @@ mod tests {
         assert_eq!(s2["current"]["id"], "aaaa");
     }
 
+    /// `enter --seal` for real: needs root, a kernel with user namespaces and id-mapped mounts,
+    /// and the built `droidc` beside the tests (`cargo build -p droidc`); skipped without them.
+    #[test]
+    fn a_sealed_container_is_root_inside_and_nobody_outside() {
+        let droidc = std::env::current_exe()
+            .ok()
+            .and_then(|p| Some(p.parent()?.parent()?.join("droidc")))
+            .filter(|p| p.is_file());
+        let Some(droidc) = droidc.filter(|_| rustix::process::geteuid().is_root()) else {
+            eprintln!("skipped: needs root and target/<profile>/droidc");
+            return;
+        };
+        let (_d, root, ld) = setup();
+        // The guest must be able to reach nothing through these, but root must: as on Android,
+        // where the store is in the app's private directory.
+        fs::set_permissions(_d.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        do_install(&root, &ld, "aaaa", image("A", "x"), LinkKind::Copy);
+        let rootfs = root.cdir.join("current/rootfs");
+        // The host's shell and what it needs, started through the loader so no path matters.
+        let tools = rootfs.join("opt/t");
+        fs::create_dir_all(&tools).unwrap();
+        let mut copied = false;
+        for bin in ["/bin/sh", "/bin/cat", "/usr/bin/stat"] {
+            let Ok(out) = std::process::Command::new("ldd").arg(bin).output() else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let libs = text
+                .split_whitespace()
+                .filter(|w| w.starts_with('/'))
+                .map(str::to_owned);
+            for f in libs.chain([bin.to_owned()]) {
+                let name = Path::new(&f).file_name().unwrap();
+                let name = if name.to_string_lossy().starts_with("ld-") {
+                    "ld.so".into()
+                } else {
+                    name.to_owned()
+                };
+                copied |= fs::copy(&f, tools.join(name)).is_ok();
+            }
+        }
+        if !copied || !tools.join("ld.so").exists() {
+            eprintln!("skipped: no dynamic shell to copy into the guest");
+            return;
+        }
+        let run_with = |container: &str, seal: &[&str], script: &str| {
+            let out = std::process::Command::new(&droidc)
+                .arg("--root")
+                .arg(&root.path)
+                .args(["--container", container, "enter"])
+                .args(seal)
+                .args(["--hostname", "box", "--"])
+                .args([
+                    "/opt/t/ld.so",
+                    "--library-path",
+                    "/opt/t",
+                    "/opt/t/sh",
+                    "-c",
+                    script,
+                ])
+                .env_remove("DROIDC_SELF")
+                .env_remove("DROIDC_LAUNCHER")
+                .output()
+                .unwrap();
+            (
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+                out.status.code(),
+            )
+        };
+        let run = |container: &str, script: &str| run_with(container, &["--seal"], script);
+        let tool = "/opt/t/ld.so --library-path /opt/t /opt/t/";
+        let host = _d.path().display().to_string();
+        let script = format!(
+            "read a b c < /proc/self/uid_map; echo map $a $b $c; \
+             echo owner $({tool}stat -c %u:%g /etc/motd); echo motd $({tool}cat /etc/motd); \
+             echo made > /var/lib/made && echo wrote; \
+             read h < /proc/sys/kernel/hostname; echo host $h; \
+             [ -e '{host}' ] && echo LEAK store; [ -e /home/user ] && echo LEAK home; \
+             read pid rest < /proc/self/stat; echo pid1 $([ -d /proc/1 ] && echo yes); \
+             echo x > /proc/sys/kernel/hostname 2>/dev/null; echo y > /sys/power/state 2>/dev/null; \
+             echo done"
+        );
+        let (out, err, code) = run("default", &script);
+        if err.contains("can't be sealed") {
+            eprintln!("skipped: {err}");
+            return;
+        }
+        assert_eq!(code, Some(0), "{out}\n{err}");
+        let base = crate::seal::FIRST;
+        assert!(out.contains(&format!("map 0 {base} 65536")), "{out}\n{err}");
+        assert!(
+            out.contains("owner 0:0"),
+            "the image's root is root inside: {out}\n{err}"
+        );
+        assert!(
+            out.contains("motd x") && out.contains("wrote") && out.contains("host box"),
+            "{out}\n{err}"
+        );
+        assert!(
+            out.contains("pid1 yes") && out.ends_with("done\n"),
+            "{out}\n{err}"
+        );
+        assert!(!out.contains("LEAK"), "{out}\n{err}");
+        // What the guest's root wrote is root's on disk, not the namespace's outside id: nothing
+        // was re-owned, and the unsealed launcher still finds the tree as it left it.
+        let made = fs::metadata(root.var().join("lib/made")).unwrap();
+        assert_eq!((made.uid(), made.gid()), (0, 0));
+        assert!(
+            !root.cdir.join("current/rootfs/proc/1").exists(),
+            "nothing stays mounted outside"
+        );
+
+        // Unsealed, the same container still runs, as the machine's root.
+        let (out, err, code) = run_with(
+            "default",
+            &[],
+            "read a b c < /proc/self/uid_map; echo map $a $b $c",
+        );
+        assert_eq!(code, Some(0), "{out}\n{err}");
+        assert!(out.contains("map 0 0 "), "{out}\n{err}");
+        assert_eq!(
+            fs::read_to_string(root.var().join("lib/made")).unwrap(),
+            "made\n"
+        );
+
+        // Another container: other ids, so neither's root is anything to the other.
+        let other = Root::with_container(&root.path, "dev").unwrap();
+        other.init().unwrap();
+        do_install(&other, &ld, "bbbb", image("B", "y"), LinkKind::Copy);
+        let dst = other.cdir.join("current/rootfs/opt/t");
+        fs::create_dir_all(&dst).unwrap();
+        for e in fs::read_dir(&tools).unwrap().flatten() {
+            fs::copy(e.path(), dst.join(e.file_name())).unwrap();
+        }
+        let (out, err, code) = run("dev", "read a b c < /proc/self/uid_map; echo map $a $b $c");
+        assert_eq!(code, Some(0), "{out}\n{err}");
+        assert!(
+            out.contains(&format!("map 0 {} 65536", base + crate::seal::SLOT)),
+            "{out}\n{err}"
+        );
+    }
+
     #[test]
     fn shell_spec_binds_phoc_only_for_nested_phosh() {
         let (_d, root, ld) = setup();
@@ -2245,6 +2388,7 @@ mod tests {
             binds: vec!["/data/app/x/libdroidc-guest.so:/usr/bin/droidc".into()],
             env: vec!["TERM=dumb".into(), "WAYLAND_DISPLAY=wayland-0".into()],
             hostname: Some("selkie".into()),
+            seal: false,
         };
         let (p, _warnings) = plan(&root, &o).unwrap();
         let canon = fs::canonicalize(&root.path).unwrap();

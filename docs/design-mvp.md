@@ -420,6 +420,40 @@ followed inside the rootfs and its target created. A failing `optional` mount is
 
 `DROIDC_ENTER_NO_NS=pid,ipc,...` skips those namespaces as if the kernel lacked them (testing).
 
+### `enter --seal`
+
+Plain `enter` runs the guest as the machine's real root behind a chroot: guest root can mount over
+Android, signal its processes and read every other container. `--seal` runs the guest in a user
+namespace of its own instead, so its root is root only inside.
+
+- **Ids.** Each container gets 131072 ids nothing else on the device uses, from 1073741824 up
+  (above every id Android gives out), recorded as a slot number in `seal.json` in the container's
+  directory and kept from then on. Guest ids 0 to 65535 are the first 65536 of them. If the store's
+  owner (the app) has an id of 65536 or more (an app of a second Android user), that id is mapped
+  to itself inside, on the one id after, so the files it owns still have an owner.
+- **Files.** Nothing on disk is re-owned. Each tree the guest sees (the rootfs and every bind) is a
+  detached copy of the mount (`open_tree(2)`) whose ids are mapped by the container's namespace
+  (`mount_setattr(2)` with `MOUNT_ATTR_IDMAP`, Linux 5.12 on a filesystem that supports it), so
+  on-disk id N is the guest's id N, and what the guest's root writes is root's on disk. A sealed
+  container can still be entered unsealed, and the other way round. A bind whose filesystem can't
+  be mapped is bound as it is, with a warning: its files belong to nobody inside. A rootfs that
+  can't be mapped is an error.
+- **Order.** Mapping a mount takes root over its filesystem, which the guest must not have. So
+  `enter`, still real root, makes the namespace and every mapped tree, changes directory to the
+  rootfs, and only then joins the namespace; the other namespaces are made after, so they belong
+  to it. The init gets the trees as inherited file descriptors, attaches the rootfs on its working
+  directory (which follows a process into a new mount namespace, where a descriptor opened before
+  would still name the old one) and the binds on their mount points.
+- **Leaving the host.** `pivot_root(2)` and a lazy unmount of the old root, not `chroot`: root in
+  a user namespace may call `chroot` again and walk out of one.
+- **What differs inside.** `/sys` is the host's, bound: a new sysfs takes owning the network
+  namespace, which the container shares with Android. A pid namespace is required. The guest can't
+  configure the network, load modules, or mount a filesystem that isn't allowed in a user
+  namespace.
+
+A device node bound from Android (a GPU's, say) keeps Android's owner, who is nobody inside: the
+guest reaches it only if its mode lets everyone.
+
 `DROIDC_SELF` gives the real droidc executable path for host-side re-exec. If `DROIDC_LAUNCHER`
 is also set, droidc runs `<launcher> <self> <args>` (for example, `/system/bin/linker64` for a
 [downloaded Android engine](design/engine-artifact.md#running-a-downloaded-engine-on-android)).
