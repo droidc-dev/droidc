@@ -210,7 +210,8 @@ pub fn seal_with(key: &[u8; BLOCK], iv: &[u8; BLOCK], plain: &[u8]) -> Vec<u8> {
     let mut data = plain.to_vec();
     data.resize(plain.len() + pad, pad as u8);
     let mut last = *iv;
-    for chunk in data.chunks_exact_mut(BLOCK) {
+    for start in (0..data.len()).step_by(BLOCK) {
+        let chunk = &mut data[start..start + BLOCK];
         for (b, l) in chunk.iter_mut().zip(last) {
             *b ^= l;
         }
@@ -230,7 +231,8 @@ pub fn open(key: &[u8; BLOCK], iv: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
     let mut data = sealed.to_vec();
     let mut last = [0u8; BLOCK];
     last.copy_from_slice(iv);
-    for chunk in data.chunks_exact_mut(BLOCK) {
+    for start in (0..data.len()).step_by(BLOCK) {
+        let chunk = &mut data[start..start + BLOCK];
         let mut next = [0u8; BLOCK];
         next.copy_from_slice(chunk);
         cipher.decrypt_block(chunk.into());
