@@ -98,6 +98,10 @@ enum Cmd {
         /// proot|chroot (chroot needs real root)
         #[arg(long, default_value = "proot")]
         launcher: String,
+        /// Show the guest only this container's own state, not the other containers, the blob
+        /// store or the trust policy
+        #[arg(long)]
+        sealed: bool,
     },
     /// Detected platform and probed host capabilities
     Platform,
@@ -612,13 +616,14 @@ fn run(cli: &Cli, em: &Emitter) -> Result<(&'static str, Value)> {
                 deploy::gc(&root, em)?
             },
         )),
-        Cmd::ShellSpec { launcher } => {
+        Cmd::ShellSpec { launcher, sealed } => {
             let l = status::Launcher::parse(launcher)
                 .ok_or_else(|| Error::invalid(format!("unknown --launcher '{launcher}'")))?;
-            Ok((
-                "shell-spec",
-                serde_json::to_value(status::shell_spec(&root, l)?)?,
-            ))
+            let mut spec = status::shell_spec(&root, l)?;
+            if *sealed {
+                spec = status::seal(&root, spec)?;
+            }
+            Ok(("shell-spec", serde_json::to_value(spec)?))
         }
         Cmd::Platform => {
             let mut data = serde_json::to_value(Platform::detect()?)?;

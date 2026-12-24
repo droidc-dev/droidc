@@ -1994,6 +1994,60 @@ mod tests {
     }
 
     #[test]
+    fn a_sealed_spec_shows_a_guest_only_its_own_containers_state() {
+        let (_d, root, ld) = setup();
+        do_install(&root, &ld, "aaaa", image("A", "x"), LinkKind::Copy);
+        let work = Root::with_container(&root.path, "work").unwrap();
+        work.init().unwrap();
+        do_install(&work, &ld, "bbbb", image("B", "y"), LinkKind::Copy);
+        fs::write(root.policy(), b"{}").unwrap();
+        let guests = |r: &Root| -> Vec<(String, String)> {
+            let spec = crate::status::shell_spec(r, Launcher::Proot).unwrap();
+            crate::status::seal(r, spec)
+                .unwrap()
+                .binds
+                .into_iter()
+                .map(|b| (b.guest, b.host))
+                .collect()
+        };
+        // A named container: its own directory, where the guest's droidc looks for it, and no
+        // bind of the root.
+        let named = guests(&work);
+        assert!(named.iter().all(|(g, _)| g != "/run/droidc/root"));
+        let own = named
+            .iter()
+            .find(|(g, _)| g == "/run/droidc/root/containers/work")
+            .expect("its own state");
+        assert!(own.1.ends_with("containers/work"), "{}", own.1);
+        // The default container lives in the root: the root stays, with everything that isn't its
+        // own covered by something empty.
+        let default = guests(&root);
+        assert!(default.iter().any(|(g, _)| g == "/run/droidc/root"));
+        for hidden in ["containers", "blobs", "policy.json"] {
+            let (_, host) = default
+                .iter()
+                .find(|(g, _)| g == &format!("/run/droidc/root/{hidden}"))
+                .unwrap_or_else(|| panic!("{hidden} is not covered"));
+            let p = Path::new(host);
+            assert!(p.starts_with(std::path::absolute(root.cdir.join("sealed")).unwrap()));
+            let nothing = if p.is_dir() {
+                fs::read_dir(p).unwrap().next().is_none()
+            } else {
+                fs::read(p).unwrap().is_empty()
+            };
+            assert!(nothing, "{hidden} is covered by something that isn't empty");
+        }
+        // Nothing to cover where nothing exists.
+        assert!(default.iter().all(|(g, _)| g != "/run/droidc/root/pulled"));
+        // Unsealed, the spec is as before.
+        let plain = crate::status::shell_spec(&root, Launcher::Proot).unwrap();
+        assert!(plain
+            .binds
+            .iter()
+            .all(|b| !b.guest.starts_with("/run/droidc/root/")));
+    }
+
+    #[test]
     fn status_and_shell_spec_use_relative_links() {
         let (_d, root, ld) = setup();
         do_install(&root, &ld, "aaaa", image("A", "x"), LinkKind::Copy);

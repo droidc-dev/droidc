@@ -888,3 +888,13 @@ bus's activation environment and the user manager's. `RegisterClient` hands out 
 GL helper synchronously, without `LIBGL_ALWAYS_SOFTWARE`, and stops responding until it exits (#303).
 `Logout` ends the session: the stand-in exits 64 and the supervisor stops the session with status 0.
 `Shutdown` and `Reboot` are refused, and `CanShutdown` is false. A real gnome-session keeps the name.
+
+## Sealed launcher spec
+
+`droidc shell-spec --sealed` narrows what the guest sees of droidc's state to its own container (#107).
+Unsealed, the whole root is bound at `/run/droidc/root`: every container, the blob store and the trust
+policy. Sealed, a named container gets only `containers/<name>`; the default container, whose state is
+the root's top level, keeps the root with `containers`, `blobs`, `pulled` and `policy.json` covered by
+something empty. Under proot this is not a boundary (same uid, paths only rewritten); it keeps honest
+programs and stray writes out. Off by default, and not yet run against a real guest: guest commands
+that read the blob store or another container will not find them.
