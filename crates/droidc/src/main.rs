@@ -113,6 +113,8 @@ enum Cmd {
         #[arg(long)]
         undo: bool,
     },
+    /// (as root) whether `enter --seal` would work for the current deployment on this kernel
+    SealCheck,
     /// (as root) run a command in the current deployment: namespaces + chroot, no proot
     Enter {
         /// Extra bind after the deployment's, HOST:/GUEST (repeatable)
@@ -646,6 +648,7 @@ fn run(cli: &Cli, em: &Emitter) -> Result<(&'static str, Value)> {
         )),
         Cmd::FixOwnership { undo: false } => Ok(("fix-ownership", ownership::fix(&root, &l2s)?)),
         Cmd::FixOwnership { undo: true } => Ok(("fix-ownership", ownership::undo(&root)?)),
+        Cmd::SealCheck => Ok(("seal-check", droidc::seal::check(&root)?)),
         Cmd::Container {
             action: ContainerCmd::List,
         } => Ok(("container", deploy::list_containers(&root))),

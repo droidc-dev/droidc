@@ -2204,6 +2204,10 @@ mod tests {
             "nothing stays mounted outside"
         );
 
+        let check = crate::seal::check(&root).unwrap();
+        assert_eq!(check["sealed"], true, "{check}");
+        assert_eq!(check["base"], base);
+
         // Unsealed, the same container still runs, as the machine's root.
         let (out, err, code) = run_with(
             "default",

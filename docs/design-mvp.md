@@ -454,6 +454,10 @@ namespace of its own instead, so its root is root only inside.
   configure the network, load modules, or mount a filesystem that isn't allowed in a user
   namespace.
 
+`droidc seal-check` (root) says whether all of that would work for the container's current
+deployment, running nothing in it: `{"sealed": true, "base": N}`, or `{"sealed": false, "reason":
+"..."}`. Selkie asks before it treats a root-mode container as sealed.
+
 A device node bound from Android (a GPU's, say) keeps Android's owner, who is nobody inside: the
 guest reaches it only if its mode lets everyone.
 

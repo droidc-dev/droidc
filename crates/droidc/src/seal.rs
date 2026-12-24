@@ -213,6 +213,50 @@ pub fn join(namespace: &OwnedFd) -> Result<()> {
     Ok(())
 }
 
+/// Whether [`crate::enter`] could seal the container's current deployment here, without running
+/// anything in it: `{"sealed": true}`, or `false` and the `reason`. Real root only.
+pub fn check(root: &Root) -> Result<serde_json::Value> {
+    crate::ownership::require_root("seal-check")?;
+    let id = root
+        .current_id()
+        .ok_or_else(|| Error::not_found("no current deployment"))?;
+    let rootfs = root.deployment(&id).join("rootfs");
+    let no = |reason: String| Ok(serde_json::json!({"sealed": false, "reason": reason}));
+    let owner = fs::metadata(&root.path).context(root.path.display())?;
+    let namespace = match namespace(base(root)?, owner.uid(), owner.gid()) {
+        Ok(ns) => ns,
+        Err(e) => return no(e.to_string()),
+    };
+    match tree(&rootfs.display().to_string(), &namespace) {
+        Ok((_, true)) => {}
+        Ok((_, false)) => {
+            return no("this kernel or filesystem has no id-mapped mounts".into());
+        }
+        Err(e) => return no(e.to_string()),
+    }
+    // The namespaces a sealed container must have, made by the namespace's root as `enter` does.
+    // SAFETY: the child calls only async-signal-safe functions and `_exit`.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(os("fork"));
+    }
+    if pid == 0 {
+        // SAFETY: as above.
+        unsafe {
+            let ok = libc::setns(namespace.as_raw_fd(), libc::CLONE_NEWUSER) == 0
+                && libc::unshare(libc::CLONE_NEWNS | libc::CLONE_NEWPID) == 0;
+            libc::_exit(i32::from(!ok));
+        }
+    }
+    let mut status = 0;
+    // SAFETY: our own child.
+    unsafe { libc::waitpid(pid, &mut status, 0) };
+    if status != 0 {
+        return no("this kernel has no mount or pid namespace for a sealed container".into());
+    }
+    Ok(serde_json::json!({"sealed": true, "base": base(root)?}))
+}
+
 /// Attaches a detached tree on the mount point `target`.
 pub fn attach(tree: &OwnedFd, target: &OwnedFd) -> rustix::io::Result<()> {
     move_mount(
