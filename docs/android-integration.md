@@ -140,6 +140,12 @@ the host already owns the process, so there is no peer to check and nothing to l
   "Set as wallpaper" goes through `org.freedesktop.impl.portal.Wallpaper`, served beside the
   FileChooser (`wallpaper.rs`): the image is copied to `wallpaper/image` in the picks directory and
   one `set-wallpaper` line (`name`, `on`) tells the host, which decides whether to apply it.
+  Printing goes through `org.freedesktop.impl.portal.Print` beside them (`print.rs`): the app's PDF is
+  copied to `print/<n>.pdf` in the picks directory and one `print` line (`name`, `title`) tells the
+  host, which opens Android's print screen. Printer, copies and pages are picked there. Only apps that
+  print through the portal reach it (GTK's do with `GDK_DEBUG=portals`, as for the picker).
+  Memory: `memory` lines (`level`: `low`, `medium` or `critical`) go out as `low-memory-monitor`'s
+  `LowMemoryWarning` on the container's system bus (`memory.rs`), which `GMemoryMonitor` listens for.
   `android-app://<package>` is one of them (capability `open-android-app`): the host starts that
   package's launcher activity and nothing else.
   The host opens it with `ACTION_VIEW`. `ready` comes after the bus name is taken, so a host that has

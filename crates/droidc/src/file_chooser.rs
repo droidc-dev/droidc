@@ -595,6 +595,11 @@ pub fn serve(chooser: Arc<Chooser>) -> Result<zbus::blocking::Connection> {
         .map_err(ctx)?
         .serve_at(
             OBJECT_PATH,
+            crate::print::Portal::new(chooser.send.clone(), chooser.dir.clone()),
+        )
+        .map_err(ctx)?
+        .serve_at(
+            OBJECT_PATH,
             crate::screencast::Portal::new(chooser.send.clone()),
         )
         .map_err(ctx)?
@@ -610,8 +615,9 @@ pub fn serve(chooser: Arc<Chooser>) -> Result<zbus::blocking::Connection> {
 /// The `.portal` file that tells xdg-desktop-portal about the backend.
 pub fn portal_file() -> String {
     format!(
-        "[portal]\nDBusName={BUS_NAME}\nInterfaces={INTERFACE};{};{};\n",
+        "[portal]\nDBusName={BUS_NAME}\nInterfaces={INTERFACE};{};{};{};\n",
         crate::wallpaper::INTERFACE,
+        crate::print::INTERFACE,
         crate::screencast::INTERFACE
     )
 }
@@ -622,15 +628,18 @@ pub fn add_preference(conf: &str) -> Option<String> {
     chooser_preference(conf, false)
 }
 
-/// The preference for each interface droidc serves: the FileChooser, then the Wallpaper.
+/// The preference for each interface droidc serves: the FileChooser, then the Wallpaper and Print.
 fn chooser_preference(conf: &str, legacy: bool) -> Option<String> {
-    let first = key_preference(conf, INTERFACE, legacy);
-    let second = key_preference(
-        first.as_deref().unwrap_or(conf),
+    let mut changed = None;
+    for key in [
+        INTERFACE,
         crate::wallpaper::INTERFACE,
-        legacy,
-    );
-    second.or(first)
+        crate::print::INTERFACE,
+    ] {
+        let next = key_preference(changed.as_deref().unwrap_or(conf), key, legacy);
+        changed = next.or(changed);
+    }
+    changed
 }
 
 fn key_preference(conf: &str, key: &str, legacy: bool) -> Option<String> {
@@ -973,7 +982,8 @@ mod tests {
         assert_eq!(
             t,
             "[preferred]\norg.freedesktop.impl.portal.FileChooser=droidc;gnome;kde;gtk;\n\
-             org.freedesktop.impl.portal.Wallpaper=droidc;gnome;kde;gtk;\n"
+             org.freedesktop.impl.portal.Wallpaper=droidc;gnome;kde;gtk;\n\
+             org.freedesktop.impl.portal.Print=droidc;gnome;kde;gtk;\n"
         );
         assert!(add_preference(&t).is_none());
 
@@ -1067,7 +1077,8 @@ mod tests {
         assert_eq!(
             conf,
             "[preferred]\ndefault=gnome;gtk;\norg.freedesktop.impl.portal.FileChooser=droidc;\n\
-             org.freedesktop.impl.portal.Wallpaper=droidc;\n"
+             org.freedesktop.impl.portal.Wallpaper=droidc;\n\
+             org.freedesktop.impl.portal.Print=droidc;\n"
         );
         let unit = std::fs::read_to_string(runtime.join(LEGACY_DROPIN)).unwrap();
         assert_eq!(
@@ -1090,7 +1101,8 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.join("portals.conf")).unwrap(),
             "[preferred]\norg.freedesktop.impl.portal.FileChooser=droidc;\n\
-             org.freedesktop.impl.portal.Wallpaper=droidc;\n"
+             org.freedesktop.impl.portal.Wallpaper=droidc;\n\
+             org.freedesktop.impl.portal.Print=droidc;\n"
         );
         assert_eq!(
             std::fs::read_to_string(user.join("portals.conf")).unwrap(),
@@ -1106,7 +1118,8 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.join("portals.conf")).unwrap(),
             "[preferred]\norg.freedesktop.impl.portal.FileChooser=gtk;\n\
-             org.freedesktop.impl.portal.Wallpaper=droidc;\n"
+             org.freedesktop.impl.portal.Wallpaper=droidc;\n\
+             org.freedesktop.impl.portal.Print=droidc;\n"
         );
         assert!(std::fs::symlink_metadata(dir.join("gnome.portal")).is_err());
 
