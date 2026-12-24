@@ -868,28 +868,9 @@ the real controller.
   waits for udev to tell it about a new device won't see it; one that looks in `/dev/input` will.
 - The device is the whole machine's while it exists. Android sees it too, as another controller,
   so the host must tell its own devices apart (Selkie names them).
-- Not offered without root: nothing but root may open `/dev/uinput`. `version` lists `gamepad`.
+- Not offered without root: nothing but root may open `/dev/uinput`. There the host plays the device
+  itself (Selkie does it in proot, which answers for `/dev/input/eventN`). `version` lists `gamepad`.
 - Not yet tried on a device. The lines and the call numbers are tested; the calls are not.
-
-### Game controllers without root (`padshim`)
-
-Without root there is no kernel device to make. `/usr/lib/droidc/padshim.so` (`DROIDC_PADSHIM`,
-empty turns it off; `crates/padshim`) stands in for one inside each program: the host writes a
-placeholder file at `/dev/input/eventN` per controller (`selkie-pad 1 ID VENDOR PRODUCT TOKEN
-NAME`), and an `open` of it returns a socket to the host (`DROIDC_PAD_SOCKET`, abstract), on which
-the host writes `struct input_event`s. The shim answers evdev's `ioctl`s on that socket (name, ids,
-buttons, axes, ranges; the same layout as `droidc gamepad`), tells the host of rumble effects
-uploaded and erased as records on the socket (a play is the program's own `write`), and makes `stat`
-of a placeholder say it is a character device with its own number. The first record on the socket
-carries the placeholder's token, so the host knows which container is opening.
-
-- supervise preloads it only when `DROIDC_PAD_SOCKET` is set, and then sets
-  `SDL_JOYSTICK_DISABLE_UDEV=1`: nothing announces a placeholder, so SDL must look itself.
-- Not covered: `/dev/input/js*`, udev, a descriptor duplicated or passed to another process (answers
-  are kept by descriptor number), static and 32-bit programs, and anything that reads a controller
-  some way other than evdev (Steam Input's hidraw).
-- Tested by preloading it into a program that does what a game does, against a fake host. No game
-  and no SDL has been run against it.
 
 ### A headset for the guest's apps (`xrshim`)
 
@@ -941,6 +922,19 @@ a host played by the test (`tests/runtime.rs`); and once by hand with the stock 
 `hello_xr -g OpenGL` on Mesa's llvmpipe, which ran a session from start to stop and delivered
 stereo frames. Not checked: inside a guest under proot, on arm64, with EGL or Wayland contexts, or
 with any host on a real headset.
+
+### Buffers for a nested compositor (`bufshim`)
+
+`/usr/lib/droidc/bufshim.so` (`DROIDC_BUFSHIM`, empty turns it off; `crates/bufshim`) lets a
+compositor that runs inside the guest and presents to the host's Wayland compositor (gamescope with
+`--backend wayland`) start on software Vulkan. gamescope needs a Vulkan device that exports its
+images as dma-bufs; lavapipe makes those by wrapping a memfd with `/dev/udmabuf`, which an Android
+app does not have. Where the device is missing, the shim answers `UDMABUF_CREATE` with a duplicate
+of the memfd, and stands an already-readable eventfd in for a file `epoll` refuses (a compositor
+polls a buffer to learn that rendering has finished; here it has by the time the buffer is handed
+over). The host's compositor must take such a buffer through `zwp_linux_dmabuf_v1` by mapping it,
+which Selkie's does. A real `/dev/udmabuf` is left alone, and so is everything on a GPU driver.
+supervise preloads it the same way as ifshim.
 
 ### `--systemd=off|auto|on` (opt-in while it is proven)
 
