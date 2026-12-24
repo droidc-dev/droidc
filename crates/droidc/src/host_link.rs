@@ -794,6 +794,29 @@ fn system_bus() -> Result<zbus::blocking::Connection> {
         .map_err(|e| Error::internal(format!("system bus: {e}")))
 }
 
+/// Keeps Evolution Data Server's source for Android's calendar in step with whether the host gives
+/// one (see [`crate::calendar`]): now, and every half minute, since the person can allow or take
+/// back the calendar while the desktop runs.
+fn follow_calendar() {
+    let Some(config) = crate::calendar::config_home() else {
+        return;
+    };
+    let spawned = std::thread::Builder::new()
+        .name("calendar".into())
+        .spawn(move || loop {
+            if let Err(e) =
+                crate::calendar::sync(&config, std::path::Path::new(crate::calendar::FILE))
+            {
+                eprintln!("host-link: warn: calendar: {e}");
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        });
+    if let Err(e) = spawned {
+        eprintln!("host-link: warn: calendar: {e}");
+    }
+}
+
 /// Registers the FileChooser backend and, when that changed anything or `restart` is set (a new
 /// document store), restarts a running xdg-desktop-portal, which reads its configuration and asks for
 /// the document portal's mount point only when it starts.
@@ -1053,6 +1076,7 @@ pub fn run() -> Result<i32> {
             link.power_profiles = crate::power_profiles::Server::serve(conn.clone())
                 .map_err(|e| eprintln!("host-link: warn: power mode: {e}"))
                 .ok();
+            follow_calendar();
             // Location: GeoClue from the host's files, on a connection of its own.
             link.geoclue = system_bus()
                 .and_then(|c| crate::geoclue::Server::serve(c, crate::geoclue::FILES.into()))

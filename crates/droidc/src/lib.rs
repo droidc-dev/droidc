@@ -22,6 +22,7 @@ pub mod boot;
 pub mod bridge;
 pub mod broker;
 pub mod bwrap;
+pub mod calendar;
 pub mod camera_in;
 pub mod cgroups;
 pub mod data_dirs;

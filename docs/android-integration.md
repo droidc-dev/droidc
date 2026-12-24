@@ -121,6 +121,9 @@ the host already owns the process, so there is no peer to check and nothing to l
   chooser: `Start` sends `screen-share {on: true}` and waits a minute for the node of
   `droidc camera-in --screen` (`selkie-screen`); closing the session sends `{on: false}`. No
   `portals.conf` preference is written for it, so a desktop's own backend stays in charge.
+  The calendar needs no stand-in: while `/run/android/calendar/upcoming` holds a calendar,
+  `calendar.rs` keeps one read-only source for the image's own Evolution Data Server
+  (`~/.config/evolution/sources/droidc-android-calendar.source`) pointing at it.
   Location is `org.freedesktop.GeoClue2` on the system bus (`geoclue.rs`), read from the host's
   `/run/android/location` files every few seconds while a client is started; with no fix there
   (`unknown`) a client simply gets none. There is no agent: the person's answer is the host's.
