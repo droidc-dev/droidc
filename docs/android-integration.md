@@ -104,6 +104,9 @@ the host already owns the process, so there is no peer to check and nothing to l
 - Guest to host (stdout): `ready` with droidc's `version` and host-link `protocol`, first; then `open-uri` (`uri`) for each link
   the desktop opens. host-link serves `dev.droidc.HostLink1.OpenUri` on the session bus for
   `droidc open` to call, and only passes the schemes in `open::SCHEMES` (no `file:`, no `intent:`).
+  Bluetooth is a read-only `org.bluez` (`bluez.rs`): one adapter and the phone's paired devices from
+  `/run/android/bluetooth`, served only when those files are readable as host-link starts. Nothing
+  can be powered, found, paired or connected from the guest.
   Location is `org.freedesktop.GeoClue2` on the system bus (`geoclue.rs`), read from the host's
   `/run/android/location` files every few seconds while a client is started; with no fix there
   (`unknown`) a client simply gets none. There is no agent: the person's answer is the host's.

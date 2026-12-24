@@ -17,6 +17,7 @@ pub mod artifact;
 pub mod audio;
 pub mod audio_in;
 pub mod awake;
+pub mod bluez;
 pub mod boot;
 pub mod bridge;
 pub mod broker;

@@ -582,6 +582,8 @@ pub struct Link {
     pub power_profiles: Option<crate::power_profiles::Server>,
     /// Kept so the location stand-in keeps serving.
     pub geoclue: Option<crate::geoclue::Server>,
+    /// Kept so the Bluetooth stand-in keeps serving.
+    pub bluez: Option<crate::bluez::Server>,
     /// The NetworkManager stand-in, likewise.
     pub network: Option<crate::network::Server>,
     /// The system bus, for login1's lock and idle hints.
@@ -606,6 +608,7 @@ impl Link {
             upower: None,
             power_profiles: None,
             geoclue: None,
+            bluez: None,
             network: None,
             system: None,
             sensors: None,
@@ -1033,6 +1036,14 @@ pub fn run() -> Result<i32> {
                 .and_then(|c| crate::geoclue::Server::serve(c, crate::geoclue::FILES.into()))
                 .map_err(|e| eprintln!("host-link: warn: location: {e}"))
                 .ok();
+            // Bluetooth: what the phone is paired with, where the host says. Its own connection, for
+            // its object manager on /. Nothing to say (not allowed) is the usual case, so no warning.
+            if crate::bluez::read(std::path::Path::new(crate::bluez::FILES)).is_some() {
+                link.bluez = system_bus()
+                    .and_then(|c| crate::bluez::Server::serve(c, crate::bluez::FILES.into()))
+                    .map_err(|e| eprintln!("host-link: warn: bluetooth: {e}"))
+                    .ok();
+            }
             // Its own connection: its object manager on /org/freedesktop lists only its objects.
             link.network = system_bus()
                 .and_then(crate::network::Server::serve)
