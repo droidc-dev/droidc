@@ -117,6 +117,12 @@ the host already owns the process, so there is no peer to check and nothing to l
   A fingerprint is `net.reactivated.Fprint` (`fprint.rs`): `VerifyStart` sends the host
   `verify-user {id}`, and its `user-verified {id, ok}` answer becomes `VerifyStatus`. Nothing is
   enrolled or stored; an image uses it only if `pam_fprintd` is in its PAM stack.
+  Saved passwords are the Secret Service, `org.freedesktop.secrets`, on the session bus
+  (`secrets.rs`): one `login` collection, also the `default` alias, whose items the host keeps.
+  `secrets-open` asks for `secrets-index {index}` (labels and attributes, so searches find items
+  locked); running an unlock prompt sends `secrets-unlock {id}`, answered after Android's
+  confirmation by `secrets-unlocked {id, ok, data}`; every change sends `secrets-save {index, data}`
+  whole. `plain` sessions only, which libsecret falls back to; a keyring that owns the name stays.
   Sharing the screen is `org.freedesktop.impl.portal.ScreenCast` (`screencast.rs`), beside the file
   chooser: `Start` sends `screen-share {on: true}` and waits a minute for the node of
   `droidc camera-in --screen` (`selkie-screen`); closing the session sends `{on: false}`. No

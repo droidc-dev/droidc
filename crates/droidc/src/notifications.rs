@@ -56,6 +56,8 @@ pub const CAPABILITIES: &[&str] = &[
     "notify-closed-reason",
     // Not a notification field: `open-uri` also carries `android-app://<package>` links.
     "open-android-app",
+    // Nor this: saved passwords are kept by the host (see [`crate::secrets`]).
+    "secrets",
 ];
 /// Notify calls waiting for their reply (which carries the id). Replies come within milliseconds,
 /// so a short queue is plenty; the oldest is dropped if a reply never comes.

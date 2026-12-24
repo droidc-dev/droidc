@@ -134,6 +134,19 @@ pub enum HostMsg {
         id: String,
         ok: bool,
     },
+    /// What the host keeps of the saved passwords, without the secrets (see [`crate::secrets`]).
+    /// Nothing kept yet is no `index`.
+    SecretsIndex {
+        #[serde(default)]
+        index: Option<String>,
+    },
+    /// The answer to `secrets-unlock`: with `ok` the person confirmed, and `data` is what was kept.
+    SecretsUnlocked {
+        id: String,
+        ok: bool,
+        #[serde(default)]
+        data: Option<String>,
+    },
     /// Android's orientation, light and proximity readings, for the iio-sensor-proxy stand-in.
     Sensors(crate::sensors::Reading),
     /// A tap on a mirrored notification: a button by its id, or the notification itself.
@@ -199,6 +212,14 @@ pub enum GuestMsg {
     /// Something in the guest asks for a fingerprint: have the person confirm on Android and
     /// answer with `user-verified` (see [`crate::fprint`]).
     VerifyUser { id: String },
+    /// The Secret Service stand-in is up: send `secrets-index` (see [`crate::secrets`]).
+    SecretsOpen,
+    /// A Linux app asks for the saved passwords: have the person confirm on Android and answer
+    /// with `secrets-unlocked`.
+    SecretsUnlock { id: String },
+    /// The saved passwords changed: keep these in place of the last ones, `index` to hand back
+    /// freely and `data` only after the person confirms.
+    SecretsSave { index: String, data: String },
     /// Show a guest notification, or update the one with the same key.
     Notify(Box<crate::notifications::Notification>),
     /// Take a guest notification down.
@@ -599,6 +620,8 @@ pub struct Link {
     pub modem: Option<crate::modem::Server>,
     /// Kept so the fingerprint stand-in keeps serving, and to hand it the host's answers.
     pub fprint: Option<crate::fprint::Server>,
+    /// The Secret Service stand-in, to hand it the host's index and answers.
+    pub secrets: Option<crate::secrets::Server>,
     /// The NetworkManager stand-in, likewise.
     pub network: Option<crate::network::Server>,
     /// The system bus, for login1's lock and idle hints.
@@ -626,6 +649,7 @@ impl Link {
             bluez: None,
             modem: None,
             fprint: None,
+            secrets: None,
             network: None,
             system: None,
             sensors: None,
@@ -735,6 +759,20 @@ impl Link {
             Ok(HostMsg::UserVerified { id, ok }) => {
                 if !self.fprint.as_ref().is_some_and(|f| f.answer(&id, ok)) {
                     eprintln!("host-link: warn: a verification answer ({id}) nobody waits on");
+                }
+            }
+            Ok(HostMsg::SecretsIndex { index }) => {
+                if let Some(s) = &self.secrets {
+                    s.set_index(index.as_deref());
+                }
+            }
+            Ok(HostMsg::SecretsUnlocked { id, ok, data }) => {
+                if !self
+                    .secrets
+                    .as_ref()
+                    .is_some_and(|s| s.unlocked(&id, ok, data.as_deref()))
+                {
+                    eprintln!("host-link: warn: a saved-passwords answer ({id}) nobody waits on");
                 }
             }
             Ok(HostMsg::Storage(st)) => self.storage(&st),
@@ -1190,11 +1228,33 @@ pub fn run() -> Result<i32> {
         }
     };
 
+    // Saved passwords: kept by the host, on a session-bus connection of their own. A keyring that
+    // has the name keeps it.
+    link.secrets = zbus::blocking::Connection::session()
+        .map_err(|e| Error::internal(format!("session bus: {e}")))
+        .and_then(|c| {
+            let send = send.clone();
+            let host: crate::secrets::Host = Arc::new(move |ask| {
+                send(&match ask {
+                    crate::secrets::Ask::Unlock { id } => GuestMsg::SecretsUnlock { id },
+                    crate::secrets::Ask::Save { index, data } => {
+                        GuestMsg::SecretsSave { index, data }
+                    }
+                })
+            });
+            crate::secrets::Server::serve(c, host)
+        })
+        .map_err(|e| eprintln!("host-link: warn: saved passwords: {e}"))
+        .ok();
+
     send(&GuestMsg::Ready {
         version: crate::VERSION,
         protocol: crate::HOST_LINK_PROTOCOL,
         capabilities: crate::notifications::CAPABILITIES,
     })?;
+    if link.secrets.is_some() {
+        send(&GuestMsg::SecretsOpen)?;
+    }
     // Notifications: a bus monitor whose lines share stdout with ours, after `ready`.
     link.notifications = Some(crate::notifications::start(out.clone()));
     // Keep-awake: follows gnome-session's idle inhibitors, on the same connection. After `ready`, so
