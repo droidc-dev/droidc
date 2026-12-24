@@ -70,6 +70,7 @@ pub mod record;
 pub mod registry;
 pub mod screencast;
 pub mod seal;
+pub mod secret_dh;
 pub mod secrets;
 mod self_exec;
 pub mod sensors;

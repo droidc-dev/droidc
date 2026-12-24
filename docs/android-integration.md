@@ -122,7 +122,8 @@ the host already owns the process, so there is no peer to check and nothing to l
   `secrets-open` asks for `secrets-index {index}` (labels and attributes, so searches find items
   locked); running an unlock prompt sends `secrets-unlock {id}`, answered after Android's
   confirmation by `secrets-unlocked {id, ok, data}`; every change sends `secrets-save {index, data}`
-  whole. `plain` sessions only, which libsecret falls back to; a keyring that owns the name stays.
+  whole. Sessions are `plain` or `dh-ietf1024-sha256-aes128-cbc-pkcs7` (`secret_dh.rs`), which some
+  clients insist on; a keyring that owns the name stays.
   Sharing the screen is `org.freedesktop.impl.portal.ScreenCast` (`screencast.rs`), beside the file
   chooser: `Start` sends `screen-share {on: true}` and waits a minute for the node of
   `droidc camera-in --screen` (`selkie-screen`); closing the session sends `{on: false}`. No

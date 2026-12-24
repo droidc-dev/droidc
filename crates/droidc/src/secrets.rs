@@ -16,9 +16,9 @@
 //!   encrypts and keeps. `Lock` forgets the secrets here again.
 //!
 //! Once unlocked, every program on the session bus can read every item, as with any desktop
-//! keyring. Secrets cross the bus in the `plain` session algorithm only: the bus is the person's
-//! own, and a client that insists on the encrypted one (`dh-ietf1024-sha256-aes128-cbc-pkcs7`) is
-//! told it isn't supported, which libsecret answers by using `plain`. There is the one collection:
+//! keyring. Secrets cross the bus in the `plain` session algorithm or, for the clients that speak
+//! nothing else, the encrypted one (`dh-ietf1024-sha256-aes128-cbc-pkcs7`, [`crate::secret_dh`]);
+//! the bus is the person's own either way. There is the one collection:
 //! creating another gives it back, and it can't be deleted. A keyring that already owns the name
 //! is left in charge.
 
@@ -35,8 +35,11 @@ pub const NAME: &str = "org.freedesktop.secrets";
 pub const PATH: &str = "/org/freedesktop/secrets";
 pub const COLLECTION: &str = "/org/freedesktop/secrets/collection/login";
 pub const ALIAS: &str = "/org/freedesktop/secrets/aliases/default";
-/// The one session: `plain` keeps nothing per client.
+/// The one `plain` session: it keeps nothing per client.
 pub const SESSION: &str = "/org/freedesktop/secrets/session/plain";
+const SESSIONS: &str = "/org/freedesktop/secrets/session";
+/// Encrypted sessions kept at once: opening another forgets the oldest.
+const MAX_SESSIONS: usize = 64;
 const PROMPT: &str = "/org/freedesktop/secrets/prompt";
 /// How long the host has to answer an unlock.
 pub const TIMEOUT: Duration = Duration::from_secs(120);
@@ -140,6 +143,44 @@ struct State {
     /// The unlock the host was asked for, and the prompts that wait on it.
     asked: Option<String>,
     waiting: Vec<String>,
+    /// Encrypted sessions, by path: the key each agreed on. Oldest first.
+    sessions: Vec<(String, [u8; 16])>,
+}
+
+/// What a secret on the wire holds, by the session it names.
+fn opened(s: &State, secret: &Secret) -> std::result::Result<Vec<u8>, SecretError> {
+    if secret.0.as_str() == SESSION {
+        return Ok(secret.2.clone());
+    }
+    let key = s
+        .sessions
+        .iter()
+        .find(|(p, _)| p == secret.0.as_str())
+        .map(|(_, k)| k)
+        .ok_or_else(|| SecretError::NoSession("no such session".into()))?;
+    crate::secret_dh::open(key, &secret.1, &secret.2).ok_or_else(|| {
+        SecretError::ZBus(zbus::Error::from(zbus::fdo::Error::InvalidArgs(
+            "the secret isn't encrypted for this session".into(),
+        )))
+    })
+}
+
+/// `item`'s secret for `session`, encrypted if the session is.
+fn sealed(s: &State, session: &str, item: &Item) -> std::result::Result<Secret, SecretError> {
+    let (_, _, value, content_type) =
+        wire(item).ok_or_else(|| SecretError::NoSuchObject("the item is gone".into()))?;
+    if session == SESSION {
+        return Ok((path(SESSION), Vec::new(), value, content_type));
+    }
+    let key = s
+        .sessions
+        .iter()
+        .find(|(p, _)| p == session)
+        .map(|(_, k)| k)
+        .ok_or_else(|| SecretError::NoSession("no such session".into()))?;
+    let (iv, data) = crate::secret_dh::seal(key, &value)
+        .map_err(|e| SecretError::ZBus(zbus::Error::Failure(e.to_string())))?;
+    Ok((path(session), iv, data, content_type))
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -359,20 +400,45 @@ struct Service {
 
 #[zbus::interface(name = "org.freedesktop.Secret.Service")]
 impl Service {
-    fn open_session(
+    async fn open_session(
         &self,
         algorithm: &str,
-        _input: Value<'_>,
+        input: Value<'_>,
+        #[zbus(object_server)] server: &zbus::ObjectServer,
     ) -> zbus::fdo::Result<(OwnedValue, OwnedObjectPath)> {
-        if algorithm != "plain" {
-            return Err(zbus::fdo::Error::NotSupported(
-                "only the plain algorithm".into(),
-            ));
+        let failed = |e: zbus::zvariant::Error| zbus::fdo::Error::Failed(e.to_string());
+        if algorithm == "plain" {
+            let output = Value::from("").try_to_owned().map_err(failed)?;
+            return Ok((output, path(SESSION)));
         }
-        let output = Value::from("")
-            .try_to_owned()
-            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
-        Ok((output, path(SESSION)))
+        if algorithm != crate::secret_dh::ALGORITHM {
+            return Err(zbus::fdo::Error::NotSupported(format!(
+                "plain and {} only",
+                crate::secret_dh::ALGORITHM
+            )));
+        }
+        let theirs = Vec::<u8>::try_from(input)
+            .map_err(|_| zbus::fdo::Error::InvalidArgs("a public key, as bytes".into()))?;
+        let (ours, key) = crate::secret_dh::exchange(&theirs)
+            .map_err(|e| zbus::fdo::Error::InvalidArgs(e.to_string()))?;
+        let (session, dropped) = {
+            let mut s = lock(&self.state);
+            s.next_object += 1;
+            let session = format!("{SESSIONS}/s{}", s.next_object);
+            s.sessions.push((session.clone(), key));
+            let dropped = (s.sessions.len() > MAX_SESSIONS).then(|| s.sessions.remove(0).0);
+            (session, dropped)
+        };
+        if let Some(old) = dropped {
+            let _ = server.remove::<Session, _>(old.as_str()).await;
+        }
+        let object = Session {
+            state: Some(self.state.clone()),
+            path: session.clone(),
+        };
+        let _ = server.at(session.as_str(), object).await;
+        let output = Value::from(ours.to_vec()).try_to_owned().map_err(failed)?;
+        Ok((output, path(&session)))
     }
 
     /// There is the one collection, which every request for one gets.
@@ -471,10 +537,10 @@ impl Service {
         items: Vec<OwnedObjectPath>,
         session: OwnedObjectPath,
     ) -> std::result::Result<HashMap<OwnedObjectPath, Secret>, SecretError> {
-        if session.as_str() != SESSION {
+        let s = lock(&self.state);
+        if session.as_str() != SESSION && !s.sessions.iter().any(|(p, _)| p == session.as_str()) {
             return Err(SecretError::NoSession("no such session".into()));
         }
-        let s = lock(&self.state);
         if s.locked {
             return is_locked();
         }
@@ -482,8 +548,8 @@ impl Service {
             .into_iter()
             .filter_map(|p| {
                 let id = item_id(p.as_str())?;
-                let secret = wire(s.items.iter().find(|i| i.id == id)?)?;
-                Some((p, secret))
+                let item = s.items.iter().find(|i| i.id == id)?;
+                Some((p, sealed(&s, session.as_str(), item).ok()?))
             })
             .collect())
     }
@@ -508,12 +574,24 @@ impl Service {
     }
 }
 
-struct Session;
+/// The `plain` session, which is everyone's and has no state, or an encrypted one.
+struct Session {
+    state: Option<Shared>,
+    path: String,
+}
 
 #[zbus::interface(name = "org.freedesktop.Secret.Session")]
 impl Session {
-    /// The one session is everyone's: closing it changes nothing.
-    fn close(&self) {}
+    /// Forgets an encrypted session's key. Closing the plain one changes nothing.
+    async fn close(&self, #[zbus(object_server)] server: &zbus::ObjectServer) {
+        let Some(state) = &self.state else { return };
+        lock(state).sessions.retain(|(p, _)| p != &self.path);
+        let (server, path) = (server.clone(), self.path.clone());
+        // Not from inside its own call.
+        std::thread::spawn(move || {
+            let _ = zbus::block_on(server.remove::<Session, _>(path.as_str()));
+        });
+    }
 }
 
 struct Prompt {
@@ -613,9 +691,8 @@ impl Collection {
         replace: bool,
         #[zbus(connection)] conn: &zbus::Connection,
     ) -> std::result::Result<(OwnedObjectPath, OwnedObjectPath), SecretError> {
-        if secret.0.as_str() != SESSION {
-            return Err(SecretError::NoSession("no such session".into()));
-        }
+        let value = opened(&lock(&self.state), &secret)?;
+        let secret: Secret = (secret.0, Vec::new(), value, secret.3);
         let text = |key: &str| -> String {
             properties
                 .get(key)
@@ -815,19 +892,21 @@ impl ItemObject {
         Ok(no_prompt())
     }
 
-    fn get_secret(&self, session: OwnedObjectPath) -> std::result::Result<Secret, SecretError> {
-        if session.as_str() != SESSION {
+    /// One value, the secret's struct: a tuple returned bare would be four.
+    fn get_secret(&self, session: OwnedObjectPath) -> std::result::Result<(Secret,), SecretError> {
+        let s = lock(&self.state);
+        if session.as_str() != SESSION && !s.sessions.iter().any(|(p, _)| p == session.as_str()) {
             return Err(SecretError::NoSession("no such session".into()));
         }
-        let s = lock(&self.state);
         if s.locked {
             return is_locked();
         }
-        s.items
+        let item = s
+            .items
             .iter()
             .find(|i| i.id == self.id)
-            .and_then(wire)
-            .ok_or_else(|| SecretError::NoSuchObject("the item is gone".into()))
+            .ok_or_else(|| SecretError::NoSuchObject("the item is gone".into()))?;
+        sealed(&s, session.as_str(), item).map(|secret| (secret,))
     }
 
     async fn set_secret(
@@ -835,9 +914,8 @@ impl ItemObject {
         secret: Secret,
         #[zbus(connection)] conn: &zbus::Connection,
     ) -> std::result::Result<(), SecretError> {
-        if secret.0.as_str() != SESSION {
-            return Err(SecretError::NoSession("no such session".into()));
-        }
+        let value = opened(&lock(&self.state), &secret)?;
+        let secret: Secret = (secret.0, Vec::new(), value, secret.3);
         if secret.2.len() > MAX_SECRET || secret.3.len() > MAX_TEXT {
             return too_much("the secret is too large");
         }
@@ -918,6 +996,7 @@ impl Server {
             locked: true,
             next_item: 1,
             next_object: 0,
+            sessions: Vec::new(),
             prompts: Vec::new(),
             asked: None,
             waiting: Vec::new(),
@@ -932,7 +1011,14 @@ impl Server {
                 },
             )
             .map_err(ctx)?;
-            os.at(SESSION, Session).map_err(ctx)?;
+            os.at(
+                SESSION,
+                Session {
+                    state: None,
+                    path: SESSION.into(),
+                },
+            )
+            .map_err(ctx)?;
             for p in [COLLECTION, ALIAS] {
                 os.at(
                     p,
@@ -1098,18 +1184,20 @@ mod tests {
         assert!(open.is_empty());
         assert_eq!(locked, [item_path(3)]);
 
-        // The encrypted algorithm isn't offered; plain is, with the one session.
-        let dh = app.call_method(
-            Some(NAME),
-            PATH,
-            Some(SERVICE),
-            "OpenSession",
-            &(
-                "dh-ietf1024-sha256-aes128-cbc-pkcs7",
-                Value::from(vec![1u8]),
-            ),
-        );
-        assert!(format!("{dh:?}").contains("NotSupported"), "{dh:?}");
+        // An algorithm nobody has, and a public key that is no key, are refused.
+        let open = |algorithm: &str, input: Value<'_>| {
+            app.call_method(
+                Some(NAME),
+                PATH,
+                Some(SERVICE),
+                "OpenSession",
+                &(algorithm, input),
+            )
+        };
+        let other = open("dh-ietf2048", Value::from(vec![2u8]));
+        assert!(format!("{other:?}").contains("NotSupported"), "{other:?}");
+        let weak = open(crate::secret_dh::ALGORITHM, Value::from(vec![1u8]));
+        assert!(format!("{weak:?}").contains("InvalidArgs"), "{weak:?}");
         let (_, session): (OwnedValue, OwnedObjectPath) = app
             .call_method(
                 Some(NAME),
@@ -1345,5 +1433,105 @@ mod tests {
             .unwrap()
             .iter()
             .any(|a| matches!(a, Ask::Save { .. })));
+    }
+
+    /// Python's SecretStorage speaks only the encrypted transport. Runs where it is installed
+    /// (`DROIDC_TEST_PYTHONPATH` may say where); skipped elsewhere.
+    #[test]
+    fn a_client_that_only_encrypts_reads_and_saves() {
+        let python = |code: &str, addr: Option<&str>| {
+            let mut c = std::process::Command::new("python3");
+            c.args(["-c", code]);
+            if let Ok(p) = std::env::var("DROIDC_TEST_PYTHONPATH") {
+                c.env("PYTHONPATH", p);
+            }
+            if let Some(a) = addr {
+                c.env("DBUS_SESSION_BUS_ADDRESS", a);
+            }
+            c.output()
+        };
+        if !python("import secretstorage", None).is_ok_and(|o| o.status.success()) {
+            eprintln!("skipped: no python3 with secretstorage");
+            return;
+        }
+        let Some(daemon) = crate::test_support::BusGuard::session() else {
+            eprintln!("skipped: no dbus-daemon");
+            return;
+        };
+        let addr = daemon.address.trim().to_string();
+        let conn = zbus::blocking::connection::Builder::address(addr.as_str())
+            .unwrap()
+            .build()
+            .unwrap();
+        let (asks, asked) = std::sync::mpsc::channel::<Ask>();
+        let asks = Mutex::new(asks);
+        let host: Host = Arc::new(move |ask| {
+            let _ = asks.lock().unwrap().send(ask);
+            Ok(())
+        });
+        let kept = Store {
+            items: vec![item(3, "ada", Some("hunter2"))],
+        };
+        let server = Arc::new(Server::serve(conn, host).unwrap());
+        server.set_index(Some(&kept.index()));
+        // The host: says yes to the unlock, and keeps what is saved.
+        let saved = Arc::new(Mutex::new(None::<String>));
+        {
+            let (server, saved, data) = (server.clone(), saved.clone(), kept.data());
+            std::thread::spawn(move || {
+                for ask in asked {
+                    match ask {
+                        Ask::Unlock { id } => {
+                            server.unlocked(&id, true, Some(&data));
+                        }
+                        Ask::Save { data, .. } => *saved.lock().unwrap() = Some(data),
+                    }
+                }
+            });
+        }
+        let out = python(
+            r#"
+import secretstorage
+bus = secretstorage.dbus_init()
+col = secretstorage.get_default_collection(bus)
+assert col.is_locked()
+assert not col.unlock()
+item = next(col.search_items({"user": "ada"}))
+print(item.get_secret().decode())
+new = col.create_item("grace at example", {"user": "grace"}, b"s3cret \xc3\xa9 longer than one block")
+print(new.get_secret().decode())
+item.set_secret(b"changed")
+print(item.get_secret().decode())
+"#,
+            Some(&addr),
+        )
+        .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "hunter2\ns3cret \u{e9} longer than one block\nchanged\n"
+        );
+        // What reached the host is the secrets themselves, not their encrypted form.
+        let data = saved
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the changes were saved");
+        let store = Store::parse(&data).unwrap();
+        let secret = |user: &str| {
+            let i = store
+                .items
+                .iter()
+                .find(|i| i.attributes.get("user").map(String::as_str) == Some(user))
+                .unwrap();
+            base64::engine::general_purpose::STANDARD
+                .decode(i.secret.as_deref().unwrap())
+                .unwrap()
+        };
+        assert_eq!(secret("ada"), b"changed");
+        assert_eq!(
+            secret("grace"),
+            "s3cret \u{e9} longer than one block".as_bytes()
+        );
     }
 }
