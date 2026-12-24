@@ -117,6 +117,10 @@ the host already owns the process, so there is no peer to check and nothing to l
   A fingerprint is `net.reactivated.Fprint` (`fprint.rs`): `VerifyStart` sends the host
   `verify-user {id}`, and its `user-verified {id, ok}` answer becomes `VerifyStatus`. Nothing is
   enrolled or stored; an image uses it only if `pam_fprintd` is in its PAM stack.
+  Sharing the screen is `org.freedesktop.impl.portal.ScreenCast` (`screencast.rs`), beside the file
+  chooser: `Start` sends `screen-share {on: true}` and waits a minute for the node of
+  `droidc camera-in --screen` (`selkie-screen`); closing the session sends `{on: false}`. No
+  `portals.conf` preference is written for it, so a desktop's own backend stays in charge.
   Location is `org.freedesktop.GeoClue2` on the system bus (`geoclue.rs`), read from the host's
   `/run/android/location` files every few seconds while a client is started; with no fix there
   (`unknown`) a client simply gets none. There is no agent: the person's answer is the host's.

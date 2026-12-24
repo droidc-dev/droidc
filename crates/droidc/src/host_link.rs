@@ -193,6 +193,9 @@ pub enum GuestMsg {
     OpenUri { uri: String },
     /// Keep the screen on (a desktop app holds an idle inhibitor), or let it sleep again.
     KeepAwake { on: bool },
+    /// A Linux app asked to share the screen (see [`crate::screencast`]): ask the person and run
+    /// `droidc camera-in --screen`, or stop sharing.
+    ScreenShare { on: bool },
     /// Something in the guest asks for a fingerprint: have the person confirm on Android and
     /// answer with `user-verified` (see [`crate::fprint`]).
     VerifyUser { id: String },

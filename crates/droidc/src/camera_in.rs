@@ -30,6 +30,9 @@ use std::time::Duration;
 pub struct Opts {
     /// `node.name` of the camera.
     pub node: String,
+    /// The frames are the Android screen, for the ScreenCast portal (see [`crate::screencast`]):
+    /// the node says so, and is not offered to programs looking for a camera.
+    pub screen: bool,
     pub width: u32,
     pub height: u32,
     /// Frames a second the host sends while the camera is on.
@@ -42,6 +45,7 @@ impl Default for Opts {
     fn default() -> Self {
         Opts {
             node: "selkie-camera".into(),
+            screen: false,
             width: 640,
             height: 480,
             fps: 15,
@@ -92,8 +96,10 @@ pub fn pipeline_argv(o: &Opts) -> Vec<String> {
         "sync=false".into(),
         format!("client-name={}", o.node),
         format!(
-            "stream-properties=props,media.class=Video/Source,media.role=Camera,node.name={},node.description=Android-camera",
-            o.node
+            "stream-properties=props,media.class=Video/Source,media.role={},node.name={},node.description={}",
+            if o.screen { "Screen" } else { "Camera" },
+            o.node,
+            if o.screen { "Android-screen" } else { "Android-camera" },
         ),
     ]
 }

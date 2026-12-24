@@ -240,6 +240,10 @@ enum Cmd {
         /// `node.name` of the camera
         #[arg(long, default_value = "selkie-camera")]
         node: String,
+        /// The frames are the Android screen: the node is named for the ScreenCast portal unless
+        /// --node says otherwise, and is not offered as a camera
+        #[arg(long)]
+        screen: bool,
         #[arg(long, default_value_t = 640)]
         width: u32,
         #[arg(long, default_value_t = 480)]
@@ -861,6 +865,7 @@ fn main() {
     }
     if let Cmd::CameraIn {
         node,
+        screen,
         width,
         height,
         fps,
@@ -868,7 +873,12 @@ fn main() {
     } = &cli.cmd
     {
         let opts = droidc::camera_in::Opts {
-            node: node.clone(),
+            node: if *screen && node == "selkie-camera" {
+                droidc::screencast::NODE.into()
+            } else {
+                node.clone()
+            },
+            screen: *screen,
             width: *width,
             height: *height,
             fps: *fps,

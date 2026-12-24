@@ -593,6 +593,11 @@ pub fn serve(chooser: Arc<Chooser>) -> Result<zbus::blocking::Connection> {
             },
         )
         .map_err(ctx)?
+        .serve_at(
+            OBJECT_PATH,
+            crate::screencast::Portal::new(chooser.send.clone()),
+        )
+        .map_err(ctx)?
         .serve_at(OBJECT_PATH, Portal { chooser })
         .map_err(ctx)?
         .build()
@@ -605,8 +610,9 @@ pub fn serve(chooser: Arc<Chooser>) -> Result<zbus::blocking::Connection> {
 /// The `.portal` file that tells xdg-desktop-portal about the backend.
 pub fn portal_file() -> String {
     format!(
-        "[portal]\nDBusName={BUS_NAME}\nInterfaces={INTERFACE};{};\n",
-        crate::wallpaper::INTERFACE
+        "[portal]\nDBusName={BUS_NAME}\nInterfaces={INTERFACE};{};{};\n",
+        crate::wallpaper::INTERFACE,
+        crate::screencast::INTERFACE
     )
 }
 
