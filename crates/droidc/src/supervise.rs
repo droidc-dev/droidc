@@ -326,6 +326,11 @@ pub(crate) const DEFAULT_IFSHIM: &str = "/usr/lib/droidc/ifshim.so";
 /// `/dev/bus/usb` node the host wrote gets the usbfs fd Android granted (docs/design/usb.md).
 const DEFAULT_USBSHIM: &str = "/usr/lib/droidc/usbshim.so";
 
+/// The udmabuf shim (`crates/bufshim`, DROIDC_BUFSHIM; empty turns it off): where there is no
+/// `/dev/udmabuf`, software Vulkan's images are handed out as the memfds they are, so a nested
+/// compositor (gamescope) starts without a GPU.
+const DEFAULT_BUFSHIM: &str = "/usr/lib/droidc/bufshim.so";
+
 /// `shim` in front of an existing `LD_PRELOAD` list, once.
 fn prepend_preload(shim: &std::path::Path, existing: Option<&str>) -> String {
     let shim = shim.display().to_string();
@@ -378,7 +383,7 @@ pub(crate) fn runs_on_glibc(exe: &std::path::Path) -> bool {
         .is_some_and(|n| n.starts_with("ld-linux"))
 }
 
-/// Puts the guest shims (network interfaces, USB) in front of everything this supervisor starts
+/// Puts the guest shims (network interfaces, USB, udmabuf) in front of everything this supervisor starts
 /// (the shell, the buses, the session), when they are installed and the guest is glibc. Done in our
 /// own environment rather than proot's: proot itself is a bionic binary.
 fn preload_shims() {
@@ -387,6 +392,7 @@ fn preload_shims() {
     }
     let mut usb = false;
     for (var, default) in [
+        ("DROIDC_BUFSHIM", DEFAULT_BUFSHIM),
         ("DROIDC_USBSHIM", DEFAULT_USBSHIM),
         ("DROIDC_IFSHIM", DEFAULT_IFSHIM),
     ] {
