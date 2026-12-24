@@ -229,6 +229,23 @@ enum Cmd {
         #[arg(long, default_value_t = 60)]
         timeout: u64,
     },
+    /// (inside the guest) give the guest a camera: a PipeWire video source fed with raw I420 frames
+    /// from stdin; `wanted 1` / `wanted 0` on stdout as programs connect to it and leave
+    #[command(name = "camera-in")]
+    CameraIn {
+        /// `node.name` of the camera
+        #[arg(long, default_value = "selkie-camera")]
+        node: String,
+        #[arg(long, default_value_t = 640)]
+        width: u32,
+        #[arg(long, default_value_t = 480)]
+        height: u32,
+        #[arg(long, default_value_t = 15)]
+        fps: u32,
+        /// Seconds to wait for the guest's PipeWire
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+    },
     /// (inside the guest) the guest's MPRIS media players as JSON lines on stdout, one each time
     /// they change; commands such as `play-pause <player>` on stdin
     Media {
@@ -634,6 +651,7 @@ fn run(cli: &Cli, em: &Emitter) -> Result<(&'static str, Value)> {
         | Cmd::Bridge { .. }
         | Cmd::AudioOut { .. }
         | Cmd::AudioIn { .. }
+        | Cmd::CameraIn { .. }
         | Cmd::Media { .. }
         | Cmd::Login1
         | Cmd::HostLink
@@ -832,6 +850,29 @@ fn main() {
             Ok(code) => std::process::exit(code),
             Err(e) => {
                 eprintln!("droidc audio-in: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Cmd::CameraIn {
+        node,
+        width,
+        height,
+        fps,
+        timeout,
+    } = &cli.cmd
+    {
+        let opts = droidc::camera_in::Opts {
+            node: node.clone(),
+            width: *width,
+            height: *height,
+            fps: *fps,
+            timeout: std::time::Duration::from_secs(*timeout),
+        };
+        match droidc::camera_in::run(&opts) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                eprintln!("droidc camera-in: {e}");
                 std::process::exit(1);
             }
         }

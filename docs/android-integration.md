@@ -82,6 +82,15 @@ by default). The host starts it only after the person allowed the microphone and
 stdin, which removes the source again. Nothing reaches the guest that the host did not write there.
 Not yet run against a real guest.
 
+## The camera
+
+`droidc camera-in` gives the guest one PipeWire video source (`selkie-camera`) through the image's
+`gst-launch-1.0` and `pipewiresink mode=provide`, fed with the raw I420 frames the host writes to its
+stdin (640x480 at 15 fps by default). It prints `wanted 1` when a program connects to the camera and
+`wanted 0` when the last one leaves; the host turns the real camera on only in between, after the
+person allowed it, and until then the node shows black. Closing stdin removes the node. Needs
+GStreamer's PipeWire plugin in the image. Not yet run against a real guest.
+
 ## The host link
 
 `droidc host-link` is the one channel for everything above that is neither sound (`audio-out`) nor

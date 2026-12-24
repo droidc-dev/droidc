@@ -21,6 +21,7 @@ pub mod boot;
 pub mod bridge;
 pub mod broker;
 pub mod bwrap;
+pub mod camera_in;
 pub mod cgroups;
 pub mod data_dirs;
 pub mod dbus_properties;
