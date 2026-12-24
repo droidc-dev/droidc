@@ -272,10 +272,11 @@ syscall rejection, or a seccomp-killed child returns `false`; `true` does not gu
 containers work under proot or that other required kernel features exist.
 
 `version` data: `{"version":"0.1.0 (9cf69ff)", "git_rev":"9cf69ff"|null,
-"host_link_protocol":1, "features":["enter-seal"]}`. The protocol is bumped on breaking changes to
+"host_link_protocol":1, "features":["enter-seal","enter-join"]}`. The protocol is bumped on breaking changes to
 CLI output or NDJSON events that Selkie parses. `features` names what this engine can do that an
 older one with the same protocol could not, so Selkie asks for it only where it exists:
-`enter-seal` is [`enter --seal`](#enter---seal). An engine without the list has none. Plain
+`enter-seal` is [`enter --seal`](#enter---seal) and `seal-check`, `enter-join` is
+[`enter --join`](#enter---join). An engine without the list has none. Plain
 `version` prints the same data as a JSON object.
 
 `artifact pull` result data is the selected manifest's annotations as a JSON object mapping names
@@ -422,6 +423,20 @@ parent directory's owner, so the app-uid `gc` can still delete the deployment; a
 followed inside the rootfs and its target created. A failing `optional` mount is a warning.
 
 `DROIDC_ENTER_NO_NS=pid,ipc,...` skips those namespaces as if the kernel lacked them (testing).
+
+### `enter --join`
+
+Each `enter` makes a container of its own: its own `/run`, `/tmp` and processes. A session is
+several commands that must share them (the session bus and its services, the link to Android, each
+terminal), so all but the first are run with `droidc enter --join PID -- cmd...`, where PID is the
+first `enter`'s process id. It finds that `enter`'s init among its children, reads the plan from
+its command line, and refuses unless the plan's rootfs is this container's current one (a process
+id can be reused). It then joins each of the init's namespaces that isn't its own already (the
+user namespace first, as its root, when the container is sealed), `chroot`s to the rootfs when the
+container is not sealed (a sealed one's mount namespace has it as its root), and runs the command
+with the plan's environment plus any `--env`. The command is killed when the joining process is,
+and with the init where there is a pid namespace. `--bind`, `--hostname` and `--seal` belong to
+the first `enter` and are refused here.
 
 ### `enter --seal`
 

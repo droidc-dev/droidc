@@ -2221,6 +2221,78 @@ mod tests {
             "made\n"
         );
 
+        // A second command joins a running container: the same ids and the same `/run`.
+        for seal in [&["--seal"][..], &[]] {
+            use std::io::{BufRead, Write};
+            let mut keeper = std::process::Command::new(&droidc)
+                .arg("--root")
+                .arg(&root.path)
+                .arg("enter")
+                .args(seal)
+                .args([
+                    "--",
+                    "/opt/t/ld.so",
+                    "--library-path",
+                    "/opt/t",
+                    "/opt/t/sh",
+                    "-c",
+                ])
+                .arg(format!(
+                    "echo ready; read go; echo kept $({tool}cat /run/joined)"
+                ))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut lines = std::io::BufReader::new(keeper.stdout.take().unwrap()).lines();
+            assert_eq!(lines.next().unwrap().unwrap(), "ready");
+            let joined = std::process::Command::new(&droidc)
+                .arg("--root")
+                .arg(&root.path)
+                .args([
+                    "enter",
+                    "--join",
+                    &keeper.id().to_string(),
+                    "--env",
+                    "EXTRA=1",
+                    "--",
+                ])
+                .args([
+                    "/opt/t/ld.so",
+                    "--library-path",
+                    "/opt/t",
+                    "/opt/t/sh",
+                    "-c",
+                ])
+                .arg("read a b c < /proc/self/uid_map; echo $b-$EXTRA-$HOME > /run/joined; exit 7")
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&joined.stderr).into_owned();
+            assert_eq!(joined.status.code(), Some(7), "{seal:?}: {err}");
+            keeper.stdin.take().unwrap().write_all(b"go\n").unwrap();
+            let kept = lines.next().unwrap().unwrap();
+            let ids = if seal.is_empty() { 0 } else { base };
+            assert!(
+                kept.starts_with(&format!("kept {ids}-1-/")),
+                "{seal:?}: {kept}"
+            );
+            assert!(keeper.wait().unwrap().success());
+            // Another container's process is refused, and so is one that is nothing of ours.
+            let wrong = std::process::Command::new(&droidc)
+                .arg("--root")
+                .arg(&root.path)
+                .args([
+                    "enter",
+                    "--join",
+                    &std::process::id().to_string(),
+                    "--",
+                    "/bin/true",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(wrong.status.code(), Some(127));
+        }
+
         // Another container: other ids, so neither's root is anything to the other.
         let other = Root::with_container(&root.path, "dev").unwrap();
         other.init().unwrap();

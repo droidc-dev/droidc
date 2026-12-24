@@ -213,6 +213,128 @@ pub fn enter(root: &Root, opts: &EnterOpts, cmd: &[String]) -> Result<i32> {
         .unwrap_or(1))
 }
 
+/// The init a running `enter` started: its process id and its plan, read from its command line.
+/// `pid` is the `enter` process, or the init itself.
+fn running(pid: i32) -> Result<(i32, Plan)> {
+    let plan_of = |p: i32| -> Option<Plan> {
+        let raw = fs::read(format!("/proc/{p}/cmdline")).ok()?;
+        let mut args = raw.split(|b| *b == 0);
+        args.find(|a| *a == b"__enter-init")?;
+        serde_json::from_slice(args.next()?).ok()
+    };
+    if let Some(plan) = plan_of(pid) {
+        return Ok((pid, plan));
+    }
+    ppids()
+        .into_iter()
+        .filter(|(_, parent)| *parent == pid)
+        .find_map(|(child, _)| Some((child, plan_of(child)?)))
+        .ok_or_else(|| Error::not_found(format!("no container is running under process {pid}")))
+}
+
+/// `enter --join PID -- cmd...`: run a command inside the container a running `enter` made, with
+/// its namespaces, its mounts (the same `/run` and `/tmp`) and its root, sealed if it is.
+/// Returns the command's exit status. The command dies with this process, and with the container.
+pub fn join(root: &Root, opts: &EnterOpts, pid: i32, cmd: &[String]) -> Result<i32> {
+    if cmd.is_empty() {
+        return Err(Error::invalid("enter needs a command after --"));
+    }
+    crate::ownership::require_root("enter --join")?;
+    for sig in [libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: plain signal(2) to the default action; no handler runs.
+        unsafe { libc::signal(sig, libc::SIG_DFL) };
+    }
+    let (init, theirs) = running(pid)?;
+    // A process id can be reused: what runs there must be this container's current deployment.
+    let (mine, _) = plan(root, opts)?;
+    if mine.rootfs != theirs.rootfs {
+        return Err(Error::invalid(format!(
+            "process {pid} runs {}, not this container's {}",
+            theirs.rootfs, mine.rootfs
+        )));
+    }
+    let mut env = theirs.env.clone();
+    for e in &opts.env {
+        if let Some((k, v)) = e.split_once('=') {
+            env.insert(k.into(), v.into());
+        }
+    }
+    // Every namespace of the init's that isn't ours already, opened before any is joined.
+    let mut spaces = Vec::new();
+    for (name, flag) in [
+        ("user", libc::CLONE_NEWUSER),
+        ("pid", libc::CLONE_NEWPID),
+        ("uts", libc::CLONE_NEWUTS),
+        ("ipc", libc::CLONE_NEWIPC),
+        ("cgroup", libc::CLONE_NEWCGROUP),
+        ("mnt", libc::CLONE_NEWNS),
+    ] {
+        let theirs = format!("/proc/{init}/ns/{name}");
+        let (Ok(a), Ok(b)) = (
+            fs::read_link(&theirs),
+            fs::read_link(format!("/proc/self/ns/{name}")),
+        ) else {
+            continue;
+        };
+        if a != b {
+            spaces.push((name, flag, fs::File::open(&theirs).context(&theirs)?));
+        }
+    }
+    let sealed = spaces.iter().any(|(name, _, _)| *name == "user");
+    if !spaces.iter().any(|(name, _, _)| *name == "mnt") {
+        return Err(Error::invalid(format!(
+            "process {pid} has no mount namespace of its own"
+        )));
+    }
+    for (name, flag, file) in &spaces {
+        if *name == "user" {
+            crate::seal::join(&OwnedFd::from(file.try_clone().context("dup")?))?;
+            continue;
+        }
+        // SAFETY: a valid namespace fd; single-threaded.
+        if unsafe { libc::setns(file.as_raw_fd(), *flag) } != 0 {
+            return Err(Error::internal(format!(
+                "join the {name} namespace: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+    }
+    drop(spaces);
+    if !sealed {
+        // Joining the mount namespace put us at its root, which is still the host's.
+        rustix::process::chroot(&theirs.rootfs).map_err(|e| sys("chroot", e))?;
+    }
+    if std::env::set_current_dir(&theirs.cwd).is_err() {
+        std::env::set_current_dir("/").context("chdir /")?;
+    }
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let mut command = Command::new(&cmd[0]);
+    command.args(&cmd[1..]).env_clear().envs(&env);
+    // SAFETY: prctl is async-signal-safe. The command must not outlive the `enter` that Selkie
+    // stops; the kernel ends it with the container's init as well, where there is a pid namespace.
+    unsafe {
+        command.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            Ok(())
+        });
+    }
+    let st = command
+        .spawn()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                Error::not_found(format!("{}: command not found", cmd[0]))
+            } else {
+                Error::internal(format!("{}: {e}", cmd[0]))
+            }
+        })?
+        .wait()
+        .context("wait")?;
+    Ok(st
+        .code()
+        .or_else(|| st.signal().map(|s| 128 + s))
+        .unwrap_or(1))
+}
+
 /// The privileged half of sealing: the container's user namespace and a mapped copy of every tree
 /// the guest gets, then joining the namespace. Everything `enter` does after this, it does as the
 /// container's root and nobody else's.
