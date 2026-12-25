@@ -57,7 +57,15 @@ pub struct Cgroups {
     /// `INVOCATION_ID` of processes that have one, read once (a syscall is slow under proot). A process
     /// without one is read again: during `exec` its environment is not yet the final one.
     env_ids: HashMap<i32, String>,
+    /// What the last full pass saw, for [`Cgroups::poll`] to tell a quiet tick by.
+    last_pids: Vec<i32>,
+    last_dirs: Vec<PathBuf>,
+    last_full: Option<std::time::Instant>,
 }
+
+/// A quiet stretch still gets a full pass this often: a process can become a zombie, or change
+/// its environment in `exec`, without the set of PIDs changing.
+const FULL_PASS_EVERY: Duration = Duration::from_secs(2);
 
 fn read_proc(pid: i32) -> Option<Proc> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -129,15 +137,42 @@ impl Cgroups {
             seen_attachment: HashSet::new(),
             looked_empty: HashSet::new(),
             env_ids: HashMap::new(),
+            last_pids: Vec::new(),
+            last_dirs: Vec::new(),
+            last_full: None,
         }
     }
 
     /// Poll forever (the thread ends with the process).
     pub fn run(mut self, every: Duration) {
         loop {
-            self.tick();
+            self.poll();
             std::thread::sleep(every);
         }
+    }
+
+    /// One tick of [`Cgroups::run`]. Reading every process's `stat` is what a tick costs (each
+    /// read is a slow syscall under proot, and `/proc` holds every container's processes), so a
+    /// tick that finds the same PIDs and cgroups as the last full pass, and no new attachment,
+    /// only looks for kill requests. Returns whether it made a full pass.
+    pub fn poll(&mut self) -> bool {
+        let dirs = cgroup_dirs(&self.root);
+        let attached = self.claim_written_pids(&dirs);
+        let mut pids = all_pids();
+        pids.sort_unstable();
+        let quiet = !attached
+            && self.looked_empty.is_empty()
+            && self
+                .last_full
+                .is_some_and(|t| t.elapsed() < FULL_PASS_EVERY)
+            && pids == self.last_pids
+            && dirs == self.last_dirs;
+        if quiet {
+            self.kill_requested(&dirs);
+            return false;
+        }
+        self.full_pass(dirs, pids);
+        true
     }
 
     pub fn tick(&mut self) {
@@ -159,9 +194,15 @@ impl Cgroups {
         self.claim_written_pids(&dirs);
         // Sample /proc after reading the attachments: a live PID written during a
         // poll must not be discarded just because it missed an earlier snapshot.
-        let procs: HashMap<i32, Proc> = all_pids()
-            .into_iter()
-            .filter_map(|p| read_proc(p).map(|i| (p, i)))
+        let mut pids = all_pids();
+        pids.sort_unstable();
+        self.full_pass(dirs, pids);
+    }
+
+    fn full_pass(&mut self, dirs: Vec<PathBuf>, pids: Vec<i32>) {
+        let procs: HashMap<i32, Proc> = pids
+            .iter()
+            .filter_map(|&p| read_proc(p).map(|i| (p, i)))
             .collect();
         self.owner
             .retain(|p, _| procs.get(p).is_some_and(|i| i.live));
@@ -169,6 +210,9 @@ impl Cgroups {
         let members = self.assign(&procs);
         self.write_procs(&dirs, &members);
         self.write_events(&dirs, &members);
+        self.last_pids = pids;
+        self.last_dirs = dirs;
+        self.last_full = Some(std::time::Instant::now());
     }
 
     fn in_scope(&self, pid: i32, procs: &HashMap<i32, Proc>) -> bool {
@@ -190,8 +234,9 @@ impl Cgroups {
         }
     }
 
-    /// pids newly appended to some `cgroup.procs` move into that directory.
-    fn claim_written_pids(&mut self, dirs: &[PathBuf]) {
+    /// pids newly appended to some `cgroup.procs` move into that directory. Returns whether any did.
+    fn claim_written_pids(&mut self, dirs: &[PathBuf]) -> bool {
+        let mut any = false;
         for d in dirs {
             let Ok(text) = fs::read_to_string(d.join("cgroup.procs")) else {
                 continue;
@@ -207,6 +252,7 @@ impl Cgroups {
                 self.owner.insert(pid, d.clone());
             }
             *seen = now;
+            any |= attached;
             if attached {
                 for dir in d.ancestors().take_while(|p| *p != self.root) {
                     // Even an already-dead attachment arms empty notifications. A unit
@@ -219,6 +265,7 @@ impl Cgroups {
             }
         }
         self.seen.retain(|d, _| dirs.contains(d));
+        any
     }
 
     fn kill_requested(&mut self, dirs: &[PathBuf]) {
@@ -461,6 +508,31 @@ mod tests {
             assert!(!populated(&slice), "exited PID left slice populated");
             fs::remove_dir_all(&unit).unwrap();
         }
+    }
+
+    #[test]
+    fn a_poll_makes_a_full_pass_for_an_attachment_and_for_a_pending_emptiness() {
+        let _lock = crate::supervise::CHILD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let r = tempfile::tempdir().unwrap();
+        let a = cgroup(r.path(), "a.slice");
+        let mut cg = Cgroups::new(r.path(), Scope::Any);
+        assert!(cg.poll(), "the first poll has nothing to compare with");
+        let mut c = sleeper(None);
+        append(&a, c.id());
+        assert!(cg.poll(), "a new attachment is not a quiet tick");
+        assert!(populated(&a));
+        c.kill().unwrap();
+        c.wait().unwrap();
+        // The exit changes the PIDs; the emptiness it starts must then be followed up at once,
+        // whatever else runs on this machine.
+        assert!(cg.poll());
+        assert!(
+            cg.poll(),
+            "emptiness waits a tick: that tick must not be skipped"
+        );
+        assert!(!populated(&a));
     }
 
     #[test]
