@@ -1218,14 +1218,24 @@ fn present(opts: &Opts, remote: Arc<Remote>) -> Result<i32> {
                 cap.frames.lock().unwrap().latest.get_or_insert(frame);
             }
         }
-        conn.flush()
-            .map_err(|e| Error::internal(format!("wayland: {e}")))?;
+        // A compositor that is busy (Selkie's, while its window is replaced) leaves the socket full:
+        // that is a wait, not an error. The rest goes out once the socket takes it.
+        let unsent = match conn.flush() {
+            Ok(()) => false,
+            Err(e) if would_block(&e) => true,
+            Err(e) => return Err(Error::internal(format!("wayland: {e}"))),
+        };
         let Some(guard) = queue.prepare_read() else {
             continue;
         };
         let wl_fd = guard.connection_fd();
+        let wl_wants = if unsent {
+            rustix::event::PollFlags::IN | rustix::event::PollFlags::OUT
+        } else {
+            rustix::event::PollFlags::IN
+        };
         let mut fds = [
-            rustix::event::PollFd::new(&wl_fd, rustix::event::PollFlags::IN),
+            rustix::event::PollFd::new(&wl_fd, wl_wants),
             rustix::event::PollFd::new(&wake_r, rustix::event::PollFlags::IN),
         ];
         let wake_at = recapture_at.map_or(next_check, |t| t.min(next_check));
@@ -1239,9 +1249,13 @@ fn present(opts: &Opts, remote: Arc<Remote>) -> Result<i32> {
             Err(e) => return Err(Error::internal(format!("poll: {e}"))),
         }
         let (wl_ready, wake_ready) = (!fds[0].revents().is_empty(), !fds[1].revents().is_empty());
-        if wl_ready {
-            if let Err(e) = guard.read() {
-                return Err(Error::internal(format!("wayland: {e}")));
+        let wl_readable = fds[0].revents().intersects(!rustix::event::PollFlags::OUT);
+        if wl_ready && wl_readable {
+            match guard.read() {
+                Ok(_) => {}
+                // Ready, and then nothing to read: another wait.
+                Err(e) if would_block(&e) => {}
+                Err(e) => return Err(Error::internal(format!("wayland: {e}"))),
             }
         } else {
             drop(guard);
@@ -1262,6 +1276,11 @@ fn watch_clipboard(remote: &Remote, tx: &Sender<clipboard::Event>, wake: &Arc<Ow
     if let Some(signals) = remote.clip_signals.lock().unwrap().take() {
         clipboard::watch(signals, tx.clone(), wake.clone());
     }
+}
+
+/// Whether a Wayland call only found the socket full or empty for now.
+fn would_block(e: &wayland_client::backend::WaylandError) -> bool {
+    matches!(e, wayland_client::backend::WaylandError::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock)
 }
 
 fn wl_err(e: impl std::fmt::Display) -> Error {
@@ -1947,6 +1966,15 @@ mod tests {
         // Shift on its own types nothing, and a release leaves no key held.
         assert_eq!(events, [(PRIME_KEY, true), (PRIME_KEY, false)]);
         assert_eq!(PRIME_KEY, 42, "evdev KEY_LEFTSHIFT");
+    }
+
+    #[test]
+    fn a_full_socket_is_a_wait_not_an_error() {
+        use wayland_client::backend::WaylandError;
+        let full = WaylandError::Io(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+        assert!(would_block(&full));
+        let gone = WaylandError::Io(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        assert!(!would_block(&gone));
     }
 
     #[test]
