@@ -13,6 +13,28 @@ use std::path::Path;
 /// file already gone, proot fails the unlink (as EPERM). An entry that is gone by the time it is
 /// reached, because proot removed it with the last link, is not an error.
 pub fn rmtree(p: &Path) -> Result<()> {
+    rmtree_in(p, p)
+}
+
+/// Unlink a symlink of the tree at `root`. A chain left half-updated by an earlier failed removal
+/// keeps its intermediate link after the counted file is gone, and proot then refuses each name of
+/// the set (EPERM): with the intermediate link removed first, which proot allows, the name goes.
+fn unlink_symlink(p: &Path, root: &Path) -> std::io::Result<()> {
+    match fs::remove_file(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let between = fs::read_link(p)?;
+            let is_link = fs::symlink_metadata(&between).is_ok_and(|m| m.file_type().is_symlink());
+            if !is_link || !between.starts_with(root) {
+                return Err(e);
+            }
+            fs::remove_file(&between)?;
+            fs::remove_file(p)
+        }
+        r => r,
+    }
+}
+
+fn rmtree_in(p: &Path, root: &Path) -> Result<()> {
     fn gone(r: std::io::Result<()>) -> std::io::Result<()> {
         match r {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -32,13 +54,13 @@ pub fn rmtree(p: &Path) -> Result<()> {
     for e in fs::read_dir(p).context(p.display())? {
         let e = e.context(p.display())?;
         if e.file_type().is_ok_and(|t| t.is_symlink()) {
-            gone(fs::remove_file(e.path())).context(e.path().display())?;
+            gone(unlink_symlink(&e.path(), root)).context(e.path().display())?;
         } else {
             rest.push(e.path());
         }
     }
     for e in rest {
-        rmtree(&e)?;
+        rmtree_in(&e, root)?;
     }
     gone(fs::remove_dir(p)).context(p.display())
 }
