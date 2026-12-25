@@ -621,6 +621,16 @@ fn probe_preload(shim: &std::path::Path, prog: &str, args: &[&str], tries: u32) 
 /// pulls the target in once started (it is refused as a manual start itself, not as a dependency).
 const GRAPHICAL_TARGET: &str = "droidc-graphical-session.target";
 
+/// Whether the session's command runs gnome-session, itself or through `phosh-session`, whose compositor
+/// starts it. gnome-session brings `graphical-session.target` up itself and aborts with "A graphical
+/// session is already running!" when it is up before (#349), so droidc must not start it there.
+fn runs_gnome_session(exec: &[String]) -> bool {
+    exec.iter()
+        .flat_map(|a| a.split_whitespace())
+        .filter_map(|w| w.trim_matches(['\'', '"', ';']).rsplit('/').next())
+        .any(|w| matches!(w, "gnome-session" | "phosh-session"))
+}
+
 fn graphical_target_unit() -> &'static str {
     // The pre-target already orders itself before graphical-session.target.
     "[Unit]\nDescription=droidc graphical session\nWants=graphical-session-pre.target\nWants=graphical-session.target\nBefore=graphical-session.target\nPropagatesStopTo=graphical-session.target graphical-session-pre.target\n"
@@ -666,6 +676,9 @@ fn configure_user_units(
         ("podman-auto-update.timer", fake_cgroup),
         ("podman-auto-update.service", fake_cgroup),
         ("xdg-document-portal.service", !fuse_available),
+        // gnome-session's logout ends by restarting the user bus, which here is the container's: its
+        // terminals and droidc's own services are on it too.
+        ("gnome-session-restart-dbus.service", true),
     ] {
         let at = dest.join(name);
         let marker = runtime.join("droidc/masked-units").join(name);
@@ -1557,8 +1570,8 @@ pub fn supervise_with(cmd: &[String], opts: &Opts) -> Result<i32> {
     stop_all(&all, Duration::from_secs(3));
     if spec.is_some() {
         record.end();
-        if user_manager {
-            deactivate_graphical_session();
+        if let Some(s) = &spec {
+            deactivate_graphical_session(GraphicalTarget::of(user_manager, &s.exec));
         }
         crate::displays::sweep_and_report(&dir);
     }
@@ -1652,7 +1665,8 @@ fn start_session(
     }
     // GNOME's settings daemons, once the shell's display is up (#68).
     let gsd = gnome.then(|| std::sync::Arc::clone(services));
-    announce_session_display(dir, &host_display, user_manager, record, gsd);
+    let target = GraphicalTarget::of(user_manager, &exec);
+    announce_session_display(dir, &host_display, target, record, gsd);
     Ok(match spec.renderer {
         Renderer::Wayland => {
             let mut env = entry.compositor_env(std::env::var_os("WLR_BACKENDS").is_some());
@@ -1739,6 +1753,27 @@ impl SessionRecord {
     }
 }
 
+/// Who brings the user manager's `graphical-session.target` up.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GraphicalTarget {
+    /// There is no user manager.
+    None,
+    /// The session's own command ([`runs_gnome_session`]).
+    Session,
+    /// droidc, with [`GRAPHICAL_TARGET`].
+    Droidc,
+}
+
+impl GraphicalTarget {
+    fn of(user_manager: bool, exec: &[String]) -> Self {
+        match (user_manager, runs_gnome_session(exec)) {
+            (false, _) => GraphicalTarget::None,
+            (true, true) => GraphicalTarget::Session,
+            (true, false) => GraphicalTarget::Droidc,
+        }
+    }
+}
+
 /// How long after the session's Wayland socket an X server for it is still looked for.
 const X_WAIT: Duration = Duration::from_secs(60);
 
@@ -1748,7 +1783,7 @@ const X_WAIT: Duration = Duration::from_secs(60);
 fn announce_session_display(
     dir: &std::path::Path,
     host_display: &str,
-    user_manager: bool,
+    target: GraphicalTarget,
     record: &SessionRecord,
     gsd: Option<std::sync::Arc<Services>>,
 ) {
@@ -1825,8 +1860,8 @@ fn announce_session_display(
                         "UpdateActivationEnvironment",
                         &(env,),
                     );
-                    if user_manager {
-                        activate_graphical_session(&c, name.as_str());
+                    if target != GraphicalTarget::None {
+                        activate_graphical_session(&c, name.as_str(), target);
                     }
                     r
                 });
@@ -1896,8 +1931,13 @@ fn start_gsd(services: &Services, x11: bool, vars: &[(&str, String)]) {
 }
 
 /// Tells the user manager which display the session has (units it activates, the portal among them, are
-/// started with the manager's environment, not the bus's) and starts the graphical session target.
-fn activate_graphical_session(c: &zbus::blocking::Connection, display: &str) {
+/// started with the manager's environment, not the bus's) and starts the graphical session target, unless
+/// the session does that itself.
+fn activate_graphical_session(
+    c: &zbus::blocking::Connection,
+    display: &str,
+    target: GraphicalTarget,
+) {
     let mut env = vec![
         format!("WAYLAND_DISPLAY={display}"),
         "XDG_SESSION_TYPE=wayland".to_string(),
@@ -1926,6 +1966,9 @@ fn activate_graphical_session(c: &zbus::blocking::Connection, display: &str) {
                 eprintln!("warn: resetting {unit}: {e}");
             }
         }
+        if target == GraphicalTarget::Session {
+            return Ok(());
+        }
         let (dest, path, iface, m) = manager("StartUnit");
         c.call_method(
             dest,
@@ -1937,6 +1980,9 @@ fn activate_graphical_session(c: &zbus::blocking::Connection, display: &str) {
         .map(|_| ())
     })();
     match r {
+        Ok(()) if target == GraphicalTarget::Session => {
+            eprintln!("note: the session starts graphical-session.target itself, with WAYLAND_DISPLAY={display}")
+        }
         Ok(()) => eprintln!("note: started {GRAPHICAL_TARGET} with WAYLAND_DISPLAY={display}"),
         Err(e) => eprintln!("warn: starting {GRAPHICAL_TARGET}: {e}"),
     }
@@ -1944,18 +1990,25 @@ fn activate_graphical_session(c: &zbus::blocking::Connection, display: &str) {
 
 /// The session is over but the user manager stays (terminals still use it): stop the units the session
 /// started and drop its display from the manager's environment. Best effort.
-fn deactivate_graphical_session() {
+fn deactivate_graphical_session(target: GraphicalTarget) {
+    if target == GraphicalTarget::None {
+        return;
+    }
     const DEST: Option<&str> = Some("org.freedesktop.systemd1");
     const PATH: &str = "/org/freedesktop/systemd1";
     const IFACE: Option<&str> = Some("org.freedesktop.systemd1.Manager");
     let r = zbus::blocking::Connection::session().and_then(|c| {
-        c.call_method(
-            DEST,
-            PATH,
-            IFACE,
-            "StopUnit",
-            &(GRAPHICAL_TARGET, "replace"),
-        )?;
+        if target == GraphicalTarget::Session {
+            end_gnome_session(&c)?;
+        } else {
+            c.call_method(
+                DEST,
+                PATH,
+                IFACE,
+                "StopUnit",
+                &(GRAPHICAL_TARGET, "replace"),
+            )?;
+        }
         c.call_method(
             DEST,
             PATH,
@@ -1968,6 +2021,95 @@ fn deactivate_graphical_session() {
     if let Err(e) = r {
         eprintln!("warn: stopping {GRAPHICAL_TARGET}: {e}");
     }
+}
+
+/// The target gnome-session's own leader starts at logout: it conflicts with every target of the session.
+const GNOME_SHUTDOWN: &str = "gnome-session-shutdown.target";
+
+/// How long the session's units get to stop once their compositor is gone, before they are killed.
+/// Phosh doesn't leave by itself then, and until it has, the next session finds this one half stopped
+/// and ends at once; systemd would wait a minute and a half.
+const GNOME_STOP_GRACE: Duration = Duration::from_secs(2);
+
+/// How long the end of a session may hold up its supervisor in all.
+const GNOME_STOP_LIMIT: Duration = Duration::from_secs(8);
+
+/// Ends what gnome-session started in the user manager, and waits for it, so the next session starts
+/// from nothing.
+fn end_gnome_session(c: &zbus::blocking::Connection) -> zbus::Result<()> {
+    type Job = (
+        u32,
+        String,
+        String,
+        String,
+        zbus::zvariant::OwnedObjectPath,
+        zbus::zvariant::OwnedObjectPath,
+    );
+    const DEST: Option<&str> = Some("org.freedesktop.systemd1");
+    const PATH: &str = "/org/freedesktop/systemd1";
+    const IFACE: Option<&str> = Some("org.freedesktop.systemd1.Manager");
+    c.call_method(
+        DEST,
+        PATH,
+        IFACE,
+        "StartUnit",
+        &(GNOME_SHUTDOWN, "replace-irreversibly"),
+    )?;
+    let start = std::time::Instant::now();
+    // Since when each unit has been stopping; `None` once it was killed.
+    let mut stopping: std::collections::HashMap<String, Option<std::time::Instant>> =
+        Default::default();
+    while start.elapsed() < GNOME_STOP_LIMIT {
+        let jobs: Vec<Job> = c
+            .call_method(DEST, PATH, IFACE, "ListJobs", &())?
+            .body()
+            .deserialize()?;
+        if !jobs.iter().any(|(_, unit, ..)| unit == GNOME_SHUTDOWN) {
+            return Ok(());
+        }
+        for (_, unit, kind, state, _, path) in &jobs {
+            if kind != "stop" || state != "running" || !unit.ends_with(".service") {
+                continue;
+            }
+            let since = stopping
+                .entry(unit.clone())
+                .or_insert_with(|| Some(std::time::Instant::now()));
+            if since.is_none_or(|s| s.elapsed() < GNOME_STOP_GRACE) {
+                continue;
+            }
+            *since = None;
+            // Only the session's: a unit someone else is stopping keeps its own time.
+            let part_of: Vec<String> = c
+                .call_method(
+                    DEST,
+                    path.as_str(),
+                    Some("org.freedesktop.DBus.Properties"),
+                    "Get",
+                    &("org.freedesktop.systemd1.Unit", "PartOf"),
+                )
+                .and_then(|m| m.body().deserialize::<zbus::zvariant::OwnedValue>())
+                .ok()
+                .and_then(|v| v.try_into().ok())
+                .unwrap_or_default();
+            if part_of_session(&part_of) {
+                eprintln!("note: {unit} did not stop with its session, killing it");
+                c.call_method(DEST, PATH, IFACE, "KillUnit", &(unit, "all", 9i32))?;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    eprintln!(
+        "warn: the session's units were still stopping after {}s",
+        GNOME_STOP_LIMIT.as_secs()
+    );
+    Ok(())
+}
+
+/// Whether a unit's `PartOf=` ties it to a graphical session's targets.
+fn part_of_session(part_of: &[String]) -> bool {
+    part_of
+        .iter()
+        .any(|u| u.starts_with("gnome-session") || u.starts_with("graphical-session"))
 }
 
 /// Names of the Wayland sockets (`wayland-N`) in `dir`.
@@ -2565,6 +2707,20 @@ mod tests {
     }
 
     #[test]
+    fn a_gnome_logout_does_not_restart_the_containers_bus() {
+        let d = tempfile::tempdir().unwrap();
+        configure_user_units(d.path(), false, true).unwrap();
+        assert_eq!(
+            fs::read_link(
+                d.path()
+                    .join("systemd/user/gnome-session-restart-dbus.service")
+            )
+            .unwrap(),
+            std::path::Path::new("/dev/null")
+        );
+    }
+
+    #[test]
     fn portal_backends_are_conditioned_on_a_display_and_follow_the_session() {
         let d = tempfile::tempdir().unwrap();
         configure_user_units(d.path(), true, false).unwrap();
@@ -2933,6 +3089,37 @@ mod tests {
         let up = wait_for_socket(&path, Duration::from_secs(10));
         let answered = up && bus_answers(&path, Duration::from_secs(10));
         assert!(up && answered);
+    }
+
+    #[test]
+    fn sessions_that_run_gnome_session_own_the_graphical_target() {
+        let runs =
+            |a: &[&str]| runs_gnome_session(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(runs(&["env", "WLR_BACKENDS=wayland", "phosh-session"]));
+        assert!(runs(&["/usr/bin/gnome-session", "--session=gnome"]));
+        assert!(runs(&["phoc", "-C", "/r/phoc.ini", "-E", "phosh-session"]));
+        assert!(runs(&["sh", "-c", "exec '/usr/bin/gnome-session'"]));
+        assert!(!runs(&["gnome-shell", "--headless"]));
+        assert!(!runs(&["startplasma-wayland"]));
+        assert!(!runs(&["env", "X=1", "gnome-session-quit"]));
+
+        let phosh = ["phosh-session".to_string()];
+        assert_eq!(GraphicalTarget::of(true, &phosh), GraphicalTarget::Session);
+        assert_eq!(GraphicalTarget::of(false, &phosh), GraphicalTarget::None);
+        assert_eq!(
+            GraphicalTarget::of(true, &["gnome-shell".to_string()]),
+            GraphicalTarget::Droidc
+        );
+    }
+
+    #[test]
+    fn only_the_sessions_units_are_killed_when_it_ends() {
+        let part_of =
+            |a: &[&str]| part_of_session(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(part_of(&["gnome-session-initialized.target"]));
+        assert!(part_of(&["graphical-session.target"]));
+        assert!(!part_of(&[]));
+        assert!(!part_of(&["podman.target"]));
     }
 
     #[test]
