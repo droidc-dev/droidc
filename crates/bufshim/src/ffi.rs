@@ -10,7 +10,7 @@
 //! (see droidc #221 for what an allocation in such a place costs).
 
 use crate::poll::{Entry, Table};
-use crate::udmabuf::{self, Create, Item, ListHead};
+use crate::udmabuf::{self, Create, ExportSyncFile, Item, ListHead};
 use libc::{c_char, c_int, c_ulong, mode_t};
 use std::ffi::CStr;
 use std::io::Write;
@@ -297,7 +297,45 @@ pub unsafe extern "C" fn ioctl(fd: c_int, request: c_ulong, arg: usize) -> c_int
         return fail(libc::ENOSYS);
     };
     // SAFETY: the real function, with the caller's arguments.
-    unsafe { real(fd, request, arg) }
+    let r = unsafe { real(fd, request, arg) };
+    if r != 0
+        && req == udmabuf::EXPORT_SYNC_FILE
+        && arg != 0
+        && errno() == libc::ENOTTY
+        && is_handed_out(fd)
+    {
+        // SAFETY: the request's argument is a `struct dma_buf_export_sync_file`.
+        return unsafe { export_sync_file(fd, arg as *mut ExportSyncFile) };
+    }
+    r
+}
+
+/// Whether `fd` can be a memfd this library handed out as a dma-buf: one that can't shrink, as the
+/// kernel demands of a udmabuf's.
+fn is_handed_out(fd: c_int) -> bool {
+    // SAFETY: fcntl on any fd; it fails on what isn't a memfd.
+    let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
+    seals >= 0 && seals & libc::F_SEAL_SHRINK != 0 && !is_marker(fd)
+}
+
+/// A fence that has signalled, for `fd`: an eventfd that is readable and that nobody drains.
+///
+/// # Safety
+/// `arg` is the caller's `struct dma_buf_export_sync_file`.
+unsafe fn export_sync_file(fd: c_int, arg: *mut ExportSyncFile) -> c_int {
+    // SAFETY: eventfd has no preconditions.
+    let fence = unsafe { libc::eventfd(1, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    if fence < 0 {
+        return -1;
+    }
+    // SAFETY: as promised by the caller.
+    unsafe {
+        let mut a = std::ptr::read_unaligned(arg);
+        a.fd = fence;
+        std::ptr::write_unaligned(arg, a);
+    }
+    trace(format_args!("fence: eventfd {fence} for fd {fd}"));
+    0
 }
 
 static TABLE: Mutex<Table> = Mutex::new(Table::new());

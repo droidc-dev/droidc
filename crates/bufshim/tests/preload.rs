@@ -37,6 +37,7 @@ fn shim() -> PathBuf {
 
 const CREATE: libc::c_ulong = 0x4018_7542;
 const CREATE_LIST: libc::c_ulong = 0x4008_7543;
+const EXPORT_SYNC_FILE: libc::c_ulong = 0xc008_6202;
 
 #[repr(C)]
 struct Create {
@@ -115,6 +116,31 @@ fn helper() {
                 // A udmabuf request on a file that is no marker goes to the kernel.
                 let r = libc::ioctl(memfd, CREATE, &whole);
                 println!("other {r} {}", last_errno());
+            }
+            "fence" => {
+                let buf = libc::ioctl(dev, CREATE, &whole);
+                assert!(buf >= 0);
+                let mut export = [3i32, -1]; // struct dma_buf_export_sync_file: DMA_BUF_SYNC_RW, fd
+                println!("fence {}", libc::ioctl(buf, EXPORT_SYNC_FILE, &mut export));
+                let mut p = libc::pollfd {
+                    fd: export[1],
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // Signalled, and still so for whoever waits next.
+                for _ in 0..2 {
+                    println!("signalled {} {}", libc::poll(&mut p, 1, 0), p.revents);
+                }
+                println!(
+                    "cloexec {}",
+                    libc::fcntl(export[1], libc::F_GETFD) & libc::FD_CLOEXEC
+                );
+                // Neither a memfd that may still shrink nor the device itself has one.
+                let loose = libc::memfd_create(c"loose".as_ptr(), libc::MFD_ALLOW_SEALING);
+                for fd in [loose, dev] {
+                    let r = libc::ioctl(fd, EXPORT_SYNC_FILE, &mut export);
+                    println!("refused {r} {}", last_errno());
+                }
             }
             how => {
                 let buf = if how == "list" {
@@ -217,7 +243,20 @@ fn run(what: &str, preload: bool) -> Vec<String> {
         String::from_utf8_lossy(&out.stderr)
     );
     let known = [
-        "open", "create", "shared", "add", "ready", "again", "del", "part", "two", "other",
+        "open",
+        "create",
+        "shared",
+        "add",
+        "ready",
+        "again",
+        "del",
+        "part",
+        "two",
+        "other",
+        "fence",
+        "signalled",
+        "cloexec",
+        "refused",
     ];
     String::from_utf8_lossy(&out.stdout)
         .lines()
@@ -267,6 +306,23 @@ fn requests_a_duplicate_cannot_answer_are_refused() {
     assert_eq!(
         run("two", true),
         ["open ok", &format!("two -1 {}", libc::EINVAL)]
+    );
+}
+
+#[test]
+fn a_buffer_exports_a_fence_that_has_signalled() {
+    let refused = format!("refused -1 {}", libc::ENOTTY);
+    assert_eq!(
+        run("fence", true),
+        [
+            "open ok",
+            "fence 0",
+            "signalled 1 1",
+            "signalled 1 1",
+            "cloexec 1",
+            &refused,
+            &refused,
+        ]
     );
 }
 

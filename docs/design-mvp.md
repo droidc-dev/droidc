@@ -940,7 +940,15 @@ app does not have. Where the device is missing, the shim answers `UDMABUF_CREATE
 of the memfd, and stands an already-readable eventfd in for a file `epoll` refuses (a compositor
 polls a buffer to learn that rendering has finished; here it has by the time the buffer is handed
 over). The host's compositor must take such a buffer through `zwp_linux_dmabuf_v1` by mapping it,
-which Selkie's does. A real `/dev/udmabuf` is left alone, and so is everything on a GPU driver.
+which Selkie's does.
+
+Drawing has to be finished before the buffer is handed over, because the stand-in has no fences of
+its own. KWin with llvmpipe only flushes, unless EGL offers native fences, and the host then showed
+frames with blocks missing. llvmpipe offers them when it can export a sync file from a dma-buf once
+at start, so the shim answers that (`DMA_BUF_IOCTL_EXPORT_SYNC_FILE`) with an eventfd that has
+already signalled. llvmpipe finishes its drawing before it gives a fence out.
+
+A real `/dev/udmabuf` is left alone, and so is everything on a GPU driver.
 supervise preloads it the same way as ifshim.
 
 ### `--systemd=off|auto|on` (opt-in while it is proven)
