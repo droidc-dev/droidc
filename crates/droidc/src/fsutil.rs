@@ -7,21 +7,40 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 /// Remove a tree without following symlinks, fixing permissions that block removal.
+///
+/// In each directory the symlinks go first. Under proot's link2symlink a hard link is a symlink to
+/// a file beside the first name of its set, and unlinking that symlink renames the file: with the
+/// file already gone, proot fails the unlink (as EPERM). An entry that is gone by the time it is
+/// reached, because proot removed it with the last link, is not an error.
 pub fn rmtree(p: &Path) -> Result<()> {
+    fn gone(r: std::io::Result<()>) -> std::io::Result<()> {
+        match r {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            r => r,
+        }
+    }
     let md = match fs::symlink_metadata(p) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e).context(p.display()),
     };
-    if md.is_dir() {
-        let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o700));
-        for e in fs::read_dir(p).context(p.display())? {
-            rmtree(&e?.path())?;
-        }
-        fs::remove_dir(p).context(p.display())
-    } else {
-        fs::remove_file(p).context(p.display())
+    if !md.is_dir() {
+        return gone(fs::remove_file(p)).context(p.display());
     }
+    let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o700));
+    let mut rest = Vec::new();
+    for e in fs::read_dir(p).context(p.display())? {
+        let e = e.context(p.display())?;
+        if e.file_type().is_ok_and(|t| t.is_symlink()) {
+            gone(fs::remove_file(e.path())).context(e.path().display())?;
+        } else {
+            rest.push(e.path());
+        }
+    }
+    for e in rest {
+        rmtree(&e)?;
+    }
+    gone(fs::remove_dir(p)).context(p.display())
 }
 
 /// Clear every write bit in a tree without following symlinks, keeping read and search bits, and
@@ -240,6 +259,23 @@ mod tests {
             "symlink target untouched"
         );
         inherit_selinux_label(&f, None); // no-op without SELinux
+    }
+
+    #[test]
+    fn rmtree_removes_a_link2symlink_set() {
+        // proot's layout for two hard-linked names: each a symlink to an intermediate symlink,
+        // which names the file that carries the link count.
+        let d = tempfile::tempdir().unwrap();
+        let t = d.path().join("t");
+        fs::create_dir_all(t.join("bin")).unwrap();
+        let fin = t.join("bin/.l2s.gcc0001.0002");
+        let inter = t.join("bin/.l2s.gcc0001");
+        fs::write(&fin, b"x").unwrap();
+        std::os::unix::fs::symlink(&fin, &inter).unwrap();
+        std::os::unix::fs::symlink(&inter, t.join("bin/gcc")).unwrap();
+        std::os::unix::fs::symlink(&inter, t.join("bin/cc")).unwrap();
+        rmtree(&t).unwrap();
+        assert!(!t.exists());
     }
 
     #[test]
