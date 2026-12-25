@@ -17,8 +17,14 @@
 //!   time the buffer is handed over, so an eventfd that is already readable is polled in the
 //!   file's place ([`poll`]), once (`EPOLLONESHOT`), until the caller removes it.
 //!
-//! What it does not do: the stand-in has no fences and no `DMA_BUF_IOCTL_*`, and a consumer that
-//! imports it into a GPU driver is refused, as it would be for any fd that is not a dma-buf. The
+//! - `ioctl(DMA_BUF_IOCTL_EXPORT_SYNC_FILE)` on such a memfd returns an eventfd that is already
+//!   readable, which is what a finished fence looks like to `poll`. llvmpipe asks once, for a fence
+//!   it can hand out after it has finished drawing. Only then does it offer EGL's native fences,
+//!   and only with those does KWin wait for a frame before showing it. Without them the host reads
+//!   buffers that are still being drawn.
+//!
+//! What it does not do: the stand-in has no other `DMA_BUF_IOCTL_*`, its fence says nothing about
+//! drawing done after the export, and a consumer that imports it into a GPU driver is refused, as it would be for any fd that is not a dma-buf. The
 //! consumer has to map it, which the compositors droidc's hosts ship do.
 //!
 //! Layout: [`udmabuf`] and [`poll`] are safe Rust with unit tests; `ffi` exports the C symbols and

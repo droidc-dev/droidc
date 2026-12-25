@@ -7,6 +7,8 @@ pub const DEVICE: &[u8] = b"/dev/udmabuf";
 pub const CREATE: libc::c_ulong = 0x4018_7542;
 /// `UDMABUF_CREATE_LIST`: `_IOW('u', 0x43, struct udmabuf_create_list)`.
 pub const CREATE_LIST: libc::c_ulong = 0x4008_7543;
+/// `DMA_BUF_IOCTL_EXPORT_SYNC_FILE`: `_IOWR('b', 2, struct dma_buf_export_sync_file)`.
+pub const EXPORT_SYNC_FILE: libc::c_ulong = 0xc008_6202;
 /// `UDMABUF_FLAGS_CLOEXEC`.
 pub const FLAGS_CLOEXEC: u32 = 1;
 
@@ -39,6 +41,14 @@ pub struct Item {
 pub struct ListHead {
     pub flags: u32,
     pub count: u32,
+}
+
+/// `struct dma_buf_export_sync_file`: `fd` is the answer.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExportSyncFile {
+    pub flags: u32,
+    pub fd: i32,
 }
 
 /// Why an open failed with `errno` when the device is missing or closed to this process, the
@@ -74,6 +84,12 @@ mod tests {
         };
         assert_eq!(CREATE, iow(0x42, 24));
         assert_eq!(CREATE_LIST, iow(0x43, 8));
+        assert_eq!(std::mem::size_of::<ExportSyncFile>(), 8);
+        // _IOWR('b', 2, T)
+        assert_eq!(
+            EXPORT_SYNC_FILE,
+            3 << 30 | 8 << 16 | (b'b' as libc::c_ulong) << 8 | 2
+        );
     }
 
     #[test]
