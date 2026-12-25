@@ -1285,6 +1285,8 @@ pub fn run() -> Result<i32> {
     }
     // Notifications: a bus monitor whose lines share stdout with ours, after `ready`.
     link.notifications = Some(crate::notifications::start(out.clone()));
+    // A container without a shell has no notification server for the monitor to read: be one.
+    crate::notify_fallback::start();
     // Keep-awake: follows gnome-session's idle inhibitors, on the same connection. After `ready`, so
     // that line always comes first.
     if let Some(conn) = bus.clone() {
