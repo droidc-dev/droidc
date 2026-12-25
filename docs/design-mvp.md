@@ -662,7 +662,9 @@ Before the compositor starts, and again when the session ends, droidc clears wha
 exclusive `flock` on it), `/tmp/.X11-unix/X<n>` sockets that refuse connections with their
 `/tmp/.X<n>-lock`, and `.mutter-Xwaylandauth.*` once no X display answers. Nothing is judged by pid:
 the guest shares Android's PID namespace, and Xwayland's own `kill(pid, 0)` check takes a reused pid
-for a live server, so each crashed session pushed the next to another display number.
+for a live server, so each crashed session pushed the next to another display number. droidc also
+makes `/tmp/.X11-unix` and `/tmp/.ICE-unix` (mode 1777), as systemd-tmpfiles does at boot on a host:
+without the first, KWin starts no Xwayland.
 
 The session ends when the session compositor, the bridge or the given command exits; every service
 started for it is then stopped (TERM, then KILL after 3 s), and with `systemd --user` the session's

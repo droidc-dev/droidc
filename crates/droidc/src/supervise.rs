@@ -1531,6 +1531,7 @@ pub fn supervise_with(cmd: &[String], opts: &Opts) -> Result<i32> {
     if spec.is_some() {
         // Before the compositor picks its display: a dead session's leftovers would push it to the next.
         crate::displays::sweep_and_report(&dir);
+        crate::displays::make_socket_dirs(&crate::displays::x_tmp());
     }
     // The first of these to exit ends the supervisor; the first one's status wins ties.
     let critical = match (&entry, &spec, &opts.session) {
