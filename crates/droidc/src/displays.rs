@@ -139,6 +139,24 @@ pub fn x_tmp() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
+/// Makes the directories X and ICE sockets live in under `tmp`, open to everyone like `/tmp`. On a
+/// host systemd-tmpfiles does that at boot. Nothing does in the guest, and KWin then starts no
+/// Xwayland. Ones that exist are left as they are.
+pub fn make_socket_dirs(tmp: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    for name in [".X11-unix", ".ICE-unix"] {
+        let dir = tmp.join(name);
+        let made = match fs::create_dir(&dir) {
+            Ok(()) => fs::set_permissions(&dir, fs::Permissions::from_mode(0o1777)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = made {
+            eprintln!("warn: could not make {}: {e}", dir.display());
+        }
+    }
+}
+
 /// [`sweep`] with a one-line report of what went.
 pub fn sweep_and_report(runtime: &Path) {
     let gone = sweep(runtime, &x_tmp());
@@ -235,6 +253,28 @@ mod tests {
             assert!(run.join(keep).exists(), "{keep} must stay");
         }
         assert!(sweep(&run, &tmp).is_empty(), "nothing left the second time");
+    }
+
+    #[test]
+    fn socket_dirs_are_made_for_everyone_and_existing_ones_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let mode = |n: &str| {
+            let md = fs::metadata(tmp.path().join(n)).unwrap();
+            assert!(md.is_dir());
+            md.permissions().mode() & 0o7777
+        };
+        fs::create_dir(tmp.path().join(".ICE-unix")).unwrap();
+        fs::set_permissions(
+            tmp.path().join(".ICE-unix"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        make_socket_dirs(tmp.path());
+        assert_eq!(mode(".X11-unix"), 0o1777);
+        assert_eq!(mode(".ICE-unix"), 0o700);
+        make_socket_dirs(tmp.path());
+        assert_eq!(mode(".X11-unix"), 0o1777);
     }
 
     #[test]
