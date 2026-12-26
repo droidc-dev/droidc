@@ -45,6 +45,8 @@ jobs:
           sudo "$BIN" --exact deploy::tests::root_commands_hand_back_named_containers
 
   build:
+    # Branch protection requires these names, so they don't follow the matrix's other fields.
+    name: build (${{ matrix.runner }}, ${{ matrix.arch }})
     strategy:
       matrix:
         include:
