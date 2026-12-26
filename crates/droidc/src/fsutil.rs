@@ -12,8 +12,29 @@ use std::path::Path;
 /// a file beside the first name of its set, and unlinking that symlink renames the file: with the
 /// file already gone, proot fails the unlink (as EPERM). An entry that is gone by the time it is
 /// reached, because proot removed it with the last link, is not an error.
+///
+/// Every directory is made writable before anything goes. proot keeps a hard-link set's file in the
+/// directory of its first name and renames it there as each name is unlinked, so removing a name in
+/// one directory writes to another, which a deployment's cleared write bits would refuse: proot then
+/// fails the unlink (as EPERM), as on an image whose equal files are linked across `/etc` and `/usr`.
 pub fn rmtree(p: &Path) -> Result<()> {
+    make_dirs_writable(p);
     rmtree_in(p, p)
+}
+
+/// Gives the owner every permission on each directory of the tree at `p`, without following symlinks.
+/// Best effort: what can't be changed or listed is left for the removal to report.
+fn make_dirs_writable(p: &Path) {
+    if !fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o700));
+    let Ok(rd) = fs::read_dir(p) else { return };
+    for e in rd.flatten() {
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            make_dirs_writable(&e.path());
+        }
+    }
 }
 
 /// Unlink a symlink of the tree at `root`. A chain left half-updated by an earlier failed removal
@@ -22,7 +43,10 @@ pub fn rmtree(p: &Path) -> Result<()> {
 fn unlink_symlink(p: &Path, root: &Path) -> std::io::Result<()> {
     match fs::remove_file(p) {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            let between = fs::read_link(p)?;
+            // Under proot the link reads as the file it stands for, so there is nothing to follow.
+            let Ok(between) = fs::read_link(p) else {
+                return Err(e);
+            };
             let is_link = fs::symlink_metadata(&between).is_ok_and(|m| m.file_type().is_symlink());
             if !is_link || !between.starts_with(root) {
                 return Err(e);
@@ -315,6 +339,33 @@ mod tests {
         rmtree(&t).unwrap();
         assert!(!t.exists());
         assert!(outside.join("keep").exists());
+    }
+
+    /// Under proot, unlinking one name of a hard-link set renames the set's file in another
+    /// directory, so that directory has to be writable before the first name goes.
+    #[test]
+    fn every_directory_is_writable_before_anything_is_removed() {
+        let d = tempfile::tempdir().unwrap();
+        let outside = d.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o500)).unwrap();
+        let t = d.path().join("t");
+        fs::create_dir_all(t.join("usr/etc/authselect")).unwrap();
+        fs::create_dir_all(t.join("etc")).unwrap();
+        std::os::unix::fs::symlink(&outside, t.join("etc/link")).unwrap();
+        for dir in ["usr/etc/authselect", "usr/etc", "usr", "etc"] {
+            fs::set_permissions(t.join(dir), fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        make_dirs_writable(&t);
+        for dir in ["usr/etc/authselect", "usr/etc", "usr", "etc"] {
+            let mode = fs::metadata(t.join(dir)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{dir}");
+        }
+        // Not through a symlink.
+        let mode = fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o500);
+        rmtree(&t).unwrap();
+        assert!(!t.exists());
     }
 
     #[test]
