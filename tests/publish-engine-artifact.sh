@@ -8,7 +8,7 @@ export REAL_ORAS
 REAL_ORAS=$(command -v oras)
 export TEST_DEST="$tmp/registry" TEST_LOG="$tmp/log"
 mkdir -p "$tmp/bin" "$tmp/dist"
-for arch in aarch64 x86_64; do
+for arch in aarch64 x86_64 armv7; do
   for file in "droidc-$arch-linux-android" "droidc-$arch-linux-musl" \
     "cgshim-$arch.so" "ifshim-$arch.so" "usbshim-$arch.so" "bufshim-$arch.so" "xrshim-$arch.so"; do
     printf '%s\n' "$file" > "$tmp/dist/$file"

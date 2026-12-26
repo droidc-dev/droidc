@@ -7,7 +7,7 @@ trap 'rm -rf "$tmp"' EXIT
 dist=$tmp/dist
 out=$tmp/layout
 mkdir -p "$dist"
-for arch in aarch64 x86_64; do
+for arch in aarch64 x86_64 armv7; do
   for file in "droidc-$arch-linux-android" "droidc-$arch-linux-musl" \
     "cgshim-$arch.so" "ifshim-$arch.so" "usbshim-$arch.so" "bufshim-$arch.so" "xrshim-$arch.so"; do
     printf '%s\n' "$file" > "$dist/$file"
@@ -24,7 +24,7 @@ jq -e '.imageLayoutVersion == "1.0.0"' "$out/oci-layout" > /dev/null
 jq -e '
   .schemaVersion == 2 and .mediaType == "application/vnd.oci.image.index.v1+json" and
   ([.manifests[].platform] | sort_by(.architecture)) ==
-    [{"os":"android","architecture":"amd64"},{"os":"android","architecture":"arm64"}] and
+    [{"os":"android","architecture":"amd64"},{"os":"android","architecture":"arm","variant":"v7"},{"os":"android","architecture":"arm64"}] and
   .annotations == {
     "org.opencontainers.image.version":"1.2.3",
     "org.opencontainers.image.revision":"0123456789",
@@ -45,10 +45,11 @@ check_descriptor() {
   [ "$(wc -c < "$blob")" -eq "$size" ]
 }
 
-for platform in arm64 amd64; do
+for platform in arm64 amd64 arm; do
   case "$platform" in
     arm64) arch=aarch64 ;;
     amd64) arch=x86_64 ;;
+    arm) arch=armv7 ;;
   esac
   descriptor=$(jq -c --arg platform "$platform" '.manifests[] | select(.platform.architecture == $platform)' "$out/index.json")
   check_descriptor "$descriptor"

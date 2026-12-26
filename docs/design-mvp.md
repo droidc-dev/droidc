@@ -23,7 +23,9 @@ of droidc. Read `droiddeck-runtime-internals.md` first for background.
 ## Platform
 
 Platform comes from `uname(2)` `machine`, never from Android's ABI list:
-`aarch64`→`arm64`, `x86_64`→`amd64`. `--platform linux/arm64` overrides (used to unpack an arm64
+`aarch64`→`arm64`, `x86_64`→`amd64`, and `armv7l` or `armv8l` (what a 32-bit program is told on a
+64-bit ARM kernel, as on a Wear OS watch)→`arm`, for which an image's `linux/arm/v7` entry is taken.
+`--platform linux/arm64` overrides (used to unpack an arm64
 image on an x86_64 host for measurement only).
 
 ## On-disk layout (`--root`, env `DROIDC_ROOT`, default `$XDG_DATA_HOME/droidc`)

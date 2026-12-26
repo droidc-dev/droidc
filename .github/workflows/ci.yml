@@ -48,26 +48,30 @@ jobs:
     strategy:
       matrix:
         include:
-          - { runner: ubuntu-latest, arch: x86_64 }
-          - { runner: ubuntu-24.04-arm, arch: aarch64 }
+          - { runner: ubuntu-latest, arch: x86_64, musl: x86_64-unknown-linux-musl, gnu: x86_64-unknown-linux-gnu }
+          - { runner: ubuntu-24.04-arm, arch: aarch64, musl: aarch64-unknown-linux-musl, gnu: aarch64-unknown-linux-gnu }
+          # 32-bit ARM (a Wear OS watch): cross-built, and run under qemu's user emulation.
+          - { runner: ubuntu-latest, arch: armv7, musl: armv7-unknown-linux-musleabihf, gnu: armv7-unknown-linux-gnueabihf, run: qemu-arm }
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          targets: ${{ matrix.arch }}-unknown-linux-musl
+          targets: ${{ matrix.musl }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: musl-${{ matrix.arch }}
-      # zig cc is the C compiler for ring/zstd-sys: no musl-gcc package, same recipe on both archs.
+      # zig cc is the C compiler for ring/zstd-sys: no musl-gcc package, same recipe on every arch.
       - run: pip install --break-system-packages ziglang==0.13.0 cargo-zigbuild
-      - run: cargo zigbuild --release --target ${{ matrix.arch }}-unknown-linux-musl -p droidc
+      - if: matrix.run != ''
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user
+      - run: cargo zigbuild --release --target ${{ matrix.musl }} -p droidc
       - name: Check the binary is static
         run: |
-          f=target/${{ matrix.arch }}-unknown-linux-musl/release/droidc
+          f=target/${{ matrix.musl }}/release/droidc
           file "$f"
           file "$f" | grep -q 'statically linked'
-          "$f" --version
+          ${{ matrix.run }} "$f" --version
           mkdir -p dist && cp "$f" dist/droidc-${{ matrix.arch }}-linux-musl
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -81,10 +85,10 @@ jobs:
         run: cargo test -p cgshim -p ifshim -p usbshim -p bufshim -p xrshim
       - name: Build the shims (glibc)
         run: |
-          rustup target add ${{ matrix.arch }}-unknown-linux-gnu
+          rustup target add ${{ matrix.gnu }}
           for shim in cgshim ifshim usbshim bufshim xrshim; do
-            cargo zigbuild --release --target ${{ matrix.arch }}-unknown-linux-gnu.2.28 -p $shim
-            so=target/${{ matrix.arch }}-unknown-linux-gnu/release/lib$shim.so
+            cargo zigbuild --release --target ${{ matrix.gnu }}.2.28 -p $shim
+            so=target/${{ matrix.gnu }}/release/lib$shim.so
             file "$so"
             ! objdump -T "$so" | grep -E 'GLIBC_2\.(29|[3-9][0-9])'
             cp "$so" dist/$shim-${{ matrix.arch }}.so
@@ -118,7 +122,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          targets: aarch64-linux-android,x86_64-linux-android
+          targets: aarch64-linux-android,x86_64-linux-android,armv7-linux-androideabi
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: android
@@ -127,14 +131,17 @@ jobs:
         with:
           ndk-version: r27c
       - run: cargo install cargo-ndk --locked
-      - name: Build both ABIs
+      - name: Build every ABI
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
-        run: cargo ndk -t arm64-v8a -t x86_64 --platform 26 build --release -p droidc
+        run: cargo ndk -t arm64-v8a -t x86_64 -t armeabi-v7a --platform 26 build --release -p droidc
       - name: Check binaries
         run: |
           NM=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm
           mkdir -p dist
+          f=target/armv7-linux-androideabi/release/droidc
+          file "$f"; file "$f" | grep -q 'ELF 32-bit.*ARM.*interpreter /system/bin/linker,'
+          cp "$f" dist/droidc-armv7-linux-android
           for t in aarch64 x86_64; do
             f=target/$t-linux-android/release/droidc
             file "$f"; file "$f" | grep -q 'linker64'
@@ -152,6 +159,10 @@ jobs:
         with:
           name: droidc-x86_64-linux-android
           path: dist/droidc-x86_64-linux-android
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: droidc-armv7-linux-android
+          path: dist/droidc-armv7-linux-android
 
   engine-artifact:
     needs: [build, android]
@@ -185,7 +196,8 @@ jobs:
           export DROIDC_HOST_LINK_PROTOCOL
           scripts/pack-engine-artifact.sh dist engine-oci
           jq -e '([.manifests[].platform] | sort_by(.architecture)) ==
-            [{"os":"android","architecture":"amd64"},{"os":"android","architecture":"arm64"}]' engine-oci/index.json
+            [{"os":"android","architecture":"amd64"},{"os":"android","architecture":"arm","variant":"v7"},
+             {"os":"android","architecture":"arm64"}]' engine-oci/index.json
           for digest in $(jq -r '.manifests[].digest | ltrimstr("sha256:")' engine-oci/index.json); do
             jq -e '.artifactType == "application/vnd.droidc.engine.v1" and
               ([.layers[].mediaType] | all(. == "application/octet-stream")) and

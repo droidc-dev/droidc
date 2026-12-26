@@ -4,7 +4,7 @@
 //!
 //! Variadic libc functions (`open`, `openat`, `ioctl`) cannot be defined in stable Rust, so they are
 //! declared with their fixed arguments, the optional one included (as in cgshim and usbshim). On
-//! x86_64 and aarch64 Linux a variadic call passes integer arguments exactly like a fixed one.
+//! x86_64, aarch64 and 32-bit ARM Linux a variadic call passes integer arguments exactly like a fixed one.
 //!
 //! Nothing here allocates: every `open`, `ioctl` and `epoll_ctl` of the process passes through
 //! (see droidc #221 for what an allocation in such a place costs).
@@ -274,6 +274,27 @@ type IoctlFn = unsafe extern "C" fn(c_int, c_ulong, usize) -> c_int;
 /// Called as libc's `ioctl`; `arg` is what the request takes.
 #[no_mangle]
 pub unsafe extern "C" fn ioctl(fd: c_int, request: c_ulong, arg: usize) -> c_int {
+    let real = real!("ioctl", IoctlFn);
+    // SAFETY: the caller's arguments.
+    unsafe { ioctl_with(real, fd, request, arg) }
+}
+
+/// What a 32-bit program built for 64-bit time calls in place of `ioctl` (glibc renames it there), as
+/// Debian's armhf programs are.
+///
+/// # Safety
+/// As [`ioctl`].
+#[cfg(target_pointer_width = "32")]
+#[no_mangle]
+pub unsafe extern "C" fn __ioctl_time64(fd: c_int, request: c_ulong, arg: usize) -> c_int {
+    let real = real!("__ioctl_time64", IoctlFn).or_else(|| real!("ioctl", IoctlFn));
+    // SAFETY: the caller's arguments.
+    unsafe { ioctl_with(real, fd, request, arg) }
+}
+
+/// # Safety
+/// As [`ioctl`]; `real` is libc's function for the name the caller used.
+unsafe fn ioctl_with(real: Option<IoctlFn>, fd: c_int, request: c_ulong, arg: usize) -> c_int {
     let req = request;
     if (req == udmabuf::CREATE || req == udmabuf::CREATE_LIST) && arg != 0 && is_marker(fd) {
         if req == udmabuf::CREATE {
@@ -293,7 +314,7 @@ pub unsafe extern "C" fn ioctl(fd: c_int, request: c_ulong, arg: usize) -> c_int
         };
         return whole_memfd(item.memfd, item.offset, item.size, head.flags);
     }
-    let Some(real) = real!("ioctl", IoctlFn) else {
+    let Some(real) = real else {
         return fail(libc::ENOSYS);
     };
     // SAFETY: the real function, with the caller's arguments.
