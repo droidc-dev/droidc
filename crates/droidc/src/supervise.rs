@@ -1967,6 +1967,13 @@ fn activate_graphical_session(
                 eprintln!("warn: resetting {unit}: {e}");
             }
         }
+        // A portal that started before this session (a host may let it start with only terminals open)
+        // has no display and chose its backends for no desktop. One that is not running stays that way.
+        let (dest, path, iface, m) = manager("TryRestartUnit");
+        if let Err(e) = c.call_method(dest, path, iface, m.as_str(), &(PORTAL_FRONTEND, "replace"))
+        {
+            eprintln!("warn: restarting {PORTAL_FRONTEND} for the session: {e}");
+        }
         if target == GraphicalTarget::Session {
             return Ok(());
         }
