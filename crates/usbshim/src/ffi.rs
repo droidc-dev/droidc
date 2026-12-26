@@ -2,7 +2,7 @@
 //! which replaces a placeholder usbfs node with the fd the host sends.
 //!
 //! Variadic libc functions (`open`, `openat`) cannot be defined in stable Rust, so they are declared
-//! with their fixed arguments, the mode included (as in cgshim). On x86_64 and aarch64 Linux a
+//! with their fixed arguments, the mode included (as in cgshim). On x86_64, aarch64 and 32-bit ARM Linux a
 //! variadic call passes integer arguments exactly like a fixed one, so the callee reads the same
 //! registers; a caller that passed no mode leaves garbage in it, which only `O_CREAT` and
 //! `O_TMPFILE` look at, and the real function gets it unchanged.

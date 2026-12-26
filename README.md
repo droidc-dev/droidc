@@ -38,6 +38,11 @@ cargo ndk -t arm64-v8a -t x86_64 --platform 26 build --release -p droidc
 # -> target/aarch64-linux-android/release/droidc, target/x86_64-linux-android/release/droidc
 ```
 
+For a device whose programs are 32-bit ARM (most Wear OS watches), add the target
+`armv7-linux-androideabi` and `-t armeabi-v7a`; the guest side is `armv7-unknown-linux-musleabihf` and
+the shims `armv7-unknown-linux-gnueabihf`. CI builds these and runs the static binary under qemu; no
+integration test runs there, and nothing 32-bit has run on a device yet.
+
 `zig cc` is the C compiler for `ring` and `zstd-sys`; it needs no musl-gcc packages and no NDK, and
 works the same on x86_64 and arm64 GitHub runners (see `.github/workflows/ci.yml`).
 

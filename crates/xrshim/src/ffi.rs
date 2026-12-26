@@ -96,7 +96,10 @@ fn now() -> i64 {
         tv_nsec: 0,
     };
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    ts.tv_sec * 1_000_000_000 + ts.tv_nsec
+    // 32 bits each on 32-bit ARM.
+    #[allow(clippy::unnecessary_cast)]
+    let (sec, nsec) = (ts.tv_sec as i64, ts.tv_nsec as i64);
+    sec * 1_000_000_000 + nsec
 }
 
 fn copy_str<const N: usize>(into: &mut [c_char; N], s: &str) {
