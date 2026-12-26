@@ -254,7 +254,8 @@ the host already owns the process, so there is no peer to check and nothing to l
   one request line per connection to the host with an `id`; the host answers with `progress` lines and one
   `reply` carrying that `id`, which go back to that command. Only `adb-pair`, `adb-port`, `usb-list` and `usb-ask` are passed on.
   `droidc adb pair` asks the host to open Wireless debugging and take the pairing code in a notification,
-  then the guest's own `adb` pairs, so the key stays in the guest. Every other `droidc adb ARGS` asks for
+  then the guest's own `adb` pairs, so the key stays in the guest; where an earlier pairing still connects it
+  says so and asks for no code. Every other `droidc adb ARGS` asks for
   Wireless debugging's current port, connects, then runs `adb ARGS`. The adb server listens on
   `localfilesystem:/run/droidc-adb.sock` unless `ADB_SERVER_SOCKET` is set, never TCP 5037.
 

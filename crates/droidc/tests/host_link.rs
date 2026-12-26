@@ -569,6 +569,15 @@ fn droidc_adb_pair_gets_the_code_from_the_host_and_pairs() {
         .spawn()
         .unwrap();
 
+    // It tries to connect first; nothing is paired yet, so Wireless debugging's port is no use.
+    let req = next_of(&mut out, "adb-port");
+    let id = req["id"].as_u64().unwrap();
+    writeln!(
+        to_link,
+        r#"{{"kind":"reply","id":{id},"ok":false,"error":"Wireless debugging is off"}}"#
+    )
+    .unwrap();
+
     let req = next_of(&mut out, "adb-pair");
     let id = req["id"].as_u64().unwrap();
     writeln!(
@@ -614,6 +623,70 @@ fn droidc_adb_pair_gets_the_code_from_the_host_and_pairs() {
     drop(to_link);
     assert!(link.wait().unwrap().success());
     assert!(!socket.exists(), "the link removes its socket when it ends");
+}
+
+#[test]
+fn droidc_adb_pair_asks_for_no_code_where_a_pairing_still_connects() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("link.sock");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let log = dir.path().join("adb-calls");
+    std::fs::write(
+        bin.join("adb"),
+        format!(
+            "#!/bin/sh\necho \"$*\" >> {}\ncase \"$1\" in connect) echo \"connected to $2\";; esac\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(bin.join("adb"), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut link = droidc_in(dir.path())
+        .arg("host-link")
+        .env("DROIDC_HOST_LINK_SOCKET", &socket)
+        .env("DROIDC_GSETTINGS", "/bin/true")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(link.stdout.take().unwrap());
+    let mut to_link = link.stdin.take().unwrap();
+    assert_eq!(next_json(&mut out)["kind"], "ready");
+
+    let pair = droidc_in(dir.path())
+        .args(["adb", "pair"])
+        .env("DROIDC_HOST_LINK_SOCKET", &socket)
+        .env("HOME", dir.path())
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let req = next_of(&mut out, "adb-port");
+    let id = req["id"].as_u64().unwrap();
+    writeln!(
+        to_link,
+        r#"{{"kind":"reply","id":{id},"ok":true,"port":41000}}"#
+    )
+    .unwrap();
+
+    let done = pair.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&done.stdout);
+    assert!(done.status.success(), "{stdout}");
+    assert!(
+        stdout.contains("Already paired. Connected to this device at 127.0.0.1:41000"),
+        "{stdout}"
+    );
+    // No pairing was asked of the host or of adb.
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap().trim(),
+        "connect 127.0.0.1:41000"
+    );
+    drop(to_link);
+    assert!(link.wait().unwrap().success());
 }
 
 #[test]
