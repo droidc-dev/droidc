@@ -60,6 +60,10 @@ pub struct Cgroups {
     /// What the last full pass saw, for [`Cgroups::poll`] to tell a quiet tick by.
     last_pids: Vec<i32>,
     last_dirs: Vec<PathBuf>,
+    /// Each of `last_dirs`' modification time, read before the directory was listed.
+    dir_stamps: Vec<Option<Stamp>>,
+    /// Each `cgroup.procs`' time and size, read before the file was.
+    procs_stamps: HashMap<PathBuf, Stamp>,
     last_full: Option<std::time::Instant>,
 }
 
@@ -106,10 +110,27 @@ fn all_pids() -> Vec<i32> {
         .unwrap_or_default()
 }
 
+/// A file's or directory's modification time and size: what one `stat` says of whether it changed.
+/// Timestamps are as coarse as the kernel's tick, so a change can hide behind an equal stamp; a full
+/// pass reads everything again.
+type Stamp = (std::time::SystemTime, u64);
+
+fn stamp(p: &Path) -> Option<Stamp> {
+    let m = fs::metadata(p).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
 fn cgroup_dirs(root: &Path) -> Vec<PathBuf> {
+    cgroup_dirs_stamped(root).0
+}
+
+/// The cgroup directories under `root`, and each one's [`stamp`] from before it was listed.
+fn cgroup_dirs_stamped(root: &Path) -> (Vec<PathBuf>, Vec<Option<Stamp>>) {
     let mut out = vec![];
+    let mut stamps = vec![];
     let mut stack = vec![root.to_path_buf()];
     while let Some(d) = stack.pop() {
+        let at = stamp(&d);
         let Ok(rd) = fs::read_dir(&d) else { continue };
         for e in rd.flatten() {
             if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
@@ -117,8 +138,9 @@ fn cgroup_dirs(root: &Path) -> Vec<PathBuf> {
             }
         }
         out.push(d);
+        stamps.push(at);
     }
-    out
+    (out, stamps)
 }
 
 fn listed_pids(text: &str) -> impl Iterator<Item = i32> + '_ {
@@ -139,6 +161,8 @@ impl Cgroups {
             env_ids: HashMap::new(),
             last_pids: Vec::new(),
             last_dirs: Vec::new(),
+            dir_stamps: Vec::new(),
+            procs_stamps: HashMap::new(),
             last_full: None,
         }
     }
@@ -154,17 +178,30 @@ impl Cgroups {
     /// One tick of [`Cgroups::run`]. Reading every process's `stat` is what a tick costs (each
     /// read is a slow syscall under proot, and `/proc` holds every container's processes), so a
     /// tick that finds the same PIDs and cgroups as the last full pass, and no new attachment,
-    /// only looks for kill requests. Returns whether it made a full pass.
+    /// only looks for kill requests. Between full passes it also asks only whether each directory
+    /// and `cgroup.procs` changed (one `stat` each) before listing or reading it again. Returns
+    /// whether it made a full pass.
     pub fn poll(&mut self) -> bool {
-        let dirs = cgroup_dirs(&self.root);
-        let attached = self.claim_written_pids(&dirs);
+        let recent = self
+            .last_full
+            .is_some_and(|t| t.elapsed() < FULL_PASS_EVERY);
+        let dirs = if recent && self.dirs_unchanged() {
+            self.last_dirs.clone()
+        } else {
+            let (dirs, stamps) = cgroup_dirs_stamped(&self.root);
+            self.dir_stamps = stamps;
+            // A full pass sets `last_dirs`; until then these stamps must not vouch for another list.
+            if dirs != self.last_dirs {
+                self.last_dirs.clear();
+            }
+            dirs
+        };
+        let attached = self.claim_written_pids(&dirs, recent);
         let mut pids = all_pids();
         pids.sort_unstable();
         let quiet = !attached
             && self.looked_empty.is_empty()
-            && self
-                .last_full
-                .is_some_and(|t| t.elapsed() < FULL_PASS_EVERY)
+            && recent
             && pids == self.last_pids
             && dirs == self.last_dirs;
         if quiet {
@@ -191,7 +228,8 @@ impl Cgroups {
 
     fn tick_inner(&mut self) {
         let dirs = cgroup_dirs(&self.root);
-        self.claim_written_pids(&dirs);
+        self.dir_stamps.clear();
+        self.claim_written_pids(&dirs, false);
         // Sample /proc after reading the attachments: a live PID written during a
         // poll must not be discarded just because it missed an earlier snapshot.
         let mut pids = all_pids();
@@ -235,11 +273,34 @@ impl Cgroups {
     }
 
     /// pids newly appended to some `cgroup.procs` move into that directory. Returns whether any did.
-    fn claim_written_pids(&mut self, dirs: &[PathBuf]) -> bool {
+    /// Whether every directory of the last listing still has the stamp it had before it was listed.
+    fn dirs_unchanged(&self) -> bool {
+        !self.last_dirs.is_empty()
+            && self.dir_stamps.len() == self.last_dirs.len()
+            && self
+                .last_dirs
+                .iter()
+                .zip(&self.dir_stamps)
+                .all(|(d, was)| was.is_some() && stamp(d) == *was)
+    }
+
+    /// With `trust_stamps`, a `cgroup.procs` whose stamp is the one it had when last read is not
+    /// read again.
+    fn claim_written_pids(&mut self, dirs: &[PathBuf], trust_stamps: bool) -> bool {
         let mut any = false;
         for d in dirs {
-            let Ok(text) = fs::read_to_string(d.join("cgroup.procs")) else {
+            let file = d.join("cgroup.procs");
+            let at = stamp(&file);
+            if trust_stamps && at.is_some() && self.procs_stamps.get(d) == at.as_ref() {
                 continue;
+            }
+            let Ok(text) = fs::read_to_string(&file) else {
+                self.procs_stamps.remove(d);
+                continue;
+            };
+            match at {
+                Some(at) => self.procs_stamps.insert(d.clone(), at),
+                None => self.procs_stamps.remove(d),
             };
             let now: HashSet<i32> = listed_pids(&text).collect();
             let seen = self.seen.entry(d.clone()).or_default();
@@ -265,12 +326,17 @@ impl Cgroups {
             }
         }
         self.seen.retain(|d, _| dirs.contains(d));
+        self.procs_stamps.retain(|d, _| dirs.contains(d));
         any
     }
 
     fn kill_requested(&mut self, dirs: &[PathBuf]) {
         for d in dirs {
             let f = d.join("cgroup.kill");
+            // Empty, as it is left once handled, or absent: nothing to read.
+            if fs::metadata(&f).map_or(true, |m| m.len() == 0) {
+                continue;
+            }
             if fs::read_to_string(&f)
                 .map(|s| s.trim() == "1")
                 .unwrap_or(false)
@@ -490,7 +556,7 @@ mod tests {
         for _ in 0..3 {
             let unit = cgroup(&slice, "quick.service");
             let dirs = cgroup_dirs(r.path());
-            cg.claim_written_pids(&dirs);
+            cg.claim_written_pids(&dirs, false);
             let mut c = Command::new("true").spawn().unwrap();
             append(&unit, c.id());
             assert!(c.wait().unwrap().success());
@@ -533,6 +599,32 @@ mod tests {
             "emptiness waits a tick: that tick must not be skipped"
         );
         assert!(!populated(&a));
+    }
+
+    #[test]
+    fn a_quiet_poll_still_sees_a_new_cgroup_and_a_kill_request() {
+        let _lock = crate::supervise::CHILD_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let r = tempfile::tempdir().unwrap();
+        let a = cgroup(r.path(), "a.slice");
+        let mut cg = Cgroups::new(r.path(), Scope::Any);
+        let mut c = sleeper(None);
+        append(&a, c.id());
+        assert!(cg.poll());
+        // A cgroup made after the listing, with a process in it, is found on the next poll.
+        let b = cgroup(&a, "b.service");
+        let mut d = sleeper(None);
+        append(&b, d.id());
+        assert!(cg.poll(), "a new cgroup's attachment is not a quiet tick");
+        assert!(populated(&b));
+        // A kill request is read on a quiet tick too.
+        fs::write(b.join("cgroup.kill"), "1").unwrap();
+        cg.poll();
+        d.wait().unwrap();
+        assert_eq!(fs::read_to_string(b.join("cgroup.kill")).unwrap(), "");
+        c.kill().unwrap();
+        c.wait().unwrap();
     }
 
     #[test]
