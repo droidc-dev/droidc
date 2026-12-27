@@ -84,6 +84,92 @@ struct Bus {
     next_no_job: u32,
 }
 
+/// The socket services notify the manager on (`$NOTIFY_SOCKET`), in the manager's directory.
+const NOTIFY: &str = "notify";
+
+/// The line of a `passwd(5)` or `group(5)` file whose third field is `id`, split at its colons.
+fn id_line(file: &str, id: u32) -> Option<Vec<String>> {
+    let id = id.to_string();
+    std::fs::read_to_string(file).ok()?.lines().find_map(|l| {
+        let fields: Vec<&str> = l.split(':').collect();
+        (fields.get(2) == Some(&id.as_str()))
+            .then(|| fields.into_iter().map(String::from).collect())
+    })
+}
+
+/// A value of `os-release(5)`, without its quotes.
+fn os_value(text: &str, key: &str) -> Option<String> {
+    text.lines().find_map(|l| {
+        let v = l.trim().strip_prefix(key)?.strip_prefix('=')?;
+        let v = v.trim_matches(|c| c == '"' || c == '\'');
+        (!v.is_empty()).then(|| v.to_string())
+    })
+}
+
+/// What specifiers expand to for the guest's user: `%t` and `%h` in a unit's paths, and the rest
+/// of `systemd.unit(5)`'s table. A fact the guest doesn't have stays unset, and only a unit that
+/// asks for it fails.
+fn facts(root: UnitName) -> SpecContext {
+    let dir = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let line = |p: &str| {
+        std::fs::read_to_string(p)
+            .ok()
+            .map(|s| s.trim().replace('-', ""))
+            .filter(|s| !s.is_empty())
+    };
+    let uid = rustix::process::getuid().as_raw();
+    let gid = rustix::process::getgid().as_raw();
+    let user = id_line("/etc/passwd", uid);
+    let field = |n: usize| {
+        user.as_ref()
+            .and_then(|u| u.get(n).cloned())
+            .filter(|v| !v.is_empty())
+    };
+    let uname = rustix::system::uname();
+    let text =
+        |c: &std::ffi::CStr| Some(c.to_string_lossy().into_owned()).filter(|s| !s.is_empty());
+    let os = std::fs::read_to_string("/etc/os-release")
+        .or_else(|_| std::fs::read_to_string("/usr/lib/os-release"))
+        .unwrap_or_default();
+    let mut f = SpecContext::for_unit(root, Scope::User);
+    f.uid = Some(uid);
+    f.gid = Some(gid);
+    f.user_name = std::env::var("USER")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| field(0));
+    f.group_name = id_line("/etc/group", gid).and_then(|g| g.first().cloned());
+    f.home = dir("HOME").or_else(|| field(5).map(PathBuf::from));
+    f.shell = std::env::var("SHELL")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| field(6));
+    f.xdg_runtime_dir = crate::supervise::runtime_dir().ok();
+    f.xdg_state_home = dir("XDG_STATE_HOME");
+    f.xdg_cache_home = dir("XDG_CACHE_HOME");
+    f.xdg_config_home = dir("XDG_CONFIG_HOME");
+    f.hostname = text(uname.nodename());
+    f.machine_id = line("/etc/machine-id");
+    f.boot_id = line("/proc/sys/kernel/random/boot_id");
+    f.kernel_release = text(uname.release());
+    // systemd's names for the two architectures droidc runs on.
+    f.architecture = text(uname.machine()).map(|m| match m.as_str() {
+        "x86_64" => "x86-64".to_string(),
+        "aarch64" => "arm64".to_string(),
+        _ => m,
+    });
+    f.os_id = os_value(&os, "ID");
+    f.os_version_id = os_value(&os, "VERSION_ID");
+    f.os_build_id = os_value(&os, "BUILD_ID");
+    f.os_image_id = os_value(&os, "IMAGE_ID");
+    f.os_image_version = os_value(&os, "IMAGE_VERSION");
+    f
+}
+
 fn sub_state(name: &str, active: ActiveState) -> &'static str {
     match active {
         ActiveState::Failed => "failed",
@@ -123,9 +209,9 @@ impl Manager {
             process_environment: std::env::vars().collect(),
             home: std::env::var_os("HOME").map(PathBuf::from),
             shell: std::env::var("SHELL").ok(),
-            notify_socket: None,
+            notify_socket: Some(dir.join(NOTIFY)),
             host: Host::default(),
-            facts: SpecContext::for_unit(root.clone(), Scope::User),
+            facts: facts(root.clone()),
         };
         let mut runner = Runner::new(graph, config).context("user manager")?;
         if has_timers {
@@ -658,6 +744,18 @@ mod tests {
     }
 
     #[test]
+    fn specifiers_have_the_user_s_facts() {
+        let f = facts(UnitName::parse("a.service").unwrap());
+        assert_eq!(f.uid, Some(rustix::process::getuid().as_raw()));
+        assert!(f.xdg_runtime_dir.is_some(), "%t has a value");
+        assert!(f.kernel_release.is_some(), "%v has a value");
+        let os = "NAME=\"Fedora Linux\"\nID=fedora\nVERSION_ID=\"45\"\nIDX=no\n";
+        assert_eq!(os_value(os, "ID").as_deref(), Some("fedora"));
+        assert_eq!(os_value(os, "VERSION_ID").as_deref(), Some("45"));
+        assert_eq!(os_value(os, "BUILD_ID"), None);
+    }
+
+    #[test]
     fn no_timers_means_no_manager_and_no_file() {
         let d = tempfile::tempdir().unwrap();
         let units = d.path().join("units");
@@ -777,6 +875,20 @@ mod tests {
             "broken.service",
             "[Service]\nType=oneshot\nExecStart=/bin/false\n",
         );
+        // `%U` and `%t` are the user's, and a `Type=notify` service is given a socket to say it
+        // is ready on.
+        unit(
+            "paths.service",
+            "[Service]\nType=oneshot\nExecStart=/bin/sh -c 'echo %U %t >> DIR/paths'\n",
+        );
+        let notify = std::process::Command::new("systemd-notify")
+            .arg("--version")
+            .output()
+            .is_ok();
+        unit(
+            "ready.service",
+            "[Service]\nType=notify\nNotifyAccess=all\nExecStart=/bin/sh -c 'systemd-notify --ready; exec sleep 60'\n",
+        );
         // What a `Type=dbus` service requires, as a session's own units have it. The bus is
         // already there, and rookery takes a socket unit as up.
         unit("dbus.socket", "[Socket]\nListenStream=DIR/run/bus\n");
@@ -801,13 +913,15 @@ mod tests {
                     m.step();
                 }
                 // Stop what is still running.
-                let _ = m.job("named.service", JobType::Stop, "replace");
-                let named = UnitName::parse("named.service").unwrap();
-                let deadline = Instant::now() + Duration::from_secs(10);
-                while m.runner.executor().active_state(&named) != ActiveState::Inactive
-                    && Instant::now() < deadline
-                {
-                    m.step();
+                for name in ["named.service", "ready.service"] {
+                    let _ = m.job(name, JobType::Stop, "replace");
+                    let unit = UnitName::parse(name).unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while m.runner.executor().active_state(&unit) != ActiveState::Inactive
+                        && Instant::now() < deadline
+                    {
+                        m.step();
+                    }
                 }
             })
         };
@@ -895,6 +1009,25 @@ mod tests {
             std::fs::read_to_string(d.path().join("hello")).unwrap(),
             "hi\n"
         );
+        // Specifiers in a command line have the user's values.
+        let job = call("StartUnit", "paths.service").unwrap();
+        assert_eq!(result_of(&job), "done");
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("paths")).unwrap(),
+            format!(
+                "{} {}\n",
+                rustix::process::getuid().as_raw(),
+                crate::supervise::runtime_dir().unwrap().display()
+            )
+        );
+        // A service that says it is ready is started then, not when its start times out.
+        if notify {
+            let job = call("StartUnit", "ready.service").unwrap();
+            assert_eq!(result_of(&job), "done");
+            assert_eq!(state("ready.service"), "active");
+        } else {
+            eprintln!("skipped: no systemd-notify");
+        }
         // One that fails says so; one that isn't there is refused by name.
         let job = call("StartUnit", "broken.service").unwrap();
         assert_eq!(result_of(&job), "failed");
