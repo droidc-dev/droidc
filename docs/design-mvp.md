@@ -785,6 +785,10 @@ started by the supervisor and by bus activation: the manager doesn't start `defa
   manager asks the bus four times a second while one is starting. Such a unit requires
   `dbus.socket`, as under systemd, so the image's unit of that name must be there; rookery takes a
   socket unit as up without listening on it, and the bus is the keeper's.
+- A `Type=notify` service is given `$NOTIFY_SOCKET` (`$XDG_RUNTIME_DIR/droidc/notify`) and
+  counts as started when it says `READY=1` there. Specifiers have the user's values: `%t` is
+  `$XDG_RUNTIME_DIR`, `%h` the home directory, `%U` and `%u` the user, and the machine's and
+  `os-release`'s for the rest.
 - With no timer enabled and nothing to answer on, it exits at once. The timers are read at start:
   one enabled later runs when the container's services next start, or when it is started by name.
 - After each step it writes when the next timer elapses to `$XDG_RUNTIME_DIR/droidc/next-timer`, as
