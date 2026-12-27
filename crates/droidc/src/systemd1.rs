@@ -172,7 +172,8 @@ impl Front {
     /// # Errors
     /// The object couldn't be put on the connection.
     pub fn attach(self: &Arc<Self>, conn: &zbus::blocking::Connection) -> zbus::Result<()> {
-        conn.object_server().at(PATH, self.manager())?;
+        // `systemctl` reads properties with `GetAll("")`, which zbus's own `Properties` refuses.
+        crate::dbus_properties::at(&conn.object_server(), PATH, self.manager())?;
         self.keep(conn, HashSet::new());
         Ok(())
     }
@@ -205,8 +206,11 @@ impl Front {
                     break;
                 }
                 if served.insert(name.clone()) {
-                    let _ =
-                        zbus::block_on(conn.object_server().at(unit_path(name), self.unit(name)));
+                    let _ = zbus::block_on(crate::dbus_properties::serve_at(
+                        conn.object_server(),
+                        unit_path(name),
+                        self.unit(name),
+                    ));
                 }
             }
         }
@@ -280,7 +284,7 @@ impl Manager {
     /// caller is about to ask there. One that is there already stays.
     async fn serve(&self, server: &zbus::ObjectServer, unit: &str) -> OwnedObjectPath {
         let path = unit_path(unit);
-        let _ = server.at(&path, self.front.unit(unit)).await;
+        let _ = crate::dbus_properties::serve_at(server, &path, self.front.unit(unit)).await;
         path
     }
 
@@ -596,7 +600,15 @@ pub fn serve_private(front: &Arc<Front>, socket: &std::path::Path) -> std::io::R
                     })
                     .and_then(zbus::blocking::connection::Builder::build);
                 match made {
-                    Ok(c) => front.keep(&c, names.into_iter().collect()),
+                    Ok(c) => {
+                        let server = c.object_server();
+                        let _ = crate::dbus_properties::cover::<Manager, _>(&server, PATH);
+                        for name in &names {
+                            let _ =
+                                crate::dbus_properties::cover::<Unit, _>(&server, unit_path(name));
+                        }
+                        front.keep(&c, names.into_iter().collect());
+                    }
                     Err(e) => {
                         eprintln!("warn: user manager: a connection to the private socket: {e}");
                     }
@@ -636,6 +648,46 @@ mod tests {
             "/org/freedesktop/systemd1/unit/foo_2eservice"
         );
         assert_eq!(job_path(7).as_str(), "/org/freedesktop/systemd1/job/7");
+    }
+
+    /// `systemctl --user status` reads the manager with `GetAll("")`; zbus's own `Properties`
+    /// answers that with "Invalid interface name", which is what a watch's terminal showed.
+    #[test]
+    fn the_manager_answers_properties_read_without_an_interface_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("private");
+        let (front, _requests, _woken) = front().unwrap();
+        serve_private(&front, &socket).unwrap();
+        let client = zbus::blocking::connection::Builder::async_io_unix_stream(
+            UnixStream::connect(&socket).unwrap(),
+        )
+        .p2p()
+        .build()
+        .unwrap();
+        // `cover` runs just after the connection is built, so give it a moment.
+        let mut all = std::collections::HashMap::<String, zbus::zvariant::OwnedValue>::new();
+        for _ in 0..50 {
+            let reply = client.call_method(
+                None::<&str>,
+                PATH,
+                Some("org.freedesktop.DBus.Properties"),
+                "GetAll",
+                &("",),
+            );
+            if let Ok(m) = reply {
+                all = m.body().deserialize().unwrap();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            all.get("SystemState")
+                .and_then(|v| String::try_from(v.clone()).ok())
+                .as_deref(),
+            Some("running"),
+            "{all:?}"
+        );
+        assert!(all.contains_key("Version"));
     }
 
     #[test]
