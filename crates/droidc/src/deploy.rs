@@ -262,6 +262,37 @@ fn seed_var(root: &Root, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// A bootc image's `/root` is a link into `/var` (`var/roothome`) that nothing in the image
+/// creates: a booted system makes it at start. Sessions start in `/root`, and the first one after
+/// an install found no such directory and began in `/`. Makes the directory the link names, when it
+/// is under `/var` and missing. Best effort.
+fn ensure_root_home(root: &Root, id: &str) {
+    let link = root.deployment(id).join("rootfs/root");
+    let Ok(target) = fs::read_link(&link) else {
+        return;
+    };
+    let Some(rest) = target
+        .strip_prefix("var")
+        .or_else(|_| target.strip_prefix("/var"))
+        .ok()
+        .filter(|r| {
+            !r.as_os_str().is_empty()
+                && r.components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+        })
+    else {
+        return;
+    };
+    let home = root.var().join(rest);
+    if home.exists() {
+        return;
+    }
+    if fs::create_dir_all(&home).is_ok() {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&home, fs::Permissions::from_mode(0o700));
+    }
+}
+
 /// Beside `deployment.json`: `/usr/etc`'s modes as unpack left them, recorded before `/usr/etc` is
 /// sealed, for the next `/etc` merge (see [`etcmerge::PristineModes`]).
 const USR_ETC_MODES: &str = "usr-etc-modes.json";
@@ -378,6 +409,7 @@ fn shared_inodes(root: &Root, id: &str) -> HashSet<(u64, u64)> {
 /// Commit: seed var, `previous` := old current, `current` := new, drop PENDING.
 fn finish_switch(root: &Root, p: &Pending) -> Result<()> {
     seed_var(root, &p.id)?;
+    ensure_root_home(root, &p.id);
     seal_usr(root, &p.id);
     if let Some(prev) = &p.prev {
         if prev != &p.id && root.deployment(prev).join("deployment.json").is_file() {
@@ -2856,6 +2888,53 @@ mod tests {
         }
         // A reference that doesn't parse is an error, never a reason to skip the check.
         assert!(upgrade_stays_unverified(&policy, "").is_err());
+    }
+
+    #[test]
+    fn the_directory_root_links_to_in_var_is_made_when_missing() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path().join("root"));
+        let rootfs = root.deployment("a").join("rootfs");
+        fs::create_dir_all(&rootfs).unwrap();
+        fs::create_dir_all(root.var()).unwrap();
+
+        // A bootc image: /root -> var/roothome, which nothing in the image creates.
+        symlink("var/roothome", rootfs.join("root")).unwrap();
+        ensure_root_home(&root, "a");
+        let home = root.var().join("roothome");
+        assert!(home.is_dir());
+        assert_eq!(
+            fs::metadata(&home).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        // One that is there keeps what it has.
+        fs::write(home.join("kept"), "x").unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o750)).unwrap();
+        ensure_root_home(&root, "a");
+        assert!(home.join("kept").is_file());
+        assert_eq!(
+            fs::metadata(&home).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+
+        // A link that leaves /var, or a real /root, makes nothing.
+        for (id, target) in [("b", "var/../../outside"), ("c", "/srv/root"), ("e", "var")] {
+            let rootfs = root.deployment(id).join("rootfs");
+            fs::create_dir_all(&rootfs).unwrap();
+            symlink(target, rootfs.join("root")).unwrap();
+            ensure_root_home(&root, id);
+        }
+        fs::create_dir_all(root.deployment("f").join("rootfs/root")).unwrap();
+        ensure_root_home(&root, "f");
+        assert!(!d.path().join("outside").exists());
+        let made: Vec<_> = fs::read_dir(root.var())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(made, ["roothome"]);
     }
 
     #[test]
