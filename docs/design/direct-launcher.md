@@ -87,13 +87,14 @@ droidc-launch [-r ROOTFS] [-b HOST[:GUEST][!]]... [-w CWD] [-0 | -i UID:GID] [--
               [--hook GUESTPATH] [--trace] [--argv0 NAME] [--] PROGRAM [ARGS...]
 ```
 
-The root, the host side of each bind and `--l2s-dir` are taken by their real paths, symlinks
-followed (Android's app directory is reached through `/data/user/0`, droidc's tree through
+The root and the host side of each bind are taken by their real paths, symlinks followed (Android's app directory is reached through `/data/user/0`, droidc's tree through
 `current`): the kernel names a working directory by its real path, and a relative path must find
 its way back into the guest from it.
 
 `--l2s-dir` is proot's `PROOT_L2S_DIR`: the host directory, on the tree's filesystem, where the
-files behind new hard links go; without it they sit next to the file. `--l2s-prefix` picks which of
+files behind new hard links go; without it they sit next to the file. It is written into the
+links as given: proot resolves a chain as guest paths, so Selkie binds the directory at its own
+path, and both launchers then read the same chain. `--l2s-prefix` picks which of
 proot's two names new chains get (Termux's `.l2s.` unless said).
 
 `--kill-on-exit` and `--sysvipc` are accepted and do nothing. `--hook` names the guest path of

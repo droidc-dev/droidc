@@ -372,10 +372,9 @@ unsafe fn options(
                 }
                 st.cfg.l2s_prefix = v;
             }
-            b"--l2s-dir" => {
-                let dir = value(&mut i);
-                st.cfg.l2s_dir = real(arena, dir);
-            }
+            // As given, not by its real path: proot resolves a chain's targets as guest paths, so
+            // Selkie binds this directory at its own path, and the targets must say that path.
+            b"--l2s-dir" => st.cfg.l2s_dir = value(&mut i),
             b"--trace" => st.trace = true,
             b"--kill-on-exit" | b"--sysvipc" => {}
             _ if a.first() == Some(&b'-') => die(&[b"unknown option ", a]),
