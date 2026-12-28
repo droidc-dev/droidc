@@ -60,7 +60,8 @@ if [ -n "${DROIDC_LAUNCH_BIN:-}" ]; then
     [ "$("${direct_plain[@]}" -- /usr/bin/sha256sum "$guest" | cut -d ' ' -f 1)" = "$(sha256sum "$host" | cut -d ' ' -f 1)" ] \
       || fail "direct: the guest does not read the patched $guest"
   done < <(echo "$SPEC" | jq -r '.data.launcher.patched[] as $g | .data.binds[] | select(.guest == $g) | [.host, .guest] | @tsv')
-  DIRECT=("$LAUNCH" --link2symlink -0 -r "$(echo "$SPEC" | jq -r .data.rootfs)" -w /)
+  # New hard links get the prefix this proot reads (see DROIDC_L2S_PREFIX above); Selkie's are Termux's.
+  DIRECT=("$LAUNCH" --link2symlink --l2s-prefix "$DROIDC_L2S_PREFIX" -0 -r "$(echo "$SPEC" | jq -r .data.rootfs)" -w /)
   while IFS=$'\t' read -r host guest; do
     DIRECT+=(-b "$host:$guest")
   done < <(echo "$SPEC" | jq -r '.data.binds[] | [.host, .guest] | @tsv')
@@ -89,6 +90,20 @@ $(direct /usr/bin/readlink -f /usr/bin/readlink)" ] || fail "direct: identity an
     || fail "direct write"
   [ "$OUT" = written ] || fail "direct write: $OUT"
   [ "$(cat "$ROOT/var/tmp/direct/moved")" = written ] || fail "direct: the write is not in the container's /var"
+  # Hard links: made as proot's link2symlink makes them (Android refuses link(2) to an app), so that
+  # the two launchers read each other's.
+  OUT=$(direct /bin/sh -c 'cd /var/tmp/direct && echo linked > a && ln a b && ln b c && stat -c "%h %F" a c && rm a && stat -c %h b && cat c') \
+    || fail "direct hard links"
+  [ "$OUT" = "3 regular file
+3 regular file
+2
+linked" ] || fail "direct hard links: $OUT"
+  [ "$(readlink "$ROOT/var/tmp/direct/b")" = "$ROOT_REAL/var/tmp/direct/${DROIDC_L2S_PREFIX}a0001" ] \
+    || fail "direct: a hard link is not a link2symlink chain: $(readlink "$ROOT/var/tmp/direct/b")"
+  # (Ubuntu's proot has no link2symlink to compare with; Selkie's emulator test runs both launchers
+  # on one tree.)
+  OUT=$(direct /bin/sh -c 'cd /var/tmp/direct && rm b c && ls -A') || fail "direct: removing hard links"
+  [ "$OUT" = moved ] || fail "direct: hard links left files behind: $OUT"
   rm -rf "$ROOT/var/tmp/direct" "$ROOT/var/log"
   if direct /usr/bin/flatpak --version 2>/dev/null; then
     direct /usr/bin/flatpak remotes >/dev/null || fail "direct flatpak remotes"

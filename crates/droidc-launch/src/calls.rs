@@ -101,17 +101,6 @@ const STAT: (usize, usize, usize, bool) = (16, 28, 32, true); // st_nlink (u64),
 const STAT: (usize, usize, usize, bool) = (20, 24, 28, false); // st_nlink (u32), st_uid, st_gid
 const STATX: (usize, usize, usize, bool) = (16, 20, 24, false); // stx_nlink, stx_uid, stx_gid
 
-/// The link count a link2symlink data file carries in its name: `.l2s.name0001.0003` has three.
-fn l2s_count(host: &[u8]) -> Option<u32> {
-    let digits = host.rsplit(|&c| c == b'.').next()?;
-    if digits.is_empty() || digits.len() > 9 {
-        return None;
-    }
-    digits.iter().try_fold(0u32, |n, &c| {
-        c.is_ascii_digit().then(|| n * 10 + u32::from(c - b'0'))
-    })
-}
-
 /// Shows the guest the owner it expects: files the app owns belong to the guest's user.
 unsafe fn fix_stat(buf: usize, layout: (usize, usize, usize, bool), nlink: Option<u32>) {
     let (nlink_at, uid_at, gid_at, wide) = layout;
@@ -168,7 +157,7 @@ unsafe fn stat_at(
                 buf,
                 layout,
                 if res.l2s {
-                    l2s_count(&sc.host[..res.len])
+                    crate::l2s::count(&sc.host[..res.len])
                 } else {
                     None
                 },
@@ -704,6 +693,7 @@ pub unsafe fn dispatch(n: usize, a: [usize; 6]) -> Option<isize> {
     // host paths in buffers that outlive the call.
     unsafe {
         let asked = n;
+        let st = state();
         let (n, a) = match modern(n, a) {
             Ok(v) => v,
             Err(r) => return Some(r),
@@ -771,6 +761,25 @@ pub unsafe fn dispatch(n: usize, a: [usize; 6]) -> Option<isize> {
                 Err(e) => e,
             },
             nr::MKDIRAT | nr::MKNODAT => with_at(n, a, 0, Last::Entry),
+            // A name of a link2symlink chain takes one off the chain's count when it goes.
+            nr::UNLINKAT if a[2] & AT_REMOVEDIR == 0 && !st.cfg.l2s_prefix.is_empty() => {
+                match at(a[0], a[1], Last::Entry) {
+                    Err(e) => e,
+                    Ok((mut sc, res)) => {
+                        let chain = (res.dirfd == AT_FDCWD)
+                            .then(|| crate::l2s::chain_of(&st.cfg, &mut sc))
+                            .flatten();
+                        let r = raw(
+                            n,
+                            [res.dirfd as usize, sc.host.as_ptr() as usize, a[2], 0, 0, 0],
+                        );
+                        if let (0, Some(len)) = (r, chain) {
+                            crate::l2s::drop_one(&mut sc, len);
+                        }
+                        r
+                    }
+                }
+            }
             nr::UNLINKAT => with_at(n, a, 0, Last::Entry),
             nr::SYMLINKAT => with_at(n, a, 1, Last::Entry), // the target is text; it stays a guest path
             nr::RENAMEAT | nr::RENAMEAT2 | nr::LINKAT => {
@@ -783,11 +792,20 @@ pub unsafe fn dispatch(n: usize, a: [usize; 6]) -> Option<isize> {
                     Ok(v) => v,
                     Err(e) => return Some(e),
                 };
-                let (to, r2) = match at(a[2], a[3], Last::Entry) {
+                let (mut to, r2) = match at(a[2], a[3], Last::Entry) {
                     Ok(v) => v,
                     Err(e) => return Some(e),
                 };
-                let _ = &mut from;
+                let ours = r1.dirfd == AT_FDCWD && r2.dirfd == AT_FDCWD;
+                if n == nr::LINKAT && ours && !st.cfg.l2s_prefix.is_empty() {
+                    // Under --link2symlink every hard link is a chain, as under proot: the kernel
+                    // refuses the real thing on Android, and a tree is one or the other.
+                    return Some(crate::l2s::link(&st.cfg, &mut from, r1.l2s, &mut to));
+                }
+                // A name of a chain that this replaces takes one off the chain's count.
+                let replaced = (n != nr::LINKAT && ours && (n == nr::RENAMEAT || a[4] == 0))
+                    .then(|| crate::l2s::chain_of(&st.cfg, &mut to))
+                    .flatten();
                 let r = raw(
                     n,
                     [
@@ -799,7 +817,7 @@ pub unsafe fn dispatch(n: usize, a: [usize; 6]) -> Option<isize> {
                         0,
                     ],
                 );
-                if n == nr::LINKAT && r == -EACCES {
+                let r = if n == nr::LINKAT && r == -EACCES {
                     -EPERM // Android's policy denies link(2) to apps; EPERM is what callers fall back on
                 } else if n == nr::RENAMEAT2 && r == -ENOSYS && a[4] == 0 {
                     raw(
@@ -815,7 +833,11 @@ pub unsafe fn dispatch(n: usize, a: [usize; 6]) -> Option<isize> {
                     )
                 } else {
                     r
+                };
+                if let (0, Some(len)) = (r, replaced) {
+                    crate::l2s::drop_one(&mut to, len);
                 }
+                r
             }
             nr::FCHMODAT => with_at(n, [a[0], a[1], a[2], 0, 0, 0], 0, Last::Follow),
             nr::FCHMODAT2 => {
@@ -885,10 +907,10 @@ mod tests {
 
     #[test]
     fn a_link_count_is_read_from_the_data_file_name() {
-        assert_eq!(l2s_count(b"/d/.l2s.name0001.0003"), Some(3));
-        assert_eq!(l2s_count(b"/d/.l2s.name0001.12345"), Some(12345));
-        assert_eq!(l2s_count(b"/d/.l2s.name0001."), None);
-        assert_eq!(l2s_count(b"/d/.l2s.name0001.x2"), None);
+        assert_eq!(crate::l2s::count(b"/d/.l2s.name0001.0003"), Some(3));
+        assert_eq!(crate::l2s::count(b"/d/.l2s.name0001.12345"), Some(12345));
+        assert_eq!(crate::l2s::count(b"/d/.l2s.name0001."), None);
+        assert_eq!(crate::l2s::count(b"/d/.l2s.name0001.x2"), None);
     }
 
     #[test]

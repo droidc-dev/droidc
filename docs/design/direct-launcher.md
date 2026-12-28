@@ -60,6 +60,12 @@ and nothing depends on them.
 - **link2symlink**: a name that leads into one of proot's `.l2s.` chains is a regular file with the
   chain's link count, so deployments made for proot read the same. Both `.l2s.` (Termux) and
   `.proot.l2s.` (upstream) are recognised.
+- **Hard links** (`link`, `linkat`), under `--link2symlink`: Android refuses `link(2)` to an app,
+  and rpm, Flatpak and git need it. The launcher makes each one a chain in proot's form (`l2s.rs`
+  has the layout), keeps the count in the data file's name as names are added, removed (`unlink`)
+  and replaced (`rename`), and removes the file with its last name. A container's links are
+  therefore the same under either launcher. A hard link to a symlink becomes a second symlink with
+  the same target.
 - **Identity**: `-0` and `-i UID:GID` as under proot. File owners are shown as the guest's id;
   `chown`, `setuid`, `setgroups` and their kin report success to a guest that is root.
 - **`/proc/self/exe`** is the guest program. Other procfs links are the kernel's, with host paths
@@ -77,8 +83,13 @@ A subset of proot's, so Selkie builds one argument list for both:
 
 ```
 droidc-launch [-r ROOTFS] [-b HOST[:GUEST][!]]... [-w CWD] [-0 | -i UID:GID] [--link2symlink]
+              [--l2s-dir HOSTDIR] [--l2s-prefix .l2s.|.proot.l2s.]
               [--hook GUESTPATH] [--trace] [--argv0 NAME] [--] PROGRAM [ARGS...]
 ```
+
+`--l2s-dir` is proot's `PROOT_L2S_DIR`: the host directory, on the tree's filesystem, where the
+files behind new hard links go; without it they sit next to the file. `--l2s-prefix` picks which of
+proot's two names new chains get (Termux's `.l2s.` unless said).
 
 `--kill-on-exit` and `--sysvipc` are accepted and do nothing. `--hook` names the guest path of
 `libguesthook.so`; the launcher puts it first in `LD_PRELOAD` for programs whose loader is glibc's,
@@ -130,6 +141,10 @@ appended to `binds`. `droidc version` lists the feature `launcher-direct`.
 - **A guest's own seccomp sandbox that traps path calls** (Chromium's, for one) is not supported.
   A filter that only allows or kills is fine.
 - **`--kill-on-exit`**: there is no tracer to do it. Selkie kills the process group.
+- **Hard links are not atomic.** Two processes linking or unlinking names of one file at the same
+  moment can leave its count wrong, as under proot. A link between names
+  relative to a directory the guest has no path for is left to the kernel, which refuses it on
+  Android (`EPERM`).
 - **SysV IPC** (`--sysvipc`) and proot's `PROOT_HOSTNAME`/`uname` rewriting are not provided.
 - **`openat2`'s `RESOLVE_*` flags** are not applied.
 - **Unix socket names** from `getsockname`, `getpeername`, `recvfrom` and in `sendmsg`/`recvmsg`

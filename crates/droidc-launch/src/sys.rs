@@ -27,6 +27,7 @@ pub const O_PATH: usize = 0o10000000;
 
 pub const EPERM: isize = 1;
 pub const ENOENT: isize = 2;
+pub const EIO: isize = 5;
 pub const ENOEXEC: isize = 8;
 pub const ENOMEM: isize = 12;
 pub const EACCES: isize = 13;
@@ -37,6 +38,7 @@ pub const ERANGE: isize = 34;
 pub const ENAMETOOLONG: isize = 36;
 pub const ENOSYS: isize = 38;
 pub const ELOOP: isize = 40;
+pub const EMLINK: isize = 31;
 
 pub const SIGSYS: usize = 31;
 pub const PATH_MAX: usize = 4096;

@@ -30,6 +30,9 @@ pub struct Cfg {
     /// Names of proot's link2symlink chains start with this (`.l2s.`); empty when the deployment has
     /// none.
     pub l2s_prefix: &'static [u8],
+    /// Where the files behind new link2symlink chains go (proot's `PROOT_L2S_DIR`), a host directory
+    /// on the tree's filesystem; empty for next to each file.
+    pub l2s_dir: &'static [u8],
     /// The guest path of the program this process runs: what `/proc/self/exe` leads to. The kernel's
     /// own answer is the launcher.
     pub exe: &'static [u8],
@@ -45,6 +48,7 @@ impl Cfg {
             }; MAX_BINDS],
             nbinds: 0,
             l2s_prefix: b"",
+            l2s_dir: b"",
             exe: b"",
         }
     }
@@ -113,12 +117,13 @@ impl Cfg {
         Some(n)
     }
 
-    fn is_l2s(&self, target: &[u8]) -> bool {
+    /// Whether a symlink with this target is a name of a link2symlink chain (see `l2s.rs`).
+    pub fn is_l2s(&self, target: &[u8]) -> bool {
         if self.l2s_prefix.is_empty() || target.first() != Some(&b'/') {
             return false;
         }
         let name = target.rsplit(|&c| c == b'/').next().unwrap_or(b"");
-        name.starts_with(self.l2s_prefix) || name.starts_with(b".proot.l2s.")
+        name.starts_with(b".l2s.") || name.starts_with(b".proot.l2s.")
     }
 }
 

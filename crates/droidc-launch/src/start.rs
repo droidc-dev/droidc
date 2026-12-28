@@ -299,7 +299,21 @@ unsafe fn options(
                     die(&[b"--opts holds something that is not an option"]);
                 }
             }
-            b"--link2symlink" => st.cfg.l2s_prefix = b".l2s.",
+            b"--link2symlink" => {
+                if st.cfg.l2s_prefix.is_empty() {
+                    st.cfg.l2s_prefix = b".l2s.";
+                }
+            }
+            // Which of proot's two names new chains get: `.l2s.` (Termux's, and the default) or
+            // `.proot.l2s.`. Both are read either way.
+            b"--l2s-prefix" => {
+                let v = value(&mut i);
+                if v != b".l2s." && v != b".proot.l2s." {
+                    die(&[b"--l2s-prefix is .l2s. or .proot.l2s., not ", v]);
+                }
+                st.cfg.l2s_prefix = v;
+            }
+            b"--l2s-dir" => st.cfg.l2s_dir = value(&mut i),
             b"--trace" => st.trace = true,
             b"--kill-on-exit" | b"--sysvipc" => {}
             _ if a.first() == Some(&b'-') => die(&[b"unknown option ", a]),
@@ -794,6 +808,8 @@ mod tests {
             &std::format!("{d}/absent:/mnt/absent"),
             "-b",
             "/proc",
+            "--l2s-dir",
+            &std::format!("{d}/shared"),
             "--hook",
             "/usr/lib/droidc/guesthook.so",
             "--argv0",
@@ -812,13 +828,14 @@ mod tests {
         // SAFETY: a NUL-terminated argument vector of `argv.len()` strings.
         let args = unsafe { parse(&mut arena, argv.len(), argv.as_ptr()) };
 
-        assert_eq!(args.program, 23, "the first word that is not an option");
+        assert_eq!(args.program, 25, "the first word that is not an option");
         assert_eq!(args.cwd.map(text), Some("/root"));
         assert_eq!(args.argv0.map(text), Some("-sh"));
         assert_eq!(args.hook.map(text), Some("/usr/lib/droidc/guesthook.so"));
         assert_eq!(text(st.cfg.root), std::format!("{d}/rootfs"));
         assert_eq!(st.fake, Some([1000, 1001]));
         assert_eq!(st.cfg.l2s_prefix, b".l2s.");
+        assert_eq!(text(st.cfg.l2s_dir), std::format!("{d}/shared"));
         assert!(st.trace);
         // The guest side is canonical in the guest (/home is a link to /var/home); a bind whose
         // host side is missing is skipped; a bare path binds to itself.
@@ -846,7 +863,7 @@ mod tests {
             kept.push(text(one));
             rest = more;
         }
-        assert_eq!(kept.len(), 18);
+        assert_eq!(kept.len(), 20);
         assert_eq!(
             kept[..5],
             [

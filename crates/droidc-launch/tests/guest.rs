@@ -514,6 +514,34 @@ fn a_link2symlink_name_is_a_regular_file() {
 }
 
 #[test]
+fn hard_links_are_made_as_proot_makes_them() {
+    // Android refuses link(2) to an app, so under --link2symlink a hard link is a chain of symlinks
+    // that reads as one file with two names. Here the kernel would allow the real thing; the
+    // launcher makes the chain all the same, as proot does, so that one tree is one or the other.
+    for under in every_filter() {
+        let run = Run {
+            under,
+            options: &["--link2symlink"],
+            env: &[],
+        };
+        let script = "set -e; d=/tmp/hl.$$; mkdir -p $d/sub; echo hard > $d/a; \
+            ln $d/a $d/sub/b; ln $d/sub/b $d/c; \
+            stat -c '%F %h' $d/a $d/sub/b $d/c; \
+            test \"$(stat -c %i $d/a)\" = \"$(stat -c %i $d/c)\" && echo one file; \
+            test -L $d/a || echo not a link; \
+            echo more >> $d/c; cat $d/a; \
+            rm $d/a; stat -c %h $d/c; \
+            echo other > $d/o; mv $d/o $d/sub/b; stat -c %h $d/c; cat $d/sub/b; \
+            rm $d/c; set -- $d/.l2s.*; test -e \"$1\" || echo nothing left behind; \
+            rm -r $d";
+        assert_eq!(
+            run.sh(script),
+            "regular file 3\nregular file 3\nregular file 3\none file\nnot a link\nhard\nmore\n2\n1\nother\nnothing left behind\n"
+        );
+    }
+}
+
+#[test]
 fn calls_made_with_signals_blocked_survive() {
     // A trapped call made while SIGSYS is blocked kills the process; libc blocks every signal around
     // fork, and GNU sort blocks its own around unlink.

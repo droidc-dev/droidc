@@ -399,8 +399,7 @@ fn the_dispatcher_answers_as_the_guests_kernel_would() {
         read_fd(open("/tmp/made-link", libc::O_RDONLY)),
         "NAME=guest\n"
     );
-    assert_eq!(two(nr::LINKAT, "/tmp/new", "/tmp/hard", 0), 0);
-    assert_eq!(root.join("tmp/hard").metadata().unwrap().nlink(), 2);
+    hard_links(&root);
 
     // ---- changing the tree ---------------------------------------------------------------------
     assert_eq!(at1(nr::MKDIRAT, "/tmp/dir", [0o755, 0, 0]), 0);
@@ -751,6 +750,160 @@ fn old_calls(root: &Path) {
         // SAFETY: the pipe's descriptors.
         unsafe { libc::close(fd) };
     }
+}
+
+/// Hard links under `--link2symlink`: made as proot makes them, so that a name is a regular file
+/// with the right count to the guest and a chain of symlinks on disk.
+fn hard_links(root: &Path) {
+    let st = state();
+    let host = |guest: &str| root.join(guest.trim_start_matches('/'));
+    let seen = |guest: &str| {
+        let s = stat(guest, libc::AT_SYMLINK_NOFOLLOW).unwrap();
+        (s.st_mode & libc::S_IFMT, s.st_nlink, s.st_ino)
+    };
+    let target = |p: &Path| fs::read_link(p).unwrap().to_str().unwrap().to_string();
+    let tmp = root.join("tmp").to_str().unwrap().to_string();
+
+    // The first link moves the file aside and leaves two names for it.
+    assert_eq!(two(nr::LINKAT, "/tmp/new", "/tmp/hard", 0), 0);
+    let inter = format!("{tmp}/.l2s.new0001");
+    assert_eq!(target(&host("/tmp/new")), inter);
+    assert_eq!(target(&host("/tmp/hard")), inter);
+    assert_eq!(target(Path::new(&inter)), format!("{inter}.0002"));
+    assert!(fs::symlink_metadata(format!("{inter}.0002"))
+        .unwrap()
+        .is_file());
+    let (kind, links, inode) = seen("/tmp/new");
+    assert_eq!((kind, links), (libc::S_IFREG, 2));
+    assert_eq!(seen("/tmp/hard"), (libc::S_IFREG, 2, inode));
+    assert_eq!(
+        read_fd(open("/tmp/hard", libc::O_RDONLY)),
+        read_fd(open("/tmp/new", libc::O_RDONLY))
+    );
+    // Writing through one name is seen through the other.
+    let fd = open("/tmp/hard", libc::O_WRONLY | libc::O_TRUNC);
+    // SAFETY: a write to the descriptor just opened, then closing it.
+    unsafe {
+        assert_eq!(libc::write(fd as i32, b"both\n".as_ptr().cast(), 5), 5);
+        libc::close(fd as i32);
+    }
+    assert_eq!(read_fd(open("/tmp/new", libc::O_RDONLY)), "both\n");
+
+    // More links, from either name, by a symlink that is followed, and in another directory.
+    assert_eq!(two(nr::LINKAT, "/tmp/hard", "/tmp/third", 0), 0);
+    assert_eq!(target(Path::new(&inter)), format!("{inter}.0003"));
+    assert!(!Path::new(&format!("{inter}.0002")).exists());
+    symlink("/tmp/third", host("/tmp/to-third")).unwrap();
+    assert_eq!(
+        two(
+            nr::LINKAT,
+            "/tmp/to-third",
+            "/home/user/fourth",
+            libc::AT_SYMLINK_FOLLOW as usize
+        ),
+        0
+    );
+    assert_eq!(target(&host("/home/user/fourth")), inter);
+    for name in ["/tmp/new", "/tmp/hard", "/tmp/third", "/home/user/fourth"] {
+        assert_eq!(seen(name), (libc::S_IFREG, 4, inode), "{name}");
+    }
+    // Without the flag it is the symlink that gets a second name: here, a symlink that says the same.
+    assert_eq!(two(nr::LINKAT, "/tmp/to-third", "/tmp/link-twin", 0), 0);
+    assert_eq!(target(&host("/tmp/link-twin")), "/tmp/third");
+    assert_eq!(target(&host("/tmp/to-third")), "/tmp/third");
+    assert_eq!(read_fd(open("/tmp/link-twin", libc::O_RDONLY)), "both\n");
+    assert_eq!(at1(nr::UNLINKAT, "/tmp/link-twin", [0, 0, 0]), 0);
+    assert_eq!(at1(nr::UNLINKAT, "/tmp/to-third", [0, 0, 0]), 0);
+    assert_eq!(seen("/tmp/new").1, 4);
+
+    // What link(2) refuses.
+    assert_eq!(
+        two(nr::LINKAT, "/tmp/new", "/tmp/hard", 0),
+        -(libc::EEXIST as isize)
+    );
+    assert_eq!(
+        two(nr::LINKAT, "/tmp/absent", "/tmp/x", 0),
+        -(libc::ENOENT as isize)
+    );
+    assert_eq!(
+        two(nr::LINKAT, "/usr", "/tmp/x", 0),
+        -(libc::EPERM as isize)
+    );
+    assert_eq!(
+        two(nr::LINKAT, "/tmp/new", "/tmp/absent/x", 0),
+        -(libc::ENOENT as isize)
+    );
+    assert_eq!(seen("/tmp/new").1, 4, "a refused link changes no count");
+
+    // A name removed, and a name replaced by a rename, each take one off the count.
+    assert_eq!(at1(nr::UNLINKAT, "/tmp/third", [0, 0, 0]), 0);
+    assert_eq!(seen("/tmp/new"), (libc::S_IFREG, 3, inode));
+    fs::write(host("/tmp/other"), "other\n").unwrap();
+    assert_eq!(two(nr::RENAMEAT, "/tmp/other", "/home/user/fourth", 0), 0);
+    assert_eq!(
+        read_fd(open("/home/user/fourth", libc::O_RDONLY)),
+        "other\n"
+    );
+    assert_eq!(seen("/tmp/new"), (libc::S_IFREG, 2, inode));
+    assert_eq!(target(Path::new(&inter)), format!("{inter}.0002"));
+    // A rename that must not replace leaves the chain as it is.
+    fs::write(host("/tmp/other"), "other\n").unwrap();
+    assert_eq!(
+        two(nr::RENAMEAT2, "/tmp/other", "/tmp/hard", 1), // RENAME_NOREPLACE
+        -(libc::EEXIST as isize)
+    );
+    assert_eq!(seen("/tmp/hard"), (libc::S_IFREG, 2, inode));
+    // A name of the chain renamed is still one of its names.
+    assert_eq!(two(nr::RENAMEAT, "/tmp/hard", "/tmp/moved", 0), 0);
+    assert_eq!(seen("/tmp/moved"), (libc::S_IFREG, 2, inode));
+    // The last names take the file with them.
+    assert_eq!(at1(nr::UNLINKAT, "/tmp/moved", [0, 0, 0]), 0);
+    assert_eq!(target(Path::new(&inter)), format!("{inter}.0001"));
+    assert_eq!(seen("/tmp/new"), (libc::S_IFREG, 1, inode));
+    assert_eq!(at1(nr::UNLINKAT, "/tmp/new", [0, 0, 0]), 0);
+    for left in [
+        inter.clone(),
+        format!("{inter}.0001"),
+        format!("{inter}.0002"),
+    ] {
+        assert!(fs::symlink_metadata(&left).is_err(), "{left} is left");
+    }
+
+    // A second file of the same name gets the next free chain, and with a directory for the chains
+    // (proot's PROOT_L2S_DIR) the files go there, out of the way of `rm -r`.
+    fs::write(host("/tmp/new"), "again\n").unwrap();
+    symlink("elsewhere", format!("{tmp}/.l2s.new0001")).unwrap();
+    assert_eq!(two(nr::LINKAT, "/tmp/new", "/tmp/hard", 0), 0);
+    assert_eq!(target(&host("/tmp/hard")), format!("{tmp}/.l2s.new0002"));
+    fs::remove_file(format!("{tmp}/.l2s.new0001")).unwrap();
+    let store = root.join("mnt/l2s");
+    fs::create_dir(&store).unwrap();
+    st.cfg.l2s_dir = leak(store.to_str().unwrap());
+    st.cfg.l2s_prefix = b".proot.l2s.";
+    fs::write(host("/home/user/kept"), "kept\n").unwrap();
+    assert_eq!(two(nr::LINKAT, "/home/user/kept", "/tmp/kept2", 0), 0);
+    let inter = format!("{}/.proot.l2s.kept0001", store.display());
+    assert_eq!(target(&host("/home/user/kept")), inter);
+    assert_eq!(target(&host("/tmp/kept2")), inter);
+    assert_eq!(read_fd(open("/tmp/kept2", libc::O_RDONLY)), "kept\n");
+    assert_eq!(seen("/home/user/kept").1, 2);
+    // Chains of the other prefix are still chains.
+    assert_eq!(seen("/tmp/hard").1, 2);
+    assert_eq!(at1(nr::UNLINKAT, "/home/user/kept", [0, 0, 0]), 0);
+    assert_eq!(at1(nr::UNLINKAT, "/tmp/kept2", [0, 0, 0]), 0);
+    assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+    st.cfg.l2s_dir = b"";
+    st.cfg.l2s_prefix = b".l2s.";
+    // Removing a directory is not about links.
+    assert_eq!(at1(nr::MKDIRAT, "/tmp/plain-dir", [0o755, 0, 0]), 0);
+    assert_eq!(
+        at1(
+            nr::UNLINKAT,
+            "/tmp/plain-dir",
+            [libc::AT_REMOVEDIR as usize, 0, 0]
+        ),
+        0
+    );
 }
 
 #[cfg(not(target_arch = "x86_64"))]
