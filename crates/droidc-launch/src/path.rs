@@ -94,16 +94,18 @@ impl Cfg {
     /// Guest path of an absolute host path, in `out` (not NUL-terminated). `None` when the host path
     /// is outside the rootfs and every bind: the guest has no name for it.
     pub fn to_guest(&self, host: &[u8], out: &mut [u8]) -> Option<usize> {
-        let bind = self
+        // The root is one more bind, and the innermost of them all names the path: droidc also binds
+        // the container's state directory, which holds the root itself. Of two names for one
+        // directory, the root's, else the one that is not its host path: a sandbox also has the
+        // guest's trees at their host paths, for the link chains that name them.
+        let (base, prefix) = self
             .binds()
             .iter()
-            .filter(|b| under(host, b.host))
-            .max_by_key(|b| b.host.len());
-        let (prefix, rest) = match bind {
-            Some(b) => (b.guest, &host[b.host.len()..]),
-            None if under(host, self.root) => (&b""[..], &host[self.root.len()..]),
-            None => return None,
-        };
+            .map(|b| (b.host, b.guest))
+            .chain(core::iter::once((self.root, &b""[..])))
+            .filter(|(h, _)| under(host, h))
+            .max_by_key(|(h, g)| (h.len(), g != h))?;
+        let rest = &host[base.len()..];
         let n = prefix.len() + rest.len();
         if n > out.len() {
             return None;
@@ -149,7 +151,7 @@ pub fn is_self_exe(guest: &[u8]) -> bool {
 /// One of procfs's links that are not text: the kernel jumps straight to the object (a descriptor's
 /// file, a working directory), and what `readlink` prints for it is a host path or no path at all
 /// (`pipe:[42]`). The walk leaves these to the kernel.
-fn is_magic(guest: &[u8]) -> bool {
+pub fn is_magic(guest: &[u8]) -> bool {
     let Some(rest) = guest.strip_prefix(b"/proc/") else {
         return false;
     };

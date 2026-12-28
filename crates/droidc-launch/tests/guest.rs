@@ -565,6 +565,49 @@ fn programs_started_with_many_long_options_stay_in_the_guest() {
 }
 
 #[test]
+fn a_bind_that_holds_the_root_does_not_name_it() {
+    // droidc binds a container's state directory (/run/droidc/root), and the deployment is in it. A
+    // guest in `/` is in `/`, not in the deployment below that bind: from there `mnt/shared` would
+    // be the deployment's own directory, under the bind, and rpm would unpack a package's /var into
+    // the image's.
+    let g = guest();
+    let state = format!("{}:/run/state", g.dir.join("via").display());
+    for under in every_filter() {
+        let run = Run {
+            under,
+            options: &["-b", &state],
+            env: &[],
+        };
+        assert_eq!(
+            run.sh("cd / && /usr/bin/pwd -P && echo x > mnt/shared/below && cat /mnt/shared/below && rm mnt/shared/below && ls /run/state/rootfs/mnt"),
+            "/\nx\n"
+        );
+        assert_eq!(run.sh("cd /mnt/shared && /usr/bin/pwd -P"), "/mnt/shared\n");
+    }
+}
+
+#[test]
+fn a_bind_over_the_root_replaces_it() {
+    // droidc's bubblewrap stand-in starts `--bind / /`, which Flatpak's install triggers use, as an
+    // empty root of the sandbox's own with the guest's tree bound over it.
+    let g = guest();
+    let empty = g.dir.join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    let rootfs = format!("{}:/", g.dir.join("via/rootfs").display());
+    for under in every_filter() {
+        let run = Run {
+            under,
+            options: &["-r", empty.to_str().unwrap(), "-b", &rootfs],
+            env: &[],
+        };
+        assert_eq!(
+            run.sh("cat /marker; script; cd / && /usr/bin/pwd -P; ls /mnt/shared >/dev/null && echo bound"),
+            "inside the guest\nscript /usr/bin/script \n/\nbound\n"
+        );
+    }
+}
+
+#[test]
 fn hard_links_are_made_as_proot_makes_them() {
     // Android refuses link(2) to an app, so under --link2symlink a hard link is a chain of symlinks
     // that reads as one file with two names. Here the kernel would allow the real thing; the

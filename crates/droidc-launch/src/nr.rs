@@ -205,8 +205,17 @@ mod arch {
 pub use arch::*;
 
 // The same number on both.
+pub const OPEN_TREE: usize = 428;
+pub const MOVE_MOUNT: usize = 429;
+pub const FSPICK: usize = 433;
 pub const CLONE3: usize = 435;
 pub const OPENAT2: usize = 437;
 pub const FACCESSAT2: usize = 439;
 pub const EPOLL_PWAIT2: usize = 441;
+pub const MOUNT_SETATTR: usize = 442;
 pub const FCHMODAT2: usize = 452;
+pub const SETXATTRAT: usize = 463;
+pub const GETXATTRAT: usize = 464;
+pub const LISTXATTRAT: usize = 465;
+pub const REMOVEXATTRAT: usize = 466;
+pub const OPEN_TREE_ATTR: usize = 467;

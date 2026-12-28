@@ -5,6 +5,7 @@
 //! runs on a guest thread, possibly inside a signal handler, so it allocates nothing and takes no
 //! locks.
 
+use crate::lift;
 use crate::nr;
 use crate::path::{is_self_exe, resolve, Cfg, Last, Resolved, Slot};
 use crate::sys::*;
@@ -47,6 +48,13 @@ pub fn state() -> &'static mut State {
 
 const EFAULT: isize = 14;
 
+/// An empty path names no file, or with `AT_EMPTY_PATH` (implied for `readlinkat`) the descriptor's
+/// own. Either way there is nothing to translate and the kernel knows which it is.
+unsafe fn is_empty(path: usize) -> bool {
+    // SAFETY: the guest passed it to the kernel as a string.
+    path != 0 && unsafe { *(path as *const u8) } == 0
+}
+
 /// A guest path argument, resolved. The slot keeps the host path alive.
 unsafe fn at(dirfd: usize, path: usize, last: Last) -> Result<(Slot, Resolved), isize> {
     if path == 0 {
@@ -59,16 +67,33 @@ unsafe fn at(dirfd: usize, path: usize, last: Last) -> Result<(Slot, Resolved), 
     Ok((sc, r))
 }
 
+/// Runs `nr` on a resolved path, which is in `a` already. Refused to a guest that is root, it runs
+/// once more with the owner's permissions on the file and its directory (see `lift.rs`).
+unsafe fn on_path(nr: usize, a: [usize; 6], host: &mut [u8], res: &Resolved) -> isize {
+    // SAFETY: the arguments are the guest's, with only the path replaced.
+    let r = unsafe { raw(nr, a) };
+    if r != -EACCES || res.dirfd != AT_FDCWD || !lift::plays_root() {
+        return r;
+    }
+    let _parent = lift::parent(host);
+    let _itself = lift::itself(host);
+    // SAFETY: as above; the path is as it was.
+    unsafe { raw(nr, a) }
+}
+
 /// Runs `nr` with the directory descriptor at `a[d]` and the path at `a[d + 1]` resolved.
 unsafe fn with_at(nr: usize, mut a: [usize; 6], d: usize, last: Last) -> isize {
-    // SAFETY: the arguments are the guest's, with only the path replaced.
+    // SAFETY: throughout, the arguments are the guest's, with only the path replaced.
+    if unsafe { is_empty(a[d + 1]) } {
+        return unsafe { raw(nr, a) };
+    }
     match unsafe { at(a[d], a[d + 1], last) } {
         Err(e) => e,
-        Ok((sc, r)) => {
+        Ok((mut sc, r)) => {
             a[d] = r.dirfd as usize;
             a[d + 1] = sc.host.as_ptr() as usize;
             // SAFETY: as above.
-            unsafe { raw(nr, a) }
+            unsafe { on_path(nr, a, &mut sc.host, &r) }
         }
     }
 }
@@ -78,10 +103,10 @@ unsafe fn with_path(nr: usize, mut a: [usize; 6], last: Last) -> isize {
     // SAFETY: the arguments are the guest's, with only the path replaced.
     match unsafe { at(AT_FDCWD as usize, a[0], last) } {
         Err(e) => e,
-        Ok((sc, _)) => {
+        Ok((mut sc, r)) => {
             a[0] = sc.host.as_ptr() as usize;
             // SAFETY: as above.
-            unsafe { raw(nr, a) }
+            unsafe { on_path(nr, a, &mut sc.host, &r) }
         }
     }
 }
@@ -170,6 +195,9 @@ unsafe fn stat_at(
 unsafe fn readlink_at(a: [usize; 6]) -> isize {
     // SAFETY: the arguments are the guest's; the buffer is the guest's for `a[3]` bytes.
     unsafe {
+        if is_empty(a[1]) {
+            return raw(nr::READLINKAT, a);
+        }
         let (mut sc, res) = match at(a[0], a[1], Last::NoFollow) {
             Ok(v) => v,
             Err(e) => return e,
@@ -700,6 +728,14 @@ pub unsafe fn dispatch(n: usize, a: [usize; 6]) -> Option<isize> {
         };
         Some(match n {
             nr::OPENAT => {
+                // A file with no name yet, to be named by a link once written (ostree, Flatpak). No
+                // app can make that link on Android, and a chain needs a name to move aside. So
+                // the answer is that of a filesystem without the feature, which every caller has
+                // to expect: they write under a temporary name. With O_EXCL it never gets one.
+                if a[2] & (O_TMPFILE_BIT | O_EXCL) == O_TMPFILE_BIT && !st.cfg.l2s_prefix.is_empty()
+                {
+                    return Some(-EOPNOTSUPP);
+                }
                 let last =
                     if a[2] & O_NOFOLLOW != 0 || a[2] & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
                         Last::NoFollow
@@ -769,10 +805,8 @@ pub unsafe fn dispatch(n: usize, a: [usize; 6]) -> Option<isize> {
                         let chain = (res.dirfd == AT_FDCWD)
                             .then(|| crate::l2s::chain_of(&st.cfg, &mut sc))
                             .flatten();
-                        let r = raw(
-                            n,
-                            [res.dirfd as usize, sc.host.as_ptr() as usize, a[2], 0, 0, 0],
-                        );
+                        let name = [res.dirfd as usize, sc.host.as_ptr() as usize, a[2], 0, 0, 0];
+                        let r = on_path(n, name, &mut sc.host, &res);
                         if let (0, Some(len)) = (r, chain) {
                             crate::l2s::drop_one(&mut sc, len);
                         }
@@ -800,23 +834,35 @@ pub unsafe fn dispatch(n: usize, a: [usize; 6]) -> Option<isize> {
                 if n == nr::LINKAT && ours && !st.cfg.l2s_prefix.is_empty() {
                     // Under --link2symlink every hard link is a chain, as under proot: the kernel
                     // refuses the real thing on Android, and a tree is one or the other.
-                    return Some(crate::l2s::link(&st.cfg, &mut from, r1.l2s, &mut to));
+                    let mut data = r1.l2s;
+                    if first == Last::Follow && crate::path::is_magic(&from.g[..from.glen]) {
+                        // /proc/self/fd/N: the file the descriptor is of, not the link in /proc.
+                        data = match crate::l2s::behind(&st.cfg, &mut from) {
+                            Ok(data) => data,
+                            Err(e) => return Some(e),
+                        };
+                    }
+                    return Some(crate::l2s::link(&st.cfg, &mut from, data, &mut to));
                 }
                 // A name of a chain that this replaces takes one off the chain's count.
                 let replaced = (n != nr::LINKAT && ours && (n == nr::RENAMEAT || a[4] == 0))
                     .then(|| crate::l2s::chain_of(&st.cfg, &mut to))
                     .flatten();
-                let r = raw(
-                    n,
-                    [
-                        r1.dirfd as usize,
-                        from.host.as_ptr() as usize,
-                        r2.dirfd as usize,
-                        to.host.as_ptr() as usize,
-                        a[4],
-                        0,
-                    ],
-                );
+                let names = [
+                    r1.dirfd as usize,
+                    from.host.as_ptr() as usize,
+                    r2.dirfd as usize,
+                    to.host.as_ptr() as usize,
+                    a[4],
+                    0,
+                ];
+                let mut r = raw(n, names);
+                if r == -EACCES && ours && lift::plays_root() {
+                    // Moving a directory to another one writes to it, too: its `..` changes.
+                    let _dirs = (lift::parent(&mut from.host), lift::parent(&mut to.host));
+                    let _moved = lift::itself(&from.host);
+                    r = raw(n, names);
+                }
                 let r = if n == nr::LINKAT && r == -EACCES {
                     -EPERM // Android's policy denies link(2) to apps; EPERM is what callers fall back on
                 } else if n == nr::RENAMEAT2 && r == -ENOSYS && a[4] == 0 {
@@ -894,6 +940,17 @@ pub unsafe fn dispatch(n: usize, a: [usize; 6]) -> Option<isize> {
             nr::SETFSGID => id(1),
             // glibc carries on without these; the kernel's own answer on Android is a trap.
             nr::RSEQ | nr::SET_ROBUST_LIST | nr::CLONE3 | nr::EPOLL_PWAIT2 => -ENOSYS,
+            // New calls that take a path and that Android refuses. Callers fall back to the old ones
+            // (Flatpak from open_tree to openat, libc from the xattr calls).
+            nr::OPEN_TREE
+            | nr::MOVE_MOUNT
+            | nr::FSPICK
+            | nr::MOUNT_SETATTR
+            | nr::OPEN_TREE_ATTR
+            | nr::SETXATTRAT
+            | nr::GETXATTRAT
+            | nr::LISTXATTRAT
+            | nr::REMOVEXATTRAT => -ENOSYS,
             // An old call whose replacement needs nothing more from the launcher (`pipe`, `dup2`).
             _ if n != asked => raw(n, a),
             _ => return None,

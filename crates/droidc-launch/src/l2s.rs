@@ -14,6 +14,7 @@
 //! paths are absolute host paths. Two processes changing one chain at once can leave its count
 //! wrong, as under proot; nothing here takes a lock.
 
+use crate::lift;
 use crate::nr;
 use crate::path::{Cfg, Scratch};
 use crate::sys::*;
@@ -132,6 +133,7 @@ pub fn chain_of(cfg: &Cfg, sc: &mut Scratch) -> Option<usize> {
 /// The chain whose intermediate is in `sc.host2[..n]` has one name fewer: the count in the data
 /// file's name goes down, and with the last name the file goes too. Uses `sc.host` and `sc.g`.
 pub fn drop_one(sc: &mut Scratch, n: usize) {
+    let _dir = lift::parent(&mut sc.host2);
     let inter = sc.host2.as_ptr();
     let m = readlink(inter, &mut sc.host[..PATH_MAX]);
     if m <= 0 {
@@ -168,6 +170,25 @@ fn recount(data: &[u8], links: u32, out: &mut [u8; PATH_MAX]) -> Option<usize> {
     Some(len)
 }
 
+/// `from.host` is one of procfs's links to an open file: puts the file's own name there, and says
+/// whether it is a chain's data file (what [`link`] takes as `data`). A file whose name is gone
+/// gets a name that does not exist, so linking it is `ENOENT`, as the kernel has it.
+pub fn behind(cfg: &Cfg, from: &mut Scratch) -> Result<bool, isize> {
+    let n = readlink(from.host.as_ptr(), &mut from.host2);
+    if n < 0 {
+        return Err(n);
+    }
+    let n = n as usize;
+    if from.host2[0] != b'/' {
+        return Err(-EXDEV); // a pipe or a socket, on a filesystem of its own
+    }
+    if n >= from.host.len() {
+        return Err(-ENAMETOOLONG);
+    }
+    from.host[..=n].copy_from_slice(&from.host2[..=n]);
+    Ok(cfg.is_l2s(&from.host[..n]))
+}
+
 /// `link(2)` from the name in `from.host` to the name in `to.host`. With `data`, `from.host` is
 /// the data file of a chain that the guest's path led into (see `Resolved::l2s`), not a name.
 pub fn link(cfg: &Cfg, from: &mut Scratch, data: bool, to: &mut Scratch) -> isize {
@@ -176,6 +197,9 @@ pub fn link(cfg: &Cfg, from: &mut Scratch, data: bool, to: &mut Scratch) -> isiz
         Err(e) if e != -ENOENT => return e,
         Err(_) => {}
     }
+    // This is several changes, so a guest that is root gets its way before the first, not after one
+    // was refused.
+    let _dirs = (lift::parent(&mut to.host), lift::parent(&mut from.host));
     // Find the chain `from` is in: its intermediate into `from.host2`, its data file into
     // `to.host2`. Or make one of a file that has only its own name so far.
     let mut chained = data;
@@ -209,6 +233,7 @@ pub fn link(cfg: &Cfg, from: &mut Scratch, data: bool, to: &mut Scratch) -> isiz
             Ok(_) => {}
         }
     }
+    let _chain = chained.then(|| lift::parent(&mut to.host2));
     if chained {
         let m = to.host2.iter().position(|&c| c == 0).unwrap_or(0);
         let Some(links) = count(&to.host2[..m]) else {
