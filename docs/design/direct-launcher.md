@@ -81,7 +81,8 @@ and nothing depends on them.
   the launcher's; SIGSYS is taken out of every mask the guest sets, because a trapped call made
   with SIGSYS blocked kills the process.
 - **Android's own traps**: `rseq`, `set_robust_list`, `clone3` and `epoll_pwait2` answer `ENOSYS`,
-  which glibc handles. `clone3` is always refused: `posix_spawn` uses it with
+  which glibc handles. So do the newer calls that take a path (`open_tree` and its kin, `getxattrat`):
+  let through, they would name the host's files. `clone3` is always refused: `posix_spawn` uses it with
   `CLONE_CLEAR_SIGHAND`, which would drop the handler in the child. `accept` becomes `accept4`.
 
 ## Command line

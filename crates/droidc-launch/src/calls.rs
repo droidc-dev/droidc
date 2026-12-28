@@ -940,6 +940,17 @@ pub unsafe fn dispatch(n: usize, a: [usize; 6]) -> Option<isize> {
             nr::SETFSGID => id(1),
             // glibc carries on without these; the kernel's own answer on Android is a trap.
             nr::RSEQ | nr::SET_ROBUST_LIST | nr::CLONE3 | nr::EPOLL_PWAIT2 => -ENOSYS,
+            // New calls that take a path and that Android refuses. Callers fall back to the old ones
+            // (Flatpak from open_tree to openat, libc from the xattr calls).
+            nr::OPEN_TREE
+            | nr::MOVE_MOUNT
+            | nr::FSPICK
+            | nr::MOUNT_SETATTR
+            | nr::OPEN_TREE_ATTR
+            | nr::SETXATTRAT
+            | nr::GETXATTRAT
+            | nr::LISTXATTRAT
+            | nr::REMOVEXATTRAT => -ENOSYS,
             // An old call whose replacement needs nothing more from the launcher (`pipe`, `dup2`).
             _ if n != asked => raw(n, a),
             _ => return None,

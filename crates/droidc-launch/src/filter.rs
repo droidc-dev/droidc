@@ -46,7 +46,8 @@ const AUDIT_ARCH: u32 = 0xc000_00b7;
 pub const PROBE_FD: u32 = 0x7fd5_01dc;
 pub const PROBE_ERRNO: u32 = 77;
 
-/// Calls that take a path.
+/// Calls that take a path. Those the dispatcher only refuses are here too: let through, they would
+/// name the host's files.
 const PATHS: &[usize] = &[
     nr::SETXATTR,
     nr::LSETXATTR,
@@ -82,6 +83,15 @@ const PATHS: &[usize] = &[
     nr::EXECVEAT,
     nr::STATX,
     nr::OPENAT2,
+    nr::OPEN_TREE,
+    nr::MOVE_MOUNT,
+    nr::FSPICK,
+    nr::MOUNT_SETATTR,
+    nr::OPEN_TREE_ATTR,
+    nr::SETXATTRAT,
+    nr::GETXATTRAT,
+    nr::LISTXATTRAT,
+    nr::REMOVEXATTRAT,
     nr::FACCESSAT2,
     nr::FCHMODAT2,
     // The guest's SIGSYS action is kept by the launcher, and no action may block SIGSYS.
@@ -164,7 +174,10 @@ impl Out<'_> {
         let mid = sorted.len() / 2;
         let branch = self.push(JGE, 0, 0, sorted[mid]);
         self.tree(&sorted[..mid]);
-        self.insns[branch].jt = (self.len - branch - 1) as u8; // at most ~200: see the test
+        // One byte, of the lower half's length: the test builds every filter with this checked.
+        let offset = self.len - branch - 1;
+        debug_assert!(offset <= 0xff, "a branch over {offset} instructions");
+        self.insns[branch].jt = offset as u8;
         self.tree(&sorted[mid..]);
     }
 }
@@ -271,11 +284,7 @@ mod tests {
     fn exactly_the_listed_calls_are_trapped() {
         for identity in [false, true] {
             let prog = filter(identity);
-            assert!(
-                prog.len() < 256,
-                "a branch offset is one byte; {} instructions",
-                prog.len()
-            );
+            assert!(prog.len() <= MAX_INSNS, "{} instructions", prog.len());
             for n in 0..600usize {
                 let listed = PATHS.contains(&n)
                     || OLD_PATHS.contains(&n)

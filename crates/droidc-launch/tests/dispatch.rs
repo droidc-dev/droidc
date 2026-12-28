@@ -670,7 +670,14 @@ fn the_dispatcher_answers_as_the_guests_kernel_would() {
     );
 
     // ---- calls Android's filter traps and glibc does without -----------------------------------
-    for n in [nr::RSEQ, nr::SET_ROBUST_LIST, nr::CLONE3, nr::EPOLL_PWAIT2] {
+    for n in [
+        nr::RSEQ,
+        nr::SET_ROBUST_LIST,
+        nr::CLONE3,
+        nr::EPOLL_PWAIT2,
+        nr::OPEN_TREE,
+        nr::GETXATTRAT,
+    ] {
         assert_eq!(ask(n, [0; 6]), -(libc::ENOSYS as isize), "call {n}");
     }
     // fexecve by descriptor: libc falls back to the path under /proc/self/fd.
