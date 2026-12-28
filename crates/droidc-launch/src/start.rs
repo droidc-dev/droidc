@@ -207,7 +207,10 @@ fn add_bind(arena: &mut Arena, spec: &[u8]) {
         Err(_) => arena.save(&[strip_slashes(guest)]),
     };
     if guest.is_empty() {
-        return; // a bind over `/` is what `-r` is for
+        // A bind over `/` hides the root, as under proot: a bubblewrap sandbox that shows its caller's
+        // tree (`--bind / /`, Flatpak's install triggers) is started this way.
+        st.cfg.root = host;
+        return;
     }
     if st.cfg.nbinds == MAX_BINDS {
         die(&[b"too many binds"]);

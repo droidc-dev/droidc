@@ -14,6 +14,8 @@ pub const AT_EMPTY_PATH: usize = 0x1000;
 
 pub const O_CREAT: usize = 0o100;
 pub const O_EXCL: usize = 0o200;
+/// The bit of `O_TMPFILE` that is not `O_DIRECTORY`.
+pub const O_TMPFILE_BIT: usize = 0o20000000;
 pub const O_CLOEXEC: usize = 0o2000000;
 #[cfg(target_arch = "x86_64")]
 pub const O_NOFOLLOW: usize = 0o400000;
@@ -38,7 +40,9 @@ pub const ERANGE: isize = 34;
 pub const ENAMETOOLONG: isize = 36;
 pub const ENOSYS: isize = 38;
 pub const ELOOP: isize = 40;
+pub const EXDEV: isize = 18;
 pub const EMLINK: isize = 31;
+pub const EOPNOTSUPP: isize = 95;
 
 pub const SIGSYS: usize = 31;
 pub const PATH_MAX: usize = 4096;

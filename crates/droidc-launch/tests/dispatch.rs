@@ -183,6 +183,28 @@ fn the_dispatcher_answers_as_the_guests_kernel_would() {
         "from the host\n"
     );
     assert_eq!(read_fd(open("/usr/lib/libz.so", libc::O_RDONLY)), "zlib\n");
+    // The link a descriptor is of, by an empty name (Flatpak reads its directories' links so).
+    let fd = open(
+        "/etc/release",
+        libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+    );
+    assert!(fd >= 0);
+    let mut text = [0u8; 64];
+    // SAFETY: a NUL-terminated string and a buffer of the length given; then the descriptor.
+    unsafe {
+        let args = [
+            fd as usize,
+            c"".as_ptr() as usize,
+            text.as_mut_ptr() as usize,
+            text.len(),
+            0,
+            0,
+        ];
+        assert_eq!(dispatch(nr::READLINKAT, args), Some(15));
+        libc::close(fd as i32);
+    }
+    assert_eq!(&text[..15], b"/etc/os-release");
+    assert_eq!(open("", libc::O_RDONLY), -(libc::ENOENT as isize));
     // `..` stops at the guest's root, as it does at the kernel's.
     assert_eq!(
         read_fd(open("/../../etc/os-release", libc::O_RDONLY)),
@@ -361,6 +383,7 @@ fn the_dispatcher_answers_as_the_guests_kernel_would() {
         real[0],
         "nothing changed on disk"
     );
+    root_ignores_permission_bits(&root);
     st.fake = Some([1000, 1000]);
     assert_eq!(stat("/etc/os-release", 0).unwrap().st_uid, 1000);
     assert_eq!(ask(nr::GETUID, [0; 6]), 1000);
@@ -752,6 +775,78 @@ fn old_calls(root: &Path) {
     }
 }
 
+/// Under `-0`. (Run by root itself this shows only that nothing is left changed; CI is not root.)
+fn root_ignores_permission_bits(root: &Path) {
+    let host = |guest: &str| root.join(guest.trim_start_matches('/'));
+    let chmod = |guest: &str, mode: u32| {
+        fs::set_permissions(host(guest), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let mode = |guest: &str| fs::metadata(host(guest)).unwrap().permissions().mode() & 0o7777;
+    // A directory as bootc images have them, and two files nobody may write or read.
+    fs::create_dir_all(host("/ro/sub")).unwrap();
+    fs::create_dir_all(host("/ro2")).unwrap();
+    fs::write(host("/ro/file"), "old\n").unwrap();
+    fs::write(host("/ro/shadow"), "secret\n").unwrap();
+    chmod("/ro/file", 0o444);
+    chmod("/ro/shadow", 0);
+    for d in ["/ro/sub", "/ro", "/ro2"] {
+        chmod(d, 0o555);
+    }
+
+    let fd = open("/ro/new", libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY);
+    assert!(fd >= 0, "create: {fd}");
+    // SAFETY: the descriptor just opened.
+    unsafe { libc::close(fd as i32) };
+    assert_eq!(read_fd(open("/ro/shadow", libc::O_RDONLY)), "secret\n");
+    let fd = open("/ro/file", libc::O_WRONLY | libc::O_TRUNC);
+    assert!(fd >= 0, "write: {fd}");
+    // SAFETY: as above.
+    unsafe { libc::close(fd as i32) };
+    assert_eq!(two(nr::RENAMEAT, "/ro/new", "/ro2/moved", 0), 0);
+    assert_eq!(two(nr::RENAMEAT, "/ro/sub", "/ro2/sub", 0), 0);
+    assert_eq!(two(nr::LINKAT, "/ro2/moved", "/ro/linked", 0), 0);
+    assert_eq!(two(nr::LINKAT, "/ro/linked", "/ro/linked2", 0), 0);
+    let gone = CString::new("/ro2/moved").unwrap();
+    // SAFETY: a NUL-terminated string.
+    let r = unsafe {
+        dispatch(
+            nr::UNLINKAT,
+            [libc::AT_FDCWD as usize, gone.as_ptr() as usize, 0, 0, 0, 0],
+        )
+    };
+    assert_eq!(r, Some(0));
+    assert_eq!(
+        stat("/ro/linked2", libc::AT_SYMLINK_NOFOLLOW)
+            .unwrap()
+            .st_nlink,
+        2
+    );
+
+    // Every mode is as it was.
+    for (name, want) in [
+        ("/ro", 0o555),
+        ("/ro2", 0o555),
+        ("/ro2/sub", 0o555),
+        ("/ro/file", 0o444),
+        ("/ro/shadow", 0),
+    ] {
+        assert_eq!(mode(name), want, "{name}");
+    }
+    // A guest that is not root is refused, unless the test is run by root.
+    // SAFETY: a plain getter.
+    if unsafe { libc::getuid() } != 0 {
+        state().fake = Some([1000, 1000]);
+        assert_eq!(
+            open("/ro/no", libc::O_CREAT | libc::O_WRONLY),
+            -(libc::EACCES as isize)
+        );
+        state().fake = Some([0, 0]);
+    }
+    for d in ["/ro2/sub", "/ro", "/ro2"] {
+        chmod(d, 0o755);
+    }
+}
+
 /// Hard links under `--link2symlink`: made as proot makes them, so that a name is a regular file
 /// with the right count to the guest and a chain of symlinks on disk.
 fn hard_links(root: &Path) {
@@ -763,6 +858,33 @@ fn hard_links(root: &Path) {
     };
     let target = |p: &Path| fs::read_link(p).unwrap().to_str().unwrap().to_string();
     let tmp = root.join("tmp").to_str().unwrap().to_string();
+
+    // A nameless file that a link is to name can't be had, so callers use a named one; one that
+    // never gets a name can.
+    assert_eq!(
+        open("/tmp", libc::O_TMPFILE | libc::O_RDWR),
+        -(libc::EOPNOTSUPP as isize)
+    );
+    let fd = open("/tmp", libc::O_TMPFILE | libc::O_RDWR | libc::O_EXCL);
+    assert!(fd >= 0, "{fd}");
+    // Nor can that one be linked by its descriptor; an ordinary file can, before and after it is in
+    // a chain. The link in /proc is never what gets the second name.
+    let by_fd = |fd: isize, to: &str| {
+        let name = format!("/proc/self/fd/{fd}");
+        two(nr::LINKAT, &name, to, libc::AT_SYMLINK_FOLLOW as usize)
+    };
+    assert_eq!(by_fd(fd, "/tmp/nameless"), -(libc::ENOENT as isize));
+    // SAFETY: the descriptor just opened.
+    unsafe { libc::close(fd as i32) };
+    fs::write(host("/tmp/opened"), "opened\n").unwrap();
+    let fd = open("/tmp/opened", libc::O_RDONLY);
+    assert_eq!(by_fd(fd, "/tmp/opened2"), 0);
+    assert_eq!(by_fd(fd, "/tmp/opened3"), 0);
+    assert_eq!(read_fd(fd), "opened\n");
+    for name in ["/tmp/opened", "/tmp/opened2", "/tmp/opened3"] {
+        assert_eq!(seen(name).1, 3, "{name}");
+        assert_eq!(target(&host(name)), format!("{tmp}/.l2s.opened0001"));
+    }
 
     // The first link moves the file aside and leaves two names for it.
     assert_eq!(two(nr::LINKAT, "/tmp/new", "/tmp/hard", 0), 0);

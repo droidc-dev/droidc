@@ -105,11 +105,20 @@ linked" ] || fail "direct hard links: $OUT"
   OUT=$(direct /bin/sh -c 'cd /var/tmp/direct && rm b c && ls -A') || fail "direct: removing hard links"
   [ "$OUT" = moved ] || fail "direct: hard links left files behind: $OUT"
   rm -rf "$ROOT/var/tmp/direct" "$ROOT/var/log"
-  if direct /usr/bin/flatpak --version 2>/dev/null; then
-    direct /usr/bin/flatpak remotes >/dev/null || fail "direct flatpak remotes"
-  else
-    echo "(no flatpak in this image: skipped)"
-  fi
+  # dnf and Flatpak, whole: tests/guest-packages.sh in the guest. Flatpak's sandboxes are started by
+  # the spawner on the host, with this same launcher, as in Selkie.
+  SPAWNER="droidc-ci-$$"
+  PKG=("${DIRECT[@]}" -b "$D:/usr/bin/droidc" -b "$(readlink -f /etc/resolv.conf):/etc/resolv.conf"
+    -b "$(readlink -f "$(dirname "$0")/guest-packages.sh"):/run/guest-packages.sh")
+  while read -r shim; do PKG+=(-b "$D:$shim"); done < <(echo "$SPEC" | jq -r '.data.shims[]')
+  "$D" spawn-server --socket "$SPAWNER" -- "${PKG[@]}" 2> "$ROOT.spawner.log" &
+  SPAWNER_PID=$!
+  OUT=$(env -i PATH=/usr/bin:/usr/sbin TERM=dumb DROIDC_SPAWNER="$SPAWNER" \
+    ${https_proxy:+https_proxy="$https_proxy"} "${PKG[@]}" -- /bin/bash /run/guest-packages.sh 2>&1) \
+    || { echo "$OUT"; tail -n 5 "$ROOT.spawner.log"; kill "$SPAWNER_PID"; fail "direct: dnf and Flatpak"; }
+  kill "$SPAWNER_PID"; wait "$SPAWNER_PID" 2>/dev/null || true
+  echo "$OUT"
+  [ "$(echo "$OUT" | tail -n1)" = PACKAGES-OK ] || fail "direct: dnf and Flatpak"
   echo "direct launcher: $N packages listed"
 fi
 
