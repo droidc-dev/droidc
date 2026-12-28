@@ -81,7 +81,10 @@ droidc-launch [-r ROOTFS] [-b HOST[:GUEST][!]]... [-w CWD] [-0 | -i UID:GID] [--
 ```
 
 `--kill-on-exit` and `--sysvipc` are accepted and do nothing. `--hook` names the guest path of
-`libguesthook.so`; the launcher puts it first in `LD_PRELOAD` for programs whose loader is glibc's.
+`libguesthook.so`; the launcher puts it first in `LD_PRELOAD` for programs whose loader is glibc's,
+when the guest's tree has a file there (a sandbox with another root, such as a Flatpak runtime
+through droidc's bubblewrap stand-in, keeps the option and has none). `--opts` is the launcher's
+own: the options a guest's `execve` passes on, packed into one argument.
 `--trace` prints each answered call to standard error.
 
 ## The side cache

@@ -147,5 +147,17 @@ fn under_the_launcher_its_calls_skip_the_trap() {
     let env = run(true, "echo $LD_PRELOAD; sh -c 'echo $LD_PRELOAD'");
     let hook = hook().to_str().unwrap();
     assert_eq!(env, format!("{hook}\n{hook}\n"));
+
+    // A tree that has no file there gets no preload, and so no complaint from its loader: a
+    // sandbox with another root keeps the launcher's options.
+    let out = Command::new(launcher())
+        .args(["-r", "/", "--hook", "/mnt/guesthook/absent.so", "--"])
+        .args(["/bin/sh", "-c", "echo \"[$LD_PRELOAD]\"; ls / >/dev/null"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        (text(&out.stdout).as_str(), text(&out.stderr).as_str()),
+        ("[]\n", "")
+    );
     fs::remove_dir_all(dir).unwrap();
 }

@@ -534,12 +534,19 @@ pub unsafe fn start(sp: *mut usize, image: (usize, usize)) -> ! {
             }
             raw(nr::CLOSE, [fd as usize, 0, 0, 0, 0, 0]);
         }
+        // A tree without the hook at that path gets none: a sandbox whose root is another tree (a
+        // Flatpak runtime, through droidc's bubblewrap stand-in) keeps the launcher's options, and
+        // the loader would complain in every program about a preload it cannot open.
+        let hook = args.hook.filter(|hook| {
+            let fd = open_guest(&mut sc, hook);
+            fd >= 0 && raw(nr::CLOSE, [fd as usize, 0, 0, 0, 0, 0]) == 0
+        });
         drop(sc);
 
         // The hook is a glibc library: preload it for glibc programs and keep it away from others.
         let mut preload: Option<&'static [u8]> = None;
         let mut preload_at = nenv;
-        if let Some(hook) = args.hook {
+        if let Some(hook) = hook {
             let name = main.interp[..main.interp_len]
                 .rsplit(|&c| c == b'/')
                 .next()
