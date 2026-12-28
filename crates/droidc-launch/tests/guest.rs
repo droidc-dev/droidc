@@ -532,6 +532,39 @@ fn relative_paths_stay_in_the_guest_when_the_tree_is_reached_by_a_symlink() {
 }
 
 #[test]
+fn programs_started_with_many_long_options_stay_in_the_guest() {
+    // The options a launcher hands to the next go in one argument. Selkie binds some eighty paths,
+    // which makes that argument many times a path's length; a launcher that took it for an empty
+    // one would start the next program with no root at all, in the host's tree.
+    let g = guest();
+    let binds: Vec<String> = (0..60)
+        .flat_map(|i| {
+            [
+                "-b".to_string(),
+                format!(
+                    "{}:/mnt/{}/{i}",
+                    g.dir.join("via/shared").display(),
+                    "n".repeat(120)
+                ),
+            ]
+        })
+        .collect();
+    let options: Vec<&str> = binds.iter().map(String::as_str).collect();
+    for under in every_filter() {
+        let run = Run {
+            under,
+            options: &options,
+            env: &[],
+        };
+        // /etc/group is the guest's own, and a program two launchers deep reads it.
+        assert_eq!(
+            run.sh("cat /etc/group; /usr/bin/env sh -c 'cat /etc/group'"),
+            "root:x:0:\nroot:x:0:\n"
+        );
+    }
+}
+
+#[test]
 fn hard_links_are_made_as_proot_makes_them() {
     // Android refuses link(2) to an app, so under --link2symlink a hard link is a chain of symlinks
     // that reads as one file with two names. Here the kernel would allow the real thing; the

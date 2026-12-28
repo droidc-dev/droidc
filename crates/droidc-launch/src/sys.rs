@@ -89,6 +89,17 @@ pub unsafe fn cstr<'a>(p: *const u8) -> Option<&'a [u8]> {
     (n < PATH_MAX).then(|| unsafe { core::slice::from_raw_parts(p, n) })
 }
 
+/// One of the strings the kernel handed this process: an argument or an environment entry, whole.
+/// These have no bound a path has (the options a launcher passes to the next one are thousands of
+/// bytes in one argument), so nothing here may cut one short or take a long one for an empty one.
+///
+/// # Safety
+/// `p` must be a readable NUL-terminated string.
+pub unsafe fn word<'a>(p: *const u8) -> &'a [u8] {
+    // SAFETY: the caller's guarantee.
+    unsafe { core::slice::from_raw_parts(p, strnlen(p, usize::MAX)) }
+}
+
 /// Writes to standard error; for the launcher's own failures.
 pub fn eprint(parts: &[&[u8]]) {
     for p in parts {
