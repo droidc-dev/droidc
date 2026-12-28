@@ -101,7 +101,9 @@ proot's two names new chains get (Termux's `.l2s.` unless said).
 `libguesthook.so`; the launcher puts it first in `LD_PRELOAD` for programs whose loader is glibc's,
 when the guest's tree has a file there (a sandbox with another root, such as a Flatpak runtime
 through droidc's bubblewrap stand-in, keeps the option and has none). `--opts` is the launcher's
-own: the options a guest's `execve` passes on, packed into one argument.
+own: the options a guest's `execve` passes on, packed into one argument. With Selkie's
+binds that argument is several times a path's length; arguments and environment entries are read
+whole, whatever their length.
 `--trace` prints each answered call to standard error.
 
 ## The side cache

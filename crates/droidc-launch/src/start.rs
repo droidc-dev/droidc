@@ -261,7 +261,7 @@ unsafe fn parse(arena: &mut Arena, argc: usize, argv: *const *const u8) -> Args 
     let mut room = 1;
     for i in 0..argc {
         // SAFETY: the kernel's argument vector.
-        room += unsafe { cstr(*argv.add(i)) }.map_or(0, <[u8]>::len) + 21;
+        room += unsafe { word(*argv.add(i)) }.len() + 21;
     }
     let mut kept = Kept {
         buf: arena.alloc(room),
@@ -284,7 +284,7 @@ unsafe fn options(
 ) -> usize {
     let st = state();
     // SAFETY: the kernel's argument vector, or one made here from `--opts`.
-    let arg = |i: usize| unsafe { cstr(*argv.add(i)) }.unwrap_or(b"");
+    let arg = |i: usize| unsafe { word(*argv.add(i)) };
     let mut i = first;
     while i < argc {
         let a = arg(i);
@@ -397,7 +397,7 @@ unsafe fn search_path(arena: &mut Arena, envp: *const *const u8, name: &[u8]) ->
     // SAFETY: the kernel's environment vector.
     unsafe {
         while !(*envp.add(i)).is_null() {
-            if let Some(v) = cstr(*envp.add(i)).and_then(|e| e.strip_prefix(b"PATH=")) {
+            if let Some(v) = word(*envp.add(i)).strip_prefix(b"PATH=") {
                 path = v;
             }
             i += 1;
@@ -521,7 +521,7 @@ pub unsafe fn start(sp: *mut usize, image: (usize, usize)) -> ! {
         let mut nhead = 1;
         let tail = (args.program + 1).min(argc);
         let mut program: &'static [u8] = if args.program < argc {
-            arena.save(&[cstr(*argv.add(args.program)).unwrap_or(b"")])
+            arena.save(&[word(*argv.add(args.program))])
         } else {
             arena.save(&[b"/bin/sh"])
         };
@@ -629,7 +629,7 @@ pub unsafe fn start(sp: *mut usize, image: (usize, usize)) -> ! {
             let glibc = name.starts_with(b"ld-linux") || name.starts_with(b"ld64.so");
             let mut old: &[u8] = b"";
             for i in 0..nenv {
-                if let Some(v) = cstr(*envp.add(i)).and_then(|e| e.strip_prefix(b"LD_PRELOAD=")) {
+                if let Some(v) = word(*envp.add(i)).strip_prefix(b"LD_PRELOAD=") {
                     (old, preload_at) = (v, i);
                 }
             }
@@ -884,7 +884,7 @@ mod tests {
         .map(|w| CString::new(*w).unwrap())
         .collect();
         let argv: Vec<*const u8> = words.iter().map(|w| w.as_ptr().cast()).collect();
-        let mut arena = Arena::new(1 << 16);
+        let mut arena = Arena::new(1 << 20);
         let st = state();
         // SAFETY: a NUL-terminated argument vector of `argv.len()` strings.
         let args = unsafe { parse(&mut arena, argv.len(), argv.as_ptr()) };
@@ -916,7 +916,7 @@ mod tests {
         // What a guest's execve passes on, packed into one argument: every option but the working
         // directory and argv[0], which belong to the first program only.
         // SAFETY: a NUL-terminated string in the arena.
-        let packed: &'static [u8] = unsafe { cstr(st.opts) }.unwrap();
+        let packed: &'static [u8] = unsafe { word(st.opts) };
         let mut kept: Vec<&str> = Vec::new();
         let mut rest = packed;
         while !rest.is_empty() {
@@ -981,7 +981,8 @@ mod tests {
             .collect();
         assert_eq!(after, before);
         // SAFETY: a NUL-terminated string in the arena.
-        assert_eq!(unsafe { cstr(st.opts) }.unwrap(), packed);
+        assert_eq!(unsafe { word(st.opts) }, packed);
+
         assert_eq!(unpack(b"3:ab"), None);
         assert_eq!(unpack(b"x:ab"), None);
         assert_eq!(unpack(b"2ab"), None);
@@ -1029,6 +1030,55 @@ mod tests {
         let args = unsafe { parse(&mut arena, argv.len(), argv.as_ptr()) };
         assert_eq!(args.program, 3);
         assert_eq!(st.fake, Some([0, 0]));
+
+        // Selkie binds some eighty paths, so the packed options run to many times a path's length
+        // in one argument. A launcher that took that for an empty string would start the program
+        // with no root and no binds: in the host's tree.
+        st.cfg = crate::path::Cfg::empty();
+        let many = 60;
+        let mut long: Vec<CString> = std::vec![
+            CString::new("droidc-launch").unwrap(),
+            CString::new("-r").unwrap(),
+            CString::new(std::format!("{d}/rootfs")).unwrap(),
+        ];
+        for i in 0..many {
+            long.push(CString::new("-b").unwrap());
+            long.push(
+                CString::new(std::format!("{d}/shared:/mnt/{}/{i}", "n".repeat(120))).unwrap(),
+            );
+        }
+        long.push(CString::new("/bin/sh").unwrap());
+        let argv: Vec<*const u8> = long.iter().map(|w| w.as_ptr().cast()).collect();
+        // SAFETY: as above.
+        let first = unsafe { parse(&mut arena, argv.len(), argv.as_ptr()) };
+        assert_eq!(first.program, argv.len() - 1);
+        assert_eq!(st.cfg.nbinds, many);
+        // SAFETY: a NUL-terminated string in the arena.
+        let packed: &'static [u8] = unsafe { word(st.opts) };
+        assert!(packed.len() > 2 * PATH_MAX, "{} bytes", packed.len());
+        st.cfg = crate::path::Cfg::empty();
+        let words: Vec<CString> = [
+            b"droidc-launch".as_slice(),
+            b"--opts",
+            packed,
+            b"--",
+            b"/bin/sh",
+        ]
+        .iter()
+        .map(|w| CString::new(*w).unwrap())
+        .collect();
+        let argv: Vec<*const u8> = words.iter().map(|w| w.as_ptr().cast()).collect();
+        // SAFETY: as above.
+        let again = unsafe { parse(&mut arena, argv.len(), argv.as_ptr()) };
+        assert_eq!(again.program, 4);
+        assert_eq!(text(st.cfg.root), std::format!("{d}/rootfs"));
+        assert_eq!(st.cfg.nbinds, many);
+        assert_eq!(
+            text(st.cfg.binds[many - 1].guest),
+            std::format!("/mnt/{}/{}", "n".repeat(120), many - 1)
+        );
+        // SAFETY: as above.
+        assert_eq!(unsafe { word(st.opts) }, packed);
 
         // Leave the state as the other tests of this crate expect it.
         st.cfg = crate::path::Cfg::empty();
