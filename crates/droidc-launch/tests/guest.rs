@@ -179,6 +179,7 @@ fn guest() -> &'static Guest {
         symlink(&inter, root.join("etc/linked")).unwrap();
         symlink(&inter, root.join("etc/linked-too")).unwrap();
         fs::create_dir_all(dir.join("shared")).unwrap();
+        let _ = symlink(".", dir.join("via"));
         fs::create_dir_all(dir.join(LONG)).unwrap();
         Guest { dir }
     })
@@ -249,7 +250,8 @@ impl Run<'_> {
         let mut cmd = Command::new(launcher());
         cmd.args([
             "-r",
-            g.dir.join("rootfs").to_str().unwrap(),
+            // Through a symlink, as Android's app directory and droidc's `current` are.
+            g.dir.join("via/rootfs").to_str().unwrap(),
             "-b",
             "/proc",
             "-b",
@@ -257,7 +259,7 @@ impl Run<'_> {
         ]);
         cmd.args([
             "-b",
-            &format!("{}:/mnt/shared", g.dir.join("shared").display()),
+            &format!("{}:/mnt/shared", g.dir.join("via/shared").display()),
             "-b",
             &format!("{}:/mnt/long", g.dir.join(LONG).display()),
         ]);
@@ -511,6 +513,22 @@ fn a_link2symlink_name_is_a_regular_file() {
             .stdout
             .is_empty());
     }
+}
+
+#[test]
+fn relative_paths_stay_in_the_guest_when_the_tree_is_reached_by_a_symlink() {
+    // The kernel names a working directory by its real path; the launcher must know the tree and
+    // its binds by the same, or a relative path is taken for one outside the guest and an absolute
+    // link under it leads into the host.
+    each(|run| {
+        assert_eq!(
+            run.sh(
+                "cd /tmp && ln -sf /etc/group rel.$$ && cat rel.$$ && rm rel.$$ && pwd -P; \
+                 cd /mnt/shared && pwd -P && ln -sf /etc/group rel.$$ && cat rel.$$ && rm rel.$$"
+            ),
+            "root:x:0:\n/tmp\n/mnt/shared\nroot:x:0:\n"
+        );
+    });
 }
 
 #[test]

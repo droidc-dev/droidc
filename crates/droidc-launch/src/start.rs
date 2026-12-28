@@ -90,6 +90,60 @@ fn strip_slashes(mut p: &[u8]) -> &[u8] {
     p
 }
 
+/// The host path the kernel knows `path` by, with every symlink followed: what `getcwd` and
+/// `/proc/self/fd` will say of places under it, which is how a relative path finds its way back
+/// into the guest. Android's app directory is itself reached through one (`/data/user/0`), and so
+/// is droidc's `current`. A path that cannot be opened, or procfs's own, is kept as given.
+fn real(arena: &mut Arena, path: &'static [u8]) -> &'static [u8] {
+    if path.is_empty() || path == b"/proc" || path.starts_with(b"/proc/") {
+        return path;
+    }
+    // SAFETY: `path` is NUL-terminated in the arena.
+    let fd = unsafe {
+        raw(
+            nr::OPENAT,
+            [
+                AT_FDCWD as usize,
+                path.as_ptr() as usize,
+                O_PATH | O_CLOEXEC,
+                0,
+                0,
+                0,
+            ],
+        )
+    };
+    if fd < 0 {
+        return path;
+    }
+    let mut name = *b"/proc/self/fd/\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+    let mut digits = [0u8; 20];
+    let d = utoa(fd as usize, &mut digits);
+    name[14..14 + d.len()].copy_from_slice(d);
+    let Ok(mut sc) = Slot::take() else {
+        die(&[b"out of memory"])
+    };
+    // SAFETY: a NUL-terminated name and a buffer of the length given; then the descriptor is closed.
+    let n = unsafe {
+        let n = raw(
+            nr::READLINKAT,
+            [
+                AT_FDCWD as usize,
+                name.as_ptr() as usize,
+                sc.host.as_mut_ptr() as usize,
+                sc.host.len(),
+                0,
+                0,
+            ],
+        );
+        raw(nr::CLOSE, [fd as usize, 0, 0, 0, 0, 0]);
+        n
+    };
+    if n <= 0 || n as usize >= sc.host.len() || sc.host[0] != b'/' {
+        return path;
+    }
+    arena.save(&[strip_slashes(&sc.host[..n as usize])])
+}
+
 fn parse_u32(s: &[u8]) -> Option<u32> {
     if s.is_empty() {
         return None;
@@ -123,6 +177,7 @@ fn add_bind(arena: &mut Arena, spec: &[u8]) {
         die(&[b"a bind needs absolute paths: ", spec]);
     }
     let host = arena.save(&[strip_slashes(host)]);
+    let host = real(arena, host);
     // SAFETY: `host` is NUL-terminated in the arena (an empty one is `/`).
     let there = unsafe {
         raw(
@@ -247,7 +302,11 @@ unsafe fn options(
                 i += 1;
                 break;
             }
-            b"-r" => st.cfg.root = strip_slashes(value(&mut i)),
+            b"-r" => {
+                let given = value(&mut i);
+                let root = arena.save(&[strip_slashes(given)]);
+                st.cfg.root = real(arena, root);
+            }
             b"-b" => {
                 let spec = value(&mut i);
                 add_bind(arena, spec);
@@ -313,7 +372,10 @@ unsafe fn options(
                 }
                 st.cfg.l2s_prefix = v;
             }
-            b"--l2s-dir" => st.cfg.l2s_dir = value(&mut i),
+            b"--l2s-dir" => {
+                let dir = value(&mut i);
+                st.cfg.l2s_dir = real(arena, dir);
+            }
             b"--trace" => st.trace = true,
             b"--kill-on-exit" | b"--sysvipc" => {}
             _ if a.first() == Some(&b'-') => die(&[b"unknown option ", a]),
