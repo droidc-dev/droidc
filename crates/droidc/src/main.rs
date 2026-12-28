@@ -101,7 +101,7 @@ enum Cmd {
     },
     /// How to enter the current deployment
     ShellSpec {
-        /// proot|chroot (chroot needs real root)
+        /// proot|chroot|direct (chroot needs real root; direct is `droidc-launch`, no tracer)
         #[arg(long, default_value = "proot")]
         launcher: String,
         /// Show the guest only this container's own state, not the other containers, the blob

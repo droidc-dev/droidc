@@ -114,7 +114,7 @@ pub(crate) fn prepare(
     config_dir: &Path,
     real_root: bool,
 ) -> io::Result<Option<(Vec<Bind>, String)>> {
-    if launcher != Launcher::Proot
+    if !launcher.rewrites_paths()
         || real_root
         || record.insecure
         || !record.signature.verified

@@ -1065,6 +1065,7 @@ fn default_container_entries(root: &Root) -> Vec<PathBuf> {
         root.cgroup(),
         root.cdir.join("phoc"),
         root.cdir.join("fontconfig"),
+        root.cdir.join("direct"),
         crate::session::override_path(root),
     ]
 }
@@ -2019,6 +2020,68 @@ mod tests {
         assert_eq!(s["container"], "dev");
         assert_eq!(s["current"]["id"], "aaaa");
         assert!(crate::status::shell_spec(&root, Launcher::Proot).is_err());
+    }
+
+    #[test]
+    fn shell_spec_for_the_direct_launcher() {
+        let (_d, root, ld) = setup();
+        do_install(&root, &ld, "aaaa", image("A", "x"), LinkKind::Copy);
+        let proot = crate::status::shell_spec(&root, Launcher::Proot).unwrap();
+        let direct = crate::status::shell_spec(&root, Launcher::Direct).unwrap();
+        // The same tree, binds and shims as under proot: both rewrite paths as the app's uid.
+        assert_eq!(direct.rootfs, proot.rootfs);
+        assert_eq!(
+            direct.binds, proot.binds,
+            "this image has no glibc to patch"
+        );
+        assert_eq!(direct.shims, proot.shims);
+        assert_eq!(direct.env, proot.env);
+        let sp = serde_json::to_value(&direct).unwrap();
+        assert_eq!(
+            sp["launcher"],
+            serde_json::json!({
+                "kind": "direct",
+                "requires_root": false,
+                "link2symlink": false,
+                "hook": "/usr/lib/droidc/guesthook.so",
+                "patched": [],
+                "warnings": [],
+            })
+        );
+
+        // With a glibc loader in the image, a patched copy is bound over it after the other binds.
+        let loader = root
+            .deployment("aaaa")
+            .join("rootfs/lib64/ld-linux-x86-64.so.2");
+        fs::create_dir_all(loader.parent().unwrap()).unwrap();
+        let mut elf = vec![0u8; 120];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        elf[18] = 62;
+        elf[32] = 64;
+        elf[54] = 56;
+        elf[56] = 1;
+        elf[64] = 1;
+        elf[68] = 5;
+        elf[72] = 120;
+        elf[96] = 7;
+        elf.extend([0xb8, 0x4e, 0x01, 0, 0, 0x0f, 0x05]); // mov eax, 334 (rseq); syscall
+        fs::write(&loader, &elf).unwrap();
+        let direct = crate::status::shell_spec(&root, Launcher::Direct).unwrap();
+        let extra = &direct.binds[proot.binds.len()..];
+        assert_eq!(extra.len(), 1);
+        assert_eq!(extra[0].guest, "/lib64/ld-linux-x86-64.so.2");
+        assert!(extra[0].host.contains("/direct/aaaa/ld-linux-x86-64.so.2."));
+        assert_eq!(
+            fs::read(&loader).unwrap(),
+            elf,
+            "the deployment is not written"
+        );
+        let crate::status::LauncherSpec::Direct { patched, .. } = &direct.launcher else {
+            panic!("not the direct launcher");
+        };
+        assert_eq!(patched, &["/lib64/ld-linux-x86-64.so.2"]);
+        assert!(root.cdir.join("direct").is_dir());
+        assert!(default_container_entries(&root).contains(&root.cdir.join("direct")));
     }
 
     #[test]

@@ -6,7 +6,14 @@ pub const VERSION: &str = env!("DROIDC_VERSION");
 pub const HOST_LINK_PROTOCOL: u32 = 1;
 /// What this engine can do that an older one with the same protocol could not, for `version`:
 /// `enter-seal` is `enter --seal` and `seal-check`, `enter-join` is `enter --join`.
-pub const FEATURES: &[&str] = &["enter-seal", "enter-join", "gamepad", "openxr", "gc-plan"];
+pub const FEATURES: &[&str] = &[
+    "enter-seal",
+    "enter-join",
+    "gamepad",
+    "openxr",
+    "gc-plan",
+    "launcher-direct",
+];
 
 /// Short git revision droidc was built from, `-dirty` if the tree had changes; `None` if unknown.
 pub fn git_rev() -> Option<&'static str> {
@@ -32,6 +39,7 @@ pub mod contacts;
 pub mod data_dirs;
 pub mod dbus_properties;
 pub mod deploy;
+pub mod direct;
 pub mod displays;
 pub mod dnd;
 pub mod doctor;

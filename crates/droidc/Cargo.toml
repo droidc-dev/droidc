@@ -17,6 +17,8 @@ path = "src/main.rs"
 [dependencies]
 # Kept (unused until the real verifier is swapped into verify_glue.rs).
 droidc-verify = { path = "../droidc-verify" }
+# Patches the guest's loader and libc into the side cache the direct launcher binds (direct.rs).
+elfpatch = { path = "../elfpatch" }
 # The systemd stand-in: tmpfiles.d for `boot.rs` until it runs the image's units itself. Lives in its
 # own repository, pinned by revision; Renovate proposes bumps. To build against a local checkout, see
 # "Working on rookery alongside droidc" in the README.
