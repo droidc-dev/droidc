@@ -1,0 +1,9 @@
+[package]
+name = "elfpatch"
+description = "Rewrites the system calls Android refuses in a copy of a guest's loader or libc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false

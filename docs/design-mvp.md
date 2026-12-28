@@ -226,7 +226,7 @@ droidc [--root DIR] [--container NAME] [--json] [--dns IPS] <command>
   status                        current, previous, staged
   doctor                        check the current process's guest preload configuration
   gc [--pulled] [--drop-previous] [--dry-run]
-  shell-spec [--launcher proot|chroot]  how to enter the current deployment (rootfs, binds, env, cwd)
+  shell-spec [--launcher proot|chroot|direct]  how to enter the current deployment (rootfs, binds, env, cwd)
   platform                      detected platform and probed host capabilities
   enter [--bind H:G] [--env K=V] [--hostname N] -- <cmd...>   (as root) run cmd in the deployment
   fix-ownership [--undo]        (as root) apply image uid/gid/mode/xattrs; --undo: back to the app uid
@@ -357,6 +357,13 @@ Proot has no read-only bind option; this bridge relies on Android's system-font 
 extra file's host permissions to prevent writes by the app uid. It is not enabled for real-root
 invocations or `--launcher chroot`, where those permissions are insufficient. Android permissions
 and SELinux can also make an otherwise present font unavailable.
+
+`shell-spec --launcher direct` is for the direct launcher (`droidc-launch`, no proot; see
+[`design/direct-launcher.md`](design/direct-launcher.md)). Everything is as for proot, fonts and
+`shims` included, with patched copies of the guest's loader and libc appended to `binds`, and
+`launcher` becomes
+`{"kind":"direct","requires_root":false,"link2symlink":…,"hook":"/usr/lib/droidc/guesthook.so","patched":[guest paths],"warnings":[]}`.
+Selkie binds its `libguesthook.so` at `hook` and passes the launcher proot's own options.
 
 `shell-spec --launcher chroot` is for devices where Selkie has real root (Magisk, KernelSU, Shizuku
 started as root). Selkie chooses; droidc runs as the app uid and cannot tell. `launcher` becomes:

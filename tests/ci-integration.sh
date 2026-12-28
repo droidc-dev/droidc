@@ -38,6 +38,66 @@ OUT=$(run_in /usr/bin/cat /etc/os-release)
 echo "$OUT" | grep -q 'CentOS Stream' || fail "proot cat"
 run_in /usr/bin/true || fail "proot true (hard-linked binary)"
 
+# The direct launcher (crates/droidc-launch) on the same deployment: the image's own shell, rpm and
+# dnf, started from `shell-spec --launcher direct` the way Selkie starts them. No proot, no root.
+if [ -n "${DROIDC_LAUNCH_BIN:-}" ]; then
+  echo "== run in the deployment (direct launcher)"
+  LAUNCH=$(readlink -f "$DROIDC_LAUNCH_BIN")
+  SPEC=$(J shell-spec --launcher direct)
+  echo "$SPEC" | jq -e '.ok and .data.launcher.kind == "direct" and .data.launcher.requires_root == false
+    and .data.launcher.link2symlink == true and .data.launcher.hook == "/usr/lib/droidc/guesthook.so"
+    and (.data.launcher.patched | length >= 2) and (.data.shims | index("/usr/bin/sudo"))' >/dev/null \
+    || fail "shell-spec --launcher direct: $SPEC"
+  echo "$SPEC" | jq -c '.data.launcher'
+  # Patched copies of the loader and libc are bound over the image's own, which stay as they were.
+  while IFS=$'\t' read -r host guest; do
+    [ -f "$host" ] || fail "direct: no patched copy at $host"
+    case "$host" in "$ROOT_REAL"/direct/*) ;; *) fail "direct: $host is not in the side cache" ;; esac
+    if cmp -s "$host" "$(readlink -f "$ROOT/current/rootfs$guest")"; then fail "direct: $guest was not patched"; fi
+    case "$guest" in /usr/lib64/*) ;; *) fail "direct: $guest is not where the guest sees its loader and libc" ;; esac
+    # The guest reads the patched copy through that name.
+    direct_plain=("$LAUNCH" --link2symlink -r "$ROOT/current/rootfs" -b "$host:$guest" -b /proc)
+    [ "$("${direct_plain[@]}" -- /usr/bin/sha256sum "$guest" | cut -d ' ' -f 1)" = "$(sha256sum "$host" | cut -d ' ' -f 1)" ] \
+      || fail "direct: the guest does not read the patched $guest"
+  done < <(echo "$SPEC" | jq -r '.data.launcher.patched[] as $g | .data.binds[] | select(.guest == $g) | [.host, .guest] | @tsv')
+  DIRECT=("$LAUNCH" --link2symlink -0 -r "$(echo "$SPEC" | jq -r .data.rootfs)" -w /)
+  while IFS=$'\t' read -r host guest; do
+    DIRECT+=(-b "$host:$guest")
+  done < <(echo "$SPEC" | jq -r '.data.binds[] | [.host, .guest] | @tsv')
+  DIRECT+=(-b /dev -b /proc -b /sys)
+  if [ -n "${DROIDC_GUESTHOOK:-}" ]; then
+    DIRECT+=(-b "$(readlink -f "$DROIDC_GUESTHOOK"):/usr/lib/droidc/guesthook.so" --hook /usr/lib/droidc/guesthook.so)
+  fi
+  direct() { "${DIRECT[@]}" -- "$@"; }
+  OUT=$(direct /usr/bin/cat /etc/os-release) || fail "direct cat"
+  echo "$OUT" | grep -q 'CentOS Stream' || fail "direct cat: $OUT"
+  direct /usr/bin/true || fail "direct true (hard-linked binary)"
+  [ "$(direct /bin/sh -c 'id -u; readlink /proc/self/exe')" = "0
+$(direct /usr/bin/readlink -f /usr/bin/readlink)" ] || fail "direct: identity and /proc/self/exe"
+  N=$(direct /bin/sh -c 'rpm -qa | wc -l') || fail "direct rpm -qa"
+  [ "$N" -gt 100 ] || fail "direct rpm -qa: $N packages"
+  OUT=$(direct /usr/bin/rpm -q glibc bash) || fail "direct rpm -q"
+  echo "$OUT" | grep -q '^glibc-' || fail "direct rpm -q: $OUT"
+  # dnf (Python) wants its log directory; a new container's /var has none yet.
+  direct /usr/bin/mkdir -p /var/log || fail "direct mkdir"
+  OUT=$(direct /usr/bin/dnf --version) || fail "direct dnf --version: $OUT"
+  echo "$OUT" | head -n1
+  OUT=$(direct /usr/bin/dnf repolist --cacheonly) || fail "direct dnf repolist"
+  echo "$OUT" | grep -q 'baseos' || fail "direct dnf repolist: $OUT"
+  # State written through the launcher lands in the container's /var, outside the deployment.
+  OUT=$(direct /bin/sh -c 'mkdir -p /var/tmp/direct && echo written > /var/tmp/direct/probe && mv /var/tmp/direct/probe /var/tmp/direct/moved && cat /var/tmp/direct/moved') \
+    || fail "direct write"
+  [ "$OUT" = written ] || fail "direct write: $OUT"
+  [ "$(cat "$ROOT/var/tmp/direct/moved")" = written ] || fail "direct: the write is not in the container's /var"
+  rm -rf "$ROOT/var/tmp/direct" "$ROOT/var/log"
+  if direct /usr/bin/flatpak --version 2>/dev/null; then
+    direct /usr/bin/flatpak remotes >/dev/null || fail "direct flatpak remotes"
+  else
+    echo "(no flatpak in this image: skipped)"
+  fi
+  echo "direct launcher: $N packages listed"
+fi
+
 echo "== /usr is read-only in the guest (plain proot and Selkie's -i uid:gid); /etc is not"
 G=(env PROOT_NO_SECCOMP=1 proot -r "$ROOT/current/rootfs" -w /)
 if "${G[@]}" /usr/bin/true 2>/dev/null; then

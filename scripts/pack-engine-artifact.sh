@@ -29,6 +29,15 @@ for arch in aarch64 x86_64 armv7; do
     fi
   done
 done
+# The direct launcher and its hook: 64-bit only (docs/design/direct-launcher.md).
+for arch in aarch64 x86_64; do
+  for file in "droidc-launch-$arch" "guesthook-$arch.so"; do
+    if [ ! -f "$dist/$file" ]; then
+      echo "Missing engine file: $dist/$file" >&2
+      exit 1
+    fi
+  done
+done
 
 if [ -e "$out" ] && { [ ! -d "$out" ] || [ -n "$(ls -A "$out")" ]; }; then
   echo "Output must be an empty directory: $out" >&2
@@ -75,6 +84,10 @@ for arch in aarch64 x86_64 armv7; do
   for shim in cgshim ifshim usbshim bufshim xrshim; do
     blob_descriptor "$dist/$shim-$arch.so" application/octet-stream "lib$shim.so" >> "$tmp/layers.jsonl"
   done
+  if [ "$arch" != armv7 ]; then
+    blob_descriptor "$dist/droidc-launch-$arch" application/octet-stream libdroidc-launch.so >> "$tmp/layers.jsonl"
+    blob_descriptor "$dist/guesthook-$arch.so" application/octet-stream libguesthook.so >> "$tmp/layers.jsonl"
+  fi
   jq -n --slurpfile config "$tmp/config.json" --slurpfile layers "$tmp/layers.jsonl" \
     --slurpfile annotations "$tmp/annotations.json" \
     '{schemaVersion:2,mediaType:"application/vnd.oci.image.manifest.v1+json",

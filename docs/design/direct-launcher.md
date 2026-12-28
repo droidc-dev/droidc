@@ -1,0 +1,148 @@
+# The direct launcher
+
+`droidc-launch` runs a guest's programs on unrooted Android without proot: no tracer, no second
+process per call. It is a second launcher kind next to proot, chosen per container, off by default.
+The case for it, the alternatives and the spikes are in
+[`../proot-alternatives.md`](../proot-alternatives.md); this page is what was built.
+
+| Piece | Where | What it is |
+|---|---|---|
+| Launcher | `crates/droidc-launch` | A freestanding static program. Maps the guest program and its loader, answers path and identity system calls in-process. Shipped as `libdroidc-launch.so`. |
+| Patcher | `crates/elfpatch` | Rewrites the three system calls glibc makes at every program and thread start that Android traps. A library droidc links. |
+| Side cache | `crates/droidc/src/direct.rs` | Patched copies of the guest's loader and libc, in the container's state, bound over the originals. |
+| Hook | `crates/guesthook` | An `LD_PRELOAD` library that takes libc's commonest file calls to the launcher without a trap. Shipped as `libguesthook.so`. |
+| Spec | `shell-spec --launcher direct` | The same tree, binds, environment and shims as proot, plus the side-cache binds. |
+
+## Why it can work at all
+
+Android lets an app map its own files executable but not `execve` them, except from the APK's
+native library directory. Its seccomp filter traps a list of system calls with SIGSYS rather than
+killing. So one program in `nativeLibraryDir` can load any guest program with `mmap`, and a SIGSYS
+handler can answer the calls the guest needed a different answer for.
+
+## How a program runs
+
+1. Selkie starts `libdroidc-launch.so` with proot's own options (below) and the program.
+2. The launcher finds the program in the guest (`PATH`, `#!` lines, symlinks), maps it and its
+   `PT_INTERP` loader with `mmap`, as the kernel would.
+3. It installs a SIGSYS handler and its own seccomp filter. The filter traps every system call that
+   takes a path, the identity calls, `rt_sigaction` and `clone3`, unless the call comes from the
+   launcher's own code. The launcher is linked at a fixed address (`0x1000000000`) so the filter can
+   tell by the instruction pointer, in every process of the tree.
+4. It rewrites the auxiliary vector, the process name and `/proc/self/cmdline` to the guest
+   program's, and jumps to the loader.
+5. Each trapped call arrives in the handler, which calls `calls::dispatch`: the guest path is
+   walked component by component into a host path (binds by longest prefix, absolute symlinks are
+   guest paths, `..` stops at the guest's root), the real call is made from the launcher's code, and
+   the result goes back in the signal frame.
+6. A guest `execve` re-executes the launcher with the saved options and the new program. This is
+   the only `execve` the tree ever makes, and it is of a file Android allows.
+
+Because the filter is the mechanism, every program is covered whatever made the call: glibc, musl,
+a static binary, Go's own system call stubs. The hook and the patched libc are optimisations on top
+and nothing depends on them.
+
+### What the dispatcher answers
+
+- **Paths**: `openat`, `openat2`, `newfstatat`, `statx`, `faccessat`/`faccessat2`, `readlinkat`,
+  `getcwd`, `chdir`, `mkdirat`, `mknodat`, `unlinkat`, `renameat`/`renameat2`, `linkat`,
+  `symlinkat`, `fchmodat`/`fchmodat2`, `fchownat`, `utimensat`, `truncate`, `statfs`, the xattr
+  calls, `inotify_add_watch`, `chroot` (to `/` only), `execve`/`execveat`, and the unix-socket
+  addresses of `bind`, `connect` and `sendto`.
+- **x86-64's old calls** (`open`, `stat`, `access`, `pipe`, `dup2`, `fork`, ...), which Android
+  traps and old or static programs still make, translated to their modern forms.
+- **link2symlink**: a name that leads into one of proot's `.l2s.` chains is a regular file with the
+  chain's link count, so deployments made for proot read the same. Both `.l2s.` (Termux) and
+  `.proot.l2s.` (upstream) are recognised.
+- **Identity**: `-0` and `-i UID:GID` as under proot. File owners are shown as the guest's id;
+  `chown`, `setuid`, `setgroups` and their kin report success to a guest that is root.
+- **`/proc/self/exe`** is the guest program. Other procfs links are the kernel's, with host paths
+  mapped back to guest paths.
+- **Signals**: the guest's own SIGSYS action is kept by the launcher and run for traps that are not
+  the launcher's; SIGSYS is taken out of every mask the guest sets, because a trapped call made
+  with SIGSYS blocked kills the process.
+- **Android's own traps**: `rseq`, `set_robust_list`, `clone3` and `epoll_pwait2` answer `ENOSYS`,
+  which glibc handles. `clone3` is always refused: `posix_spawn` uses it with
+  `CLONE_CLEAR_SIGHAND`, which would drop the handler in the child. `accept` becomes `accept4`.
+
+## Command line
+
+A subset of proot's, so Selkie builds one argument list for both:
+
+```
+droidc-launch [-r ROOTFS] [-b HOST[:GUEST][!]]... [-w CWD] [-0 | -i UID:GID] [--link2symlink]
+              [--hook GUESTPATH] [--trace] [--argv0 NAME] [--] PROGRAM [ARGS...]
+```
+
+`--kill-on-exit` and `--sysvipc` are accepted and do nothing. `--hook` names the guest path of
+`libguesthook.so`; the launcher puts it first in `LD_PRELOAD` for programs whose loader is glibc's.
+`--trace` prints each answered call to standard error.
+
+## The side cache
+
+glibc calls `set_robust_list` and `rseq` at every program and thread start, and `clone3` at every
+thread creation and `posix_spawn`. Each is a trap. `elfpatch` finds the call sites where the number
+is loaded immediately before the call instruction, in straight-line code, and replaces the pair
+with "return `ENOSYS`". Anything else is left for the handler.
+
+`shell-spec --launcher direct` patches the guest's loader and libc into
+`<container>/direct/<deployment>/` and adds a file bind for each over the path the guest ends at.
+The copies are named by the source's size and modification time and made once. The deployment is
+never written, so it stays identical to its digest; a new deployment or a rollback gets its own
+copies and the old ones are removed. `launcher.patched` lists the guest files covered. If a file
+cannot be read or has none of the calls (musl), nothing is bound and the launcher works unpatched.
+
+## `shell-spec` data
+
+```json
+"launcher":{"kind":"direct","requires_root":false,"link2symlink":true,
+            "hook":"/usr/lib/droidc/guesthook.so",
+            "patched":["/usr/lib64/ld-linux-aarch64.so.1","/usr/lib64/libc.so.6"],"warnings":[]}
+```
+
+`rootfs`, `binds`, `env`, `shims` and the font bridge are as for proot, with the side-cache binds
+appended to `binds`. `droidc version` lists the feature `launcher-direct`.
+
+## Where this departs from the proposal
+
+- **Fallback is per container, not per program.** The proposal's "fall back to proot for programs
+  the patcher cannot handle" assumed the patcher was needed for correctness. With the launcher's own
+  filter it is not: unpatched and static programs run. And a tree under the launcher's filter cannot
+  hand one program to proot, because proot needs `execve` of the guest binary. Selkie instead tests
+  the launcher once when a container starts and uses proot for the whole container if the test
+  fails.
+- **The loader and libc are bound over, not put ahead on the library path.** A file bind covers
+  programs that name the loader by absolute path and needs no environment variable.
+- **The launcher installs a filter of its own.** The proposal relied on Android's filter alone,
+  which leaves path calls untrapped and so needed the hook for correctness.
+
+## What it does not do
+
+- **A guest's own seccomp sandbox that traps path calls** (Chromium's, for one) is not supported.
+  A filter that only allows or kills is fine.
+- **`--kill-on-exit`**: there is no tracer to do it. Selkie kills the process group.
+- **SysV IPC** (`--sysvipc`) and proot's `PROOT_HOSTNAME`/`uname` rewriting are not provided.
+- **`openat2`'s `RESOLVE_*` flags** are not applied.
+- **Unix socket names** from `getsockname`, `getpeername`, `recvfrom` and in `sendmsg`/`recvmsg`
+  are host paths, not translated.
+- **A bad pointer** given as a path faults the process where the kernel would return `EFAULT`.
+- **32-bit guests** and 32-bit ARM hosts: there is no launcher for them; they use proot.
+- **It is not a security boundary.** As under proot, the guest runs with the app's own permissions,
+  and a program that makes system calls from the launcher's address range would not be trapped.
+- `/proc/<pid>/cmdline` of a guest program has trailing NUL padding where the launcher's longer
+  command line was.
+
+## Tests
+
+- `crates/droidc-launch/tests/guest.rs` runs real programs through the built launcher, plain and
+  under the seccomp allowlists of Android 14, 15, 16 and 17
+  (`tests/allowlists/`, generated by `tools/bionic-allowlist.py` from bionic's policy files and
+  `tools/seccomp-policy-so.py` from a system image). CI runs it on x86-64 and on arm64 runners.
+- `crates/droidc-launch/tests/dispatch.rs` calls the dispatcher in-process, call by call.
+- `crates/guesthook/tests/preload.rs` loads the hook alone (it must change nothing) and under the
+  launcher (answers must match the trap's).
+- `crates/elfpatch` and `direct.rs` have unit tests; `tests/ci-integration.sh` runs a real image's
+  `rpm` and `dnf` through the launcher from `shell-spec --launcher direct`.
+
+Not tested: a physical device. The Android behaviour rests on the emulator and arm64-kernel spikes
+recorded in the proposal.

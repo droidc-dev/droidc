@@ -71,6 +71,10 @@ pub enum Launcher {
     /// Real root (Magisk/KernelSU/Shizuku-as-root): new mount+pid namespace, the `mounts` below,
     /// the binds, then chroot. Native syscall speed, real cgroups for `systemd --user`.
     Chroot,
+    /// No root and no tracer: `droidc-launch` maps each guest program itself and answers its path
+    /// and identity system calls in-process (`docs/design/direct-launcher.md`). It takes proot's
+    /// command line, and Selkie adds the same Android binds.
+    Direct,
 }
 
 impl Launcher {
@@ -78,8 +82,15 @@ impl Launcher {
         Some(match s {
             "proot" => Launcher::Proot,
             "chroot" => Launcher::Chroot,
+            "direct" => Launcher::Direct,
             _ => return None,
         })
+    }
+
+    /// Runs as the app's uid and shows the guest its tree by rewriting paths, binds included: what
+    /// proot and the direct launcher share, and the chroot launcher does not.
+    pub fn rewrites_paths(self) -> bool {
+        matches!(self, Launcher::Proot | Launcher::Direct)
     }
 }
 
@@ -129,6 +140,16 @@ pub enum LauncherSpec {
         symlinks: Vec<Symlink>,
         warnings: Vec<String>,
     },
+    Direct {
+        requires_root: bool,
+        /// The deployment contains link2symlink chains; the launcher must run with --link2symlink.
+        link2symlink: bool,
+        /// Guest path the launcher preloads its hook from (`--hook`); Selkie binds the library there.
+        hook: String,
+        /// Guest files that `binds` covers with patched copies (see `direct.rs`).
+        patched: Vec<String>,
+        warnings: Vec<String>,
+    },
 }
 
 /// What `supervise --systemd` needs on top of the deployment's binds.
@@ -154,7 +175,7 @@ pub struct ShellSpec {
     pub sessions: Vec<Value>,
     pub launcher: LauncherSpec,
     /// Guest paths the launcher binds its guest droidc over (as it binds `/usr/bin/droidc`): the
-    /// `sudo`/`su`/`pkexec` shims, which ask the host spawner for a root command, and `bwrap`, which asks it for a sandbox. Only under proot;
+    /// `sudo`/`su`/`pkexec` shims, which ask the host spawner for a root command, and `bwrap`, which asks it for a sandbox. Only under proot and the direct launcher;
     /// chroot has a real root path, and binding over a setuid binary there would disable the real thing.
     pub shims: Vec<String>,
 }
@@ -361,13 +382,14 @@ pub(crate) fn shell_spec_with_fonts(
     }
     // The guest droidc lives at a host path only the launcher knows (Selkie's libdroidc-guest.so), so
     // the shims are listed for it to bind rather than bound here.
-    let shims = match launcher {
-        Launcher::Proot => crate::spawn::SHIMS
+    let shims = if launcher.rewrites_paths() {
+        crate::spawn::SHIMS
             .iter()
             .chain([&crate::open::SHIM])
             .map(|s| s.to_string())
-            .collect(),
-        Launcher::Chroot => Vec::new(),
+            .collect()
+    } else {
+        Vec::new()
     };
     let launcher_kind = launcher;
     let launcher = match launcher {
@@ -375,6 +397,21 @@ pub(crate) fn shell_spec_with_fonts(
             requires_root: false,
             link2symlink,
         },
+        Launcher::Direct => {
+            let guest = crate::apps::GuestFs::for_root(root)?;
+            let prepared = crate::direct::prepare(root, &guest, &cur);
+            let mut warnings = prepared.warnings;
+            warnings.extend(phoc_warning);
+            let patched = prepared.binds.iter().map(|b| b.guest.clone()).collect();
+            binds.extend(prepared.binds);
+            LauncherSpec::Direct {
+                requires_root: false,
+                link2symlink,
+                hook: crate::direct::HOOK_GUEST.into(),
+                patched,
+                warnings,
+            }
+        }
         Launcher::Chroot => {
             let mut warnings = Vec::new();
             warnings.extend(phoc_warning);

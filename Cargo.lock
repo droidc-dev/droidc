@@ -624,6 +624,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "droidc-verify",
+ "elfpatch",
  "flate2",
  "hex",
  "hickory-resolver",
@@ -644,6 +645,13 @@ dependencies = [
  "xkeysym",
  "zbus",
  "zstd",
+]
+
+[[package]]
+name = "droidc-launch"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -683,6 +691,10 @@ name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+
+[[package]]
+name = "elfpatch"
+version = "0.1.0"
 
 [[package]]
 name = "elliptic-curve"
@@ -954,6 +966,13 @@ dependencies = [
  "ff",
  "rand_core",
  "subtle",
+]
+
+[[package]]
+name = "guesthook"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
