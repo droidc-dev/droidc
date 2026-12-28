@@ -16,6 +16,7 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 /// A host directory whose socket paths do not fit in a `sockaddr_un`; app storage paths are like that.
@@ -132,7 +133,7 @@ fn guest() -> &'static Guest {
         let mut seen = HashSet::new();
         for tool in [
             "sh", "cat", "ls", "readlink", "env", "true", "sort", "id", "stat", "ln", "mv", "rm",
-            "mkdir", "pwd", "chown", "seq", "tail", "test", "touch", "chmod",
+            "mkdir", "pwd", "chown", "seq", "tail", "test", "touch", "chmod", "echo",
         ] {
             let host = which(tool);
             import_program(&root, &host, &mut seen);
@@ -435,7 +436,9 @@ fn programs_start_programs() {
             "127\n126\n7\n"
         );
         assert_eq!(
-            run.sh("seq 1 20000 | sort -R | sort -n | tail -1"),
+            // Not `sort -R`: some distributions' sort loads libcrypto for it at run time, which the
+            // tree made here from each tool's link-time libraries does not hold.
+            run.sh("seq 1 20000 | sort -r | sort -n | tail -1"),
             "20000\n"
         );
         // The launcher's own name and options are not what the guest's command line shows.
@@ -544,6 +547,10 @@ fn threads_and_children_share_the_launcher() {
     each(|run| {
         assert_eq!(run.probe("threads"), "8 threads resolved 16000 paths");
         assert_eq!(run.probe("spawn"), "child said: inside the guest");
+        assert_eq!(
+            run.probe("smallstack"),
+            "on a small signal stack, child said: inside the guest; 200 arguments echoed"
+        );
         assert_eq!(
             run.probe("sockets"),
             "accepted on a guest path\naccepted on a long host path"
@@ -678,6 +685,83 @@ fn probe() {
                 say(format!(
                     "child said: {}",
                     String::from_utf8_lossy(&out.stdout).trim()
+                ));
+            }
+            "smallstack" => {
+                // An alternate signal stack with room for the kernel's signal frame and 2 KB more.
+                // The launcher's handler runs there (it must: Go's goroutine stacks are smaller
+                // still), so everything it does, starting a program included, has to fit. Rust
+                // programs have one of 8 KB, of which the frame takes about half on a machine
+                // with AVX-512.
+                // The frame is measured, not read from AT_MINSIGSTKSZ: that allows for state
+                // (AMX) this process never turns on.
+                extern "C" fn measure(_: i32, _: *mut libc::siginfo_t, uc: *mut libc::c_void) {
+                    let here = 0u8;
+                    // SAFETY: the kernel's context for this delivery.
+                    let uc = unsafe { &*(uc as *const libc::ucontext_t) };
+                    #[cfg(target_arch = "x86_64")]
+                    let sp = uc.uc_mcontext.gregs[libc::REG_RSP as usize] as usize;
+                    #[cfg(target_arch = "aarch64")]
+                    let sp = uc.uc_mcontext.sp as usize;
+                    FRAME.store(sp - &here as *const u8 as usize, Ordering::Relaxed);
+                }
+                static FRAME: AtomicUsize = AtomicUsize::new(0);
+                let mut act: libc::sigaction = std::mem::zeroed();
+                act.sa_sigaction =
+                    measure as extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void) as usize;
+                act.sa_flags = libc::SA_SIGINFO;
+                assert_eq!(
+                    libc::sigaction(libc::SIGUSR1, &act, std::ptr::null_mut()),
+                    0
+                );
+                libc::raise(libc::SIGUSR1);
+                let frame = FRAME.load(Ordering::Relaxed);
+                assert!(
+                    (512..16384).contains(&frame),
+                    "signal frame of {frame} bytes"
+                );
+                let size = (frame + 2048 + 4095) & !4095;
+                let guard = 4096;
+                let map = libc::mmap(
+                    std::ptr::null_mut(),
+                    guard + size,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                );
+                assert_ne!(map, libc::MAP_FAILED);
+                // The usable part ends at the top of the mapping; below it nothing is mapped.
+                let room = frame + 2048;
+                let base = map.byte_add(guard + size - room);
+                let page = map.byte_add(guard);
+                assert_eq!(
+                    libc::mprotect(page, size, libc::PROT_READ | libc::PROT_WRITE),
+                    0
+                );
+                let stack = libc::stack_t {
+                    ss_sp: base,
+                    ss_flags: 0,
+                    ss_size: room,
+                };
+                assert_eq!(libc::sigaltstack(&stack, std::ptr::null_mut()), 0);
+                assert_eq!(
+                    fs::read_to_string("/etc/relative").unwrap().trim(),
+                    "inside the guest"
+                );
+                assert!(fs::metadata("/usr/bin").unwrap().is_dir());
+                assert!(fs::read_link("/proc/self/exe").is_ok());
+                let out = Command::new("cat").arg("/etc/relative").output().unwrap();
+                assert!(out.status.success(), "{:?}", out.status);
+                let many: Vec<String> = (0..200).map(|i| format!("arg{i}")).collect();
+                let long = Command::new("echo").args(&many).output().unwrap();
+                assert!(long.status.success(), "{:?}", long.status);
+                say(format!(
+                    "on a small signal stack, child said: {}; {} arguments echoed",
+                    String::from_utf8_lossy(&out.stdout).trim(),
+                    String::from_utf8_lossy(&long.stdout)
+                        .split_whitespace()
+                        .count()
                 ));
             }
             "sockets" => {

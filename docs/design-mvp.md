@@ -274,7 +274,7 @@ syscall rejection, or a seccomp-killed child returns `false`; `true` does not gu
 containers work under proot or that other required kernel features exist.
 
 `version` data: `{"version":"0.1.0 (9cf69ff)", "git_rev":"9cf69ff"|null,
-"host_link_protocol":1, "features":["enter-seal","enter-join","gamepad","openxr","gc-plan"]}`. The protocol is bumped on breaking changes to
+"host_link_protocol":1, "features":["enter-seal","enter-join","gamepad","openxr","gc-plan","launcher-direct"]}`. The protocol is bumped on breaking changes to
 CLI output or NDJSON events that Selkie parses. `features` names what this engine can do that an
 older one with the same protocol could not, so Selkie asks for it only where it exists:
 `enter-seal` is [`enter --seal`](#enter---seal) and `seal-check`, `enter-join` is

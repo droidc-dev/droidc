@@ -36,7 +36,13 @@ handler can answer the calls the guest needed a different answer for.
    guest paths, `..` stops at the guest's root), the real call is made from the launcher's code, and
    the result goes back in the signal frame.
 6. A guest `execve` re-executes the launcher with the saved options and the new program. This is
-   the only `execve` the tree ever makes, and it is of a file Android allows.
+   the only `execve` the tree ever makes, and it is of a file Android allows. The options travel as
+   one packed argument (`--opts`, internal), so the handler has no list to copy.
+
+The handler runs on the guest's alternate signal stack when it has one (it must: a Go goroutine's
+own stack is smaller still). Rust programs set one of 8 KB, and the kernel's signal frame takes up
+to half of that on a machine with AVX-512. So the handler keeps its stack use under about 1.5 KB:
+path buffers come from a fixed pool, and `execve` maps memory for an argument list of more than 24.
 
 Because the filter is the mechanism, every program is covered whatever made the call: glibc, musl,
 a static binary, Go's own system call stubs. The hook and the patched libc are optimisations on top
@@ -126,6 +132,8 @@ appended to `binds`. `droidc version` lists the feature `launcher-direct`.
 - **Unix socket names** from `getsockname`, `getpeername`, `recvfrom` and in `sendmsg`/`recvmsg`
   are host paths, not translated.
 - **A bad pointer** given as a path faults the process where the kernel would return `EFAULT`.
+- **A `vfork` child's `execve`** with more than 24 arguments leaves one small mapping behind in the
+  parent each time (the argument list, which the child cannot free after the exec succeeds).
 - **32-bit guests** and 32-bit ARM hosts: there is no launcher for them; they use proot.
 - **It is not a security boundary.** As under proot, the guest runs with the app's own permissions,
   and a program that makes system calls from the launcher's address range would not be trapped.

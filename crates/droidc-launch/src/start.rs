@@ -9,7 +9,7 @@
 //!
 //! `--kill-on-exit` and `--sysvipc` are accepted and do nothing.
 
-use crate::calls::{state, MAX_OPTS};
+use crate::calls::state;
 use crate::filter;
 use crate::handler;
 use crate::load::{self, Image};
@@ -169,17 +169,68 @@ struct Args {
     hook: Option<&'static [u8]>,
 }
 
+/// The options a guest's `execve` passes on, packed into the one argument of `--opts`: each as its
+/// length in decimal, a colon, and its bytes. One argument, so that the SIGSYS handler has no list
+/// to copy on a stack it does not own (see `calls::exec`).
+struct Kept {
+    buf: &'static mut [u8],
+    len: usize,
+}
+
+impl Kept {
+    fn push(&mut self, arg: &[u8]) {
+        let mut digits = [0u8; 20];
+        for part in [utoa(arg.len(), &mut digits), b":", arg] {
+            self.buf[self.len..self.len + part.len()].copy_from_slice(part);
+            self.len += part.len();
+        }
+    }
+}
+
+/// The next option packed in `blob`, and what follows it.
+fn unpack(blob: &'static [u8]) -> Option<(&'static [u8], &'static [u8])> {
+    let colon = blob.iter().position(|&c| c == b':')?;
+    let len = parse_u32(&blob[..colon])? as usize;
+    let rest = &blob[colon + 1..];
+    (len <= rest.len()).then(|| rest.split_at(len))
+}
+
 unsafe fn parse(arena: &mut Arena, argc: usize, argv: *const *const u8) -> Args {
-    let st = state();
     let mut out = Args {
         program: argc,
         argv0: None,
         cwd: None,
         hook: None,
     };
-    // SAFETY: the kernel's argument vector.
+    // Room for every argument packed, whether it came packed or not.
+    let mut room = 1;
+    for i in 0..argc {
+        // SAFETY: the kernel's argument vector.
+        room += unsafe { cstr(*argv.add(i)) }.map_or(0, <[u8]>::len) + 21;
+    }
+    let mut kept = Kept {
+        buf: arena.alloc(room),
+        len: 0,
+    };
+    // SAFETY: as the caller's.
+    out.program = unsafe { options(arena, &mut kept, &mut out, argc, argv, 1) }.min(argc);
+    state().opts = kept.buf.as_ptr(); // the arena is zeroed: the string ends where it was filled to
+    out
+}
+
+/// Reads options from `argv[first..]` and returns the index of the first word that is not one.
+unsafe fn options(
+    arena: &mut Arena,
+    kept: &mut Kept,
+    out: &mut Args,
+    argc: usize,
+    argv: *const *const u8,
+    first: usize,
+) -> usize {
+    let st = state();
+    // SAFETY: the kernel's argument vector, or one made here from `--opts`.
     let arg = |i: usize| unsafe { cstr(*argv.add(i)) }.unwrap_or(b"");
-    let mut i = 1;
+    let mut i = first;
     while i < argc {
         let a = arg(i);
         let mut keep = true;
@@ -222,6 +273,32 @@ unsafe fn parse(arena: &mut Arena, argc: usize, argv: *const *const u8) -> Args 
                 out.argv0 = Some(value(&mut i));
                 keep = false;
             }
+            b"--opts" => {
+                // What a guest's execve passes: the options this launcher's parent kept.
+                let mut blob = value(&mut i);
+                keep = false;
+                let count = blob.iter().filter(|&&c| c == b':').count();
+                let list = arena.alloc((count + 1) * 8 + 8);
+                // The arena packs bytes; a pointer array wants its alignment.
+                let list = list
+                    .as_mut_ptr()
+                    .wrapping_add(list.as_ptr().align_offset(8))
+                    as *mut *const u8;
+                let mut n = 0;
+                while !blob.is_empty() {
+                    let Some((one, rest)) = unpack(blob) else {
+                        die(&[b"--opts is not a packed option list"])
+                    };
+                    // SAFETY: `count` bounds the number of options in the blob.
+                    unsafe { list.add(n).write(arena.save(&[one]).as_ptr()) };
+                    n += 1;
+                    blob = rest;
+                }
+                // SAFETY: `n` NUL-terminated strings in the arena.
+                if unsafe { options(arena, kept, out, n, list, 0) } != n {
+                    die(&[b"--opts holds something that is not an option"]);
+                }
+            }
             b"--link2symlink" => st.cfg.l2s_prefix = b".l2s.",
             b"--trace" => st.trace = true,
             b"--kill-on-exit" | b"--sysvipc" => {}
@@ -230,17 +307,12 @@ unsafe fn parse(arena: &mut Arena, argc: usize, argv: *const *const u8) -> Args 
         }
         if keep {
             for j in first..=i {
-                if st.nopts == MAX_OPTS {
-                    die(&[b"too many options"]);
-                }
-                st.opts[st.nopts] = arena.save(&[arg(j)]).as_ptr();
-                st.nopts += 1;
+                kept.push(arg(j));
             }
         }
         i += 1;
     }
-    out.program = i.min(argc);
-    out
+    i
 }
 
 /// Finds `name` on the guest's `PATH`, as a shell would for the first command.
@@ -756,13 +828,17 @@ mod tests {
                 ("/proc", "/proc")
             ]
         );
-        // What a guest's execve passes on: every option but the working directory and argv[0],
-        // which belong to the first program only.
-        let kept: Vec<&str> = st.opts[..st.nopts]
-            .iter()
-            // SAFETY: each is a NUL-terminated string in the arena.
-            .map(|p| text(unsafe { cstr(*p) }.unwrap()))
-            .collect();
+        // What a guest's execve passes on, packed into one argument: every option but the working
+        // directory and argv[0], which belong to the first program only.
+        // SAFETY: a NUL-terminated string in the arena.
+        let packed: &'static [u8] = unsafe { cstr(st.opts) }.unwrap();
+        let mut kept: Vec<&str> = Vec::new();
+        let mut rest = packed;
+        while !rest.is_empty() {
+            let (one, more) = unpack(rest).unwrap();
+            kept.push(text(one));
+            rest = more;
+        }
         assert_eq!(kept.len(), 18);
         assert_eq!(
             kept[..5],
@@ -778,6 +854,55 @@ mod tests {
         assert_eq!(
             kept[kept.len() - 3..],
             ["--hook", "/usr/lib/droidc/guesthook.so", "--trace"]
+        );
+        assert!(packed.starts_with(b"14:--kill-on-exit14:--link2symlink9:--sysvipc2:-i9:1000:1001"));
+
+        // A launcher started by a guest's execve reads the same options back from `--opts`, and
+        // keeps them for the programs it starts in turn.
+        let before: Vec<(std::string::String, std::string::String)> = binds
+            .iter()
+            .map(|(h, g)| (std::string::String::from(*h), std::string::String::from(*g)))
+            .collect();
+        st.cfg = crate::path::Cfg::empty();
+        st.fake = None;
+        st.trace = false;
+        let words: Vec<CString> = [
+            b"droidc-launch".as_slice(),
+            b"--opts",
+            packed,
+            b"--argv0",
+            b"sh",
+            b"--",
+            b"/bin/sh",
+            b"-c",
+            b"true",
+        ]
+        .iter()
+        .map(|w| CString::new(*w).unwrap())
+        .collect();
+        let argv: Vec<*const u8> = words.iter().map(|w| w.as_ptr().cast()).collect();
+        // SAFETY: as above.
+        let again = unsafe { parse(&mut arena, argv.len(), argv.as_ptr()) };
+        assert_eq!(again.program, 6);
+        assert_eq!(again.argv0.map(text), Some("sh"));
+        assert_eq!(again.cwd, None);
+        assert_eq!(again.hook.map(text), Some("/usr/lib/droidc/guesthook.so"));
+        assert_eq!(text(st.cfg.root), std::format!("{d}/rootfs"));
+        assert_eq!(st.fake, Some([1000, 1001]));
+        assert!(st.trace);
+        let after: Vec<(std::string::String, std::string::String)> = st.cfg.binds[..st.cfg.nbinds]
+            .iter()
+            .map(|b| (text(b.host).into(), text(b.guest).into()))
+            .collect();
+        assert_eq!(after, before);
+        // SAFETY: a NUL-terminated string in the arena.
+        assert_eq!(unsafe { cstr(st.opts) }.unwrap(), packed);
+        assert_eq!(unpack(b"3:ab"), None);
+        assert_eq!(unpack(b"x:ab"), None);
+        assert_eq!(unpack(b"2ab"), None);
+        assert_eq!(
+            unpack(b"0:rest"),
+            Some((b"".as_slice(), b"rest".as_slice()))
         );
 
         // The first program is found on the guest's PATH, by the guest's links, if it can be run.
@@ -824,7 +949,7 @@ mod tests {
         st.cfg = crate::path::Cfg::empty();
         st.fake = None;
         st.trace = false;
-        st.nopts = 0;
+        st.opts = core::ptr::null();
         fs::remove_dir_all(dir).unwrap();
     }
 }

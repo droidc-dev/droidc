@@ -16,16 +16,14 @@ pub struct State {
     /// The app's uid and gid, and what the guest is told instead (`-0`, `-i`).
     pub real: [u32; 2],
     pub fake: Option<[u32; 2]>,
-    /// The launcher's own host path, and the options to pass when a guest `execve`s.
+    /// The launcher's own host path, and the options to pass when a guest `execve`s: all of them
+    /// packed into the one argument of `--opts` (see `start.rs`), so the handler copies no list.
     pub self_path: *const u8,
-    pub opts: [*const u8; MAX_OPTS],
-    pub nopts: usize,
+    pub opts: *const u8,
     /// The guest's own SIGSYS action, as it would be in the kernel: handler, flags, restorer, mask.
     pub guest_sigsys: [usize; 4],
     pub trace: bool,
 }
-
-pub const MAX_OPTS: usize = 600;
 
 pub struct Global(UnsafeCell<State>);
 // SAFETY: written before any guest thread exists; `guest_sigsys` is word-sized stores of a value the
@@ -37,8 +35,7 @@ pub static STATE: Global = Global(UnsafeCell::new(State {
     real: [0; 2],
     fake: None,
     self_path: core::ptr::null(),
-    opts: [core::ptr::null(); MAX_OPTS],
-    nopts: 0,
+    opts: core::ptr::null(),
     guest_sigsys: [0; 4],
     trace: false,
 }));
@@ -335,15 +332,20 @@ unsafe fn socket_path(nr: usize, mut a: [usize; 6], i: usize, last: Last) -> isi
 }
 
 /// `execve`: the kernel will not run a file in app storage, and would not know the guest's paths
-/// anyway. The launcher runs itself again with the guest's program as its argument.
+/// anyway. The launcher runs itself again with its options and the guest's program.
+///
+/// This runs in the SIGSYS handler, which is on the guest's alternate signal stack when it has one.
+/// Rust programs do, of 8 KB, and the kernel's own signal frame takes up to half of that on a
+/// machine with AVX-512. So nothing large is kept on the stack here: an argument list too long for
+/// a small array, or a path that has to be rewritten, goes in a mapping instead.
 unsafe fn exec(dirfd: usize, path: usize, argv: usize, envp: usize) -> isize {
     const S_IFMT: u32 = 0o170000;
     const S_IFREG: u32 = 0o100000;
     let st = state();
     // SAFETY: the pointers are the guest's execve arguments.
     unsafe {
-        let mut canon = [0u8; PATH_MAX];
         let mut program = path;
+        let mut canon = 0isize;
         {
             // The checks execve itself would make, so a shell's PATH search and its fallback for
             // scripts without a `#!` line see the errors they expect.
@@ -392,8 +394,13 @@ unsafe fn exec(dirfd: usize, path: usize, argv: usize, envp: usize) -> isize {
             }
             if dirfd as i32 as isize != AT_FDCWD && *(path as *const u8) != b'/' {
                 // Relative to a descriptor the new process will not have a name for.
-                canon[..sc.glen].copy_from_slice(&sc.g[..sc.glen]);
-                program = canon.as_ptr() as usize;
+                canon = raw(nr::MMAP, [0, PATH_MAX, 3, 0x22, usize::MAX, 0]);
+                if canon < 0 {
+                    return -ENOMEM;
+                }
+                core::slice::from_raw_parts_mut(canon as *mut u8, sc.glen)
+                    .copy_from_slice(&sc.g[..sc.glen]);
+                program = canon as usize;
             }
         } // the slot is free again: a vfork child must not keep it when the exec succeeds
 
@@ -401,49 +408,70 @@ unsafe fn exec(dirfd: usize, path: usize, argv: usize, envp: usize) -> isize {
         while argv != 0 && *(argv as *const usize).add(argc) != 0 {
             argc += 1;
         }
-        let need = st.nopts + argc + 6;
-        let mut small = [0usize; 256];
+        // The launcher, `--opts` and its one argument, `--argv0` and its, `--`, the program, the
+        // guest's own arguments after its first, and the end.
+        let need = argc + 8;
+        let mut small = [0usize; EXEC_ARGS];
         let mut mapped = 0;
         let out: *mut usize = if need <= small.len() {
             small.as_mut_ptr()
         } else {
             mapped = raw(nr::MMAP, [0, need * 8, 3, 0x22, usize::MAX, 0]);
             if mapped < 0 {
+                if canon > 0 {
+                    raw(nr::MUNMAP, [canon as usize, PATH_MAX, 0, 0, 0, 0]);
+                }
                 return -ENOMEM;
             }
             mapped as *mut usize
         };
+        let opts = if st.opts.is_null() {
+            c"".as_ptr() as usize
+        } else {
+            st.opts as usize
+        };
+        let head = [
+            st.self_path as usize,
+            c"--opts".as_ptr() as usize,
+            opts,
+            c"--argv0".as_ptr() as usize,
+            if argc > 0 {
+                *(argv as *const usize)
+            } else {
+                program
+            },
+            c"--".as_ptr() as usize,
+            program,
+        ];
         let mut n = 0;
-        let mut push = |p: usize| {
+        for p in head {
             *out.add(n) = p;
             n += 1;
-        };
-        push(st.self_path as usize);
-        for opt in &st.opts[..st.nopts] {
-            push(*opt as usize);
         }
-        push(c"--argv0".as_ptr() as usize);
-        push(if argc > 0 {
-            *(argv as *const usize)
-        } else {
-            program
-        });
-        push(c"--".as_ptr() as usize);
-        push(program);
         for i in 1..argc {
-            push(*(argv as *const usize).add(i));
+            *out.add(n) = *(argv as *const usize).add(i);
+            n += 1;
         }
-        push(0);
+        *out.add(n) = 0;
         let r = raw(
             nr::EXECVE,
             [st.self_path as usize, out as usize, envp, 0, 0, 0],
         );
+        // Still here: it failed. (After a success in a `vfork` child, which shares the parent's
+        // memory, these two mappings stay behind in the parent; see the design note's limits.)
         if mapped > 0 {
             raw(nr::MUNMAP, [mapped as usize, need * 8, 0, 0, 0, 0]);
+        }
+        if canon > 0 {
+            raw(nr::MUNMAP, [canon as usize, PATH_MAX, 0, 0, 0, 0]);
         }
         r
     }
 }
+
+/// How many `execve` arguments fit without a mapping: the seven the launcher adds and 24 of the
+/// guest's.
+const EXEC_ARGS: usize = 32;
 
 const SIGSYS_BIT: u64 = 1 << (SIGSYS - 1);
 
