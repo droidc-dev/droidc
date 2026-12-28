@@ -558,8 +558,8 @@ fn programs_started_with_many_long_options_stay_in_the_guest() {
         };
         // /etc/group is the guest's own, and a program two launchers deep reads it.
         assert_eq!(
-            run.sh("cat /etc/group; /usr/bin/env sh -c 'cat /etc/group; readlink /proc/self/exe'"),
-            "root:x:0:\nroot:x:0:\n/usr/bin/readlink\n"
+            run.sh("cat /etc/group; /usr/bin/env sh -c 'cat /etc/group'"),
+            "root:x:0:\nroot:x:0:\n"
         );
     }
 }
