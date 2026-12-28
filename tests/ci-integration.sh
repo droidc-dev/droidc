@@ -54,7 +54,7 @@ if [ -n "${DROIDC_LAUNCH_BIN:-}" ]; then
     [ -f "$host" ] || fail "direct: no patched copy at $host"
     case "$host" in "$ROOT_REAL"/direct/*) ;; *) fail "direct: $host is not in the side cache" ;; esac
     if cmp -s "$host" "$(readlink -f "$ROOT/current/rootfs$guest")"; then fail "direct: $guest was not patched"; fi
-    case "$guest" in /usr/lib64/*) ;; *) fail "direct: $guest is not where the guest sees its loader and libc" ;; esac
+    case "$guest" in /usr/lib64/* | /usr/lib/*) ;; *) fail "direct: $guest is not where the guest sees its loader and libc" ;; esac
     # The guest reads the patched copy through that name.
     direct_plain=("$LAUNCH" --link2symlink -r "$ROOT/current/rootfs" -b "$host:$guest" -b /proc)
     [ "$("${direct_plain[@]}" -- /usr/bin/sha256sum "$guest" | cut -d ' ' -f 1)" = "$(sha256sum "$host" | cut -d ' ' -f 1)" ] \
