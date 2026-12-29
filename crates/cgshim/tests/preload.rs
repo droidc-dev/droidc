@@ -323,6 +323,99 @@ fn installing_a_seccomp_filter_is_reported_as_done_and_nothing_else_changes() {
     );
 }
 
+/// Child half of the `faccessat` test: what checking an open file with `AT_EMPTY_PATH` says.
+#[test]
+fn faccessat_helper() {
+    use std::os::fd::AsRawFd;
+    if std::env::var_os("CGSHIM_HELPER_FACCESSAT").is_none() {
+        return;
+    }
+    let check = |file: &str| {
+        let f = std::fs::File::open(file).unwrap();
+        let r = unsafe {
+            libc::faccessat(f.as_raw_fd(), c"".as_ptr(), libc::X_OK, libc::AT_EMPTY_PATH)
+        };
+        if r == 0 {
+            0
+        } else {
+            std::io::Error::last_os_error().raw_os_error().unwrap()
+        }
+    };
+    println!("ACCESS {} {}", check("/bin/sh"), check("/proc/self/status"));
+}
+
+/// The helper's answers where `faccessat2` is refused, as Android refuses it to an app.
+fn faccessat_results(preload: bool) -> String {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args([
+        "--exact",
+        "faccessat_helper",
+        "--nocapture",
+        "--test-threads=1",
+    ])
+    .env("CGSHIM_HELPER_FACCESSAT", "1");
+    if preload {
+        cmd.env("LD_PRELOAD", shim());
+    }
+    let filter = |code: u32, jt, jf, k| libc::sock_filter {
+        code: code as u16,
+        jt,
+        jf,
+        k,
+    };
+    let refuse = [
+        // The system call's number, then ENOSYS for faccessat2.
+        filter(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0),
+        filter(
+            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+            0,
+            1,
+            libc::SYS_faccessat2 as u32,
+        ),
+        filter(
+            libc::BPF_RET | libc::BPF_K,
+            0,
+            0,
+            libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32,
+        ),
+        filter(libc::BPF_RET | libc::BPF_K, 0, 0, libc::SECCOMP_RET_ALLOW),
+    ];
+    // SAFETY: two system calls, on memory that the closure owns.
+    unsafe {
+        cmd.pre_exec(move || {
+            let program = libc::sock_fprog {
+                len: refuse.len() as u16,
+                filter: refuse.as_ptr().cast_mut(),
+            };
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                || libc::prctl(libc::PR_SET_SECCOMP, 2, &raw const program, 0, 0) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = cmd.output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let (_, answer) = text
+        .split_once("ACCESS ")
+        .unwrap_or_else(|| panic!("{text}"));
+    answer.lines().next().unwrap().to_string()
+}
+
+#[test]
+fn an_open_file_can_be_checked_where_faccessat2_is_refused() {
+    let (yes, no) = (0, libc::EACCES);
+    assert_eq!(faccessat_results(true), format!("{yes} {no}"));
+    let refused = libc::EINVAL;
+    assert_eq!(
+        faccessat_results(false),
+        format!("{refused} {refused}"),
+        "without the shim glibc can't ask: the test proves something"
+    );
+}
+
 #[test]
 fn opens_allocate_nothing_while_the_programs_allocator_starts() {
     // A program that replaces malloc and refuses every allocation while it opens files (Bun's
