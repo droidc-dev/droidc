@@ -1,0 +1,19 @@
+# A guest for tests/flatpak.sh: a systemd image with Flatpak and the portals, and in /repo two apps on a
+# small runtime with what their sandboxes ask for (flatpak-spawn, and gdk-pixbuf on glycin).
+FROM docker.io/library/ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS platform
+RUN apt-get update \
+  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    adwaita-icon-theme bubblewrap flatpak-xdg-utils gir1.2-gdkpixbuf-2.0 glycin-loaders python3-gi \
+  && rm -rf /var/lib/apt/lists/*
+RUN rm -rf /usr/share/doc /usr/share/man /usr/share/locale \
+  && mkdir -p /platform/files && cp -a /usr/. /platform/files && cp -a /etc /platform/files/etc \
+  && ln -sf ../libexec/flatpak-xdg-utils/flatpak-spawn /platform/files/bin/flatpak-spawn
+
+FROM docker.io/library/ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+RUN apt-get update \
+  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    dbus-daemon dbus-user-session flatpak libglib2.0-bin ostree procps proot python3-gi systemd xdg-desktop-portal \
+  && rm -rf /var/lib/apt/lists/*
+COPY app.py backend.py export.sh /ctx/
+COPY --from=platform /platform /platform
+RUN sh /ctx/export.sh && rm -rf /platform

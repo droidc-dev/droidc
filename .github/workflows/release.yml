@@ -113,7 +113,7 @@ jobs:
           file "$f" | grep -q 'statically linked'
           $RUN "$f" --version | grep -F "$VERSION"
           cp "$f" "dist/droidc-$MATRIX_ARCH-linux-musl"
-          for shim in cgshim ifshim usbshim bufshim xrshim; do
+          for shim in cgshim ifshim usbshim procshim bufshim xrshim; do
             cargo zigbuild --release --target "$GNU.2.28" -p "$shim"
             cp "target/$GNU/release/lib$shim.so" "dist/$shim-$MATRIX_ARCH.so"
           done

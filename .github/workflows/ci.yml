@@ -82,15 +82,15 @@ jobs:
           name: droidc-${{ matrix.arch }}-linux-musl
           path: dist/droidc-${{ matrix.arch }}-linux-musl
       # LD_PRELOAD libraries for the guest: the cgroup shim for its systemd --user (crates/cgshim), and the
-      # network-interface, USB and udmabuf shims for everything supervise starts (crates/ifshim, crates/usbshim, crates/bufshim), and the OpenXR runtime its apps load (crates/xrshim). The guest is glibc, so these
+      # network-interface, USB, Flatpak-identity and udmabuf shims for everything supervise starts (crates/ifshim, crates/usbshim, crates/procshim, crates/bufshim), and the OpenXR runtime its apps load (crates/xrshim). The guest is glibc, so these
       # are not the musl build above; target glibc 2.28 so any bootc image's libc is newer.
       - name: Test the shims (preloaded into real programs)
         if: matrix.arch == 'x86_64'
-        run: cargo test -p cgshim -p ifshim -p usbshim -p bufshim -p xrshim
+        run: cargo test -p cgshim -p ifshim -p usbshim -p procshim -p bufshim -p xrshim
       - name: Build the shims (glibc)
         run: |
           rustup target add ${{ matrix.gnu }}
-          for shim in cgshim ifshim usbshim bufshim xrshim; do
+          for shim in cgshim ifshim usbshim procshim bufshim xrshim; do
             cargo zigbuild --release --target ${{ matrix.gnu }}.2.28 -p $shim
             so=target/${{ matrix.gnu }}/release/lib$shim.so
             file "$so"
@@ -109,6 +109,10 @@ jobs:
         with:
           name: usbshim-${{ matrix.arch }}
           path: dist/usbshim-${{ matrix.arch }}.so
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: procshim-${{ matrix.arch }}
+          path: dist/procshim-${{ matrix.arch }}.so
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: bufshim-${{ matrix.arch }}
@@ -244,7 +248,7 @@ jobs:
             jq -e --arg architecture "$architecture" '.artifactType == "application/vnd.droidc.engine.v1" and
               ([.layers[].mediaType] | all(. == "application/octet-stream")) and
               ([.layers[].annotations["org.opencontainers.image.title"]] | sort) ==
-                (["libdroidc.so","libdroidc-guest.so","libcgshim.so","libifshim.so","libusbshim.so","libbufshim.so","libxrshim.so"]
+                (["libdroidc.so","libdroidc-guest.so","libcgshim.so","libifshim.so","libusbshim.so","libprocshim.so","libbufshim.so","libxrshim.so"]
                   + (if $architecture == "arm" then [] else ["libdroidc-launch.so","libguesthook.so"] end) | sort)' \
               "engine-oci/blobs/sha256/$digest"
           done
@@ -318,3 +322,42 @@ jobs:
       - run: shellcheck tests/portals.sh
       - name: Portals answer with no display, for an app on its own, and in and after a session
         run: tests/portals.sh bin/droidc-${{ matrix.arch }}-linux-musl bin
+
+  # Flatpaks in a real guest, whose bwrap is droidc's: Flatpak and the portals know them (#344).
+  flatpak:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-latest, arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: droidc-${{ matrix.arch }}-linux-musl
+          path: bin
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: cgshim-${{ matrix.arch }}
+          path: bin
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: procshim-${{ matrix.arch }}
+          path: bin
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: direct-${{ matrix.arch }}
+          path: bin
+      - run: chmod +x bin/droidc-${{ matrix.arch }}-linux-musl bin/droidc-launch-${{ matrix.arch }}
+      - run: shellcheck tests/flatpak.sh
+      - name: Portals know each Flatpak, and flatpak ps and kill work
+        run: tests/flatpak.sh bin/droidc-${{ matrix.arch }}-linux-musl bin
+      - name: The same under the direct launcher
+        run: tests/flatpak.sh bin/droidc-${{ matrix.arch }}-linux-musl bin bin/droidc-launch-${{ matrix.arch }}

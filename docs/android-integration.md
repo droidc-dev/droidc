@@ -321,8 +321,7 @@ running, droidc's non-FUSE document store provides Android Open/Save picks for o
 (see the file-chooser row above); it is not a general FUSE document filesystem. Folder picks and
 sharing one document between multiple apps are not supported. The native portal remains available on
 Linux where FUSE can be opened. The frontend must recognize the caller as a Flatpak app to register
-the pick for that app. A frontend that looks for `/.flatpak-info` through `/proc/PID/root` may not see
-the proot sandbox's view of that file (see the bwrap shim in [the engine design](design-mvp.md)).
+the pick for that app, which takes `procshim` in the guest (see [the engine design](design-mvp.md)).
 
 ## Guest journals and logcat
 

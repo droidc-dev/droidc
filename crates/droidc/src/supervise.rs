@@ -326,6 +326,11 @@ pub(crate) const DEFAULT_IFSHIM: &str = "/usr/lib/droidc/ifshim.so";
 /// `/dev/bus/usb` node the host wrote gets the usbfs fd Android granted (docs/design/usb.md).
 const DEFAULT_USBSHIM: &str = "/usr/lib/droidc/usbshim.so";
 
+/// The Flatpak identity shim (`crates/procshim`, DROIDC_PROCSHIM; empty turns it off): the portals and
+/// the shell read `/proc/PID/root/.flatpak-info` to learn which app a process is, which only the
+/// spawn-server knows of a sandbox it started (#344).
+const DEFAULT_PROCSHIM: &str = "/usr/lib/droidc/procshim.so";
+
 /// The udmabuf shim (`crates/bufshim`, DROIDC_BUFSHIM; empty turns it off): where there is no
 /// `/dev/udmabuf`, software Vulkan's images are handed out as the memfds they are, so a nested
 /// compositor (gamescope) starts without a GPU.
@@ -420,9 +425,9 @@ pub(crate) fn runs_on_glibc(exe: &std::path::Path) -> bool {
         .is_some_and(|n| n.starts_with("ld-linux"))
 }
 
-/// Puts the guest shims (network interfaces, USB, udmabuf) in front of everything this supervisor starts
-/// (the shell, the buses, the session), when they are installed and the guest is glibc. Done in our
-/// own environment rather than proot's: proot itself is a bionic binary.
+/// Puts the guest shims (network interfaces, USB, udmabuf, Flatpak identity) in front of everything this
+/// supervisor starts (the shell, the buses, the session), when they are installed and the guest is glibc.
+/// Done in our own environment rather than proot's: proot itself is a bionic binary.
 fn preload_shims() {
     if !runs_on_glibc(std::path::Path::new("/bin/sh")) {
         return;
@@ -432,6 +437,7 @@ fn preload_shims() {
         ("DROIDC_BUFSHIM", DEFAULT_BUFSHIM),
         ("DROIDC_USBSHIM", DEFAULT_USBSHIM),
         ("DROIDC_IFSHIM", DEFAULT_IFSHIM),
+        ("DROIDC_PROCSHIM", DEFAULT_PROCSHIM),
     ] {
         let shim = match std::env::var_os(var) {
             Some(v) if v.is_empty() => continue,
