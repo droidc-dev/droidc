@@ -588,9 +588,12 @@ pub fn serve_private(front: &Arc<Front>, socket: &std::path::Path) -> std::io::R
                     .collect();
                 // The object is there before the connection reads its first message: a caller
                 // sends its request as soon as it is let in.
-                let made = zbus::blocking::connection::Builder::async_io_unix_stream(stream)
+                let made = zbus::connection::Builder::async_io_unix_stream(stream)
                     .server(zbus::Guid::generate())
-                    .map(zbus::blocking::connection::Builder::p2p)
+                    .map(zbus::connection::Builder::p2p)
+                    // Calls wait until `answer` below: `cover` takes an object's `Properties` away
+                    // for a moment, and the caller may ask right then.
+                    .map(|b| b.internal_executor(false))
                     .and_then(|b| b.serve_at(PATH, front.manager()))
                     .and_then(|mut b| {
                         for name in &names {
@@ -598,7 +601,8 @@ pub fn serve_private(front: &Arc<Front>, socket: &std::path::Path) -> std::io::R
                         }
                         Ok(b)
                     })
-                    .and_then(zbus::blocking::connection::Builder::build);
+                    .and_then(|b| zbus::block_on(b.build()))
+                    .map(zbus::blocking::Connection::from);
                 match made {
                     Ok(c) => {
                         let server = c.object_server();
@@ -608,12 +612,30 @@ pub fn serve_private(front: &Arc<Front>, socket: &std::path::Path) -> std::io::R
                                 crate::dbus_properties::cover::<Unit, _>(&server, unit_path(name));
                         }
                         front.keep(&c, names.into_iter().collect());
+                        if let Err(e) = answer(&c) {
+                            eprintln!("warn: user manager: a thread for the private socket: {e}");
+                        }
                     }
                     Err(e) => {
                         eprintln!("warn: user manager: a connection to the private socket: {e}");
                     }
                 }
             }
+        })?;
+    Ok(())
+}
+
+/// Answers the calls on `conn`, built without zbus's own thread for that, until it is closed.
+fn answer(conn: &zbus::blocking::Connection) -> std::io::Result<()> {
+    let executor = conn.inner().executor().clone();
+    std::thread::Builder::new()
+        .name("systemd-private-conn".into())
+        .spawn(move || {
+            zbus::block_on(async {
+                while !executor.is_empty() {
+                    executor.tick().await;
+                }
+            });
         })?;
     Ok(())
 }
@@ -664,22 +686,19 @@ mod tests {
         .p2p()
         .build()
         .unwrap();
-        // `cover` runs just after the connection is built, so give it a moment.
-        let mut all = std::collections::HashMap::<String, zbus::zvariant::OwnedValue>::new();
-        for _ in 0..50 {
-            let reply = client.call_method(
+        // The first call must do: `systemctl` makes one, and takes an error for an answer.
+        let all: std::collections::HashMap<String, zbus::zvariant::OwnedValue> = client
+            .call_method(
                 None::<&str>,
                 PATH,
                 Some("org.freedesktop.DBus.Properties"),
                 "GetAll",
                 &("",),
-            );
-            if let Ok(m) = reply {
-                all = m.body().deserialize().unwrap();
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+            )
+            .unwrap()
+            .body()
+            .deserialize()
+            .unwrap();
         assert_eq!(
             all.get("SystemState")
                 .and_then(|v| String::try_from(v.clone()).ok())
@@ -688,6 +707,37 @@ mod tests {
             "{all:?}"
         );
         assert!(all.contains_key("Version"));
+    }
+
+    /// `systemctl is-active` asks a unit's object as soon as it is let in. While the units'
+    /// `Properties` were being replaced it was told "Unknown interface
+    /// 'org.freedesktop.DBus.Properties'", and a session that watches its compositor that way ended.
+    #[test]
+    fn a_unit_answers_the_first_call_on_a_new_private_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("private");
+        let (front, _requests, _woken) = front().unwrap();
+        let names: Vec<String> = (0..100).map(|i| format!("u{i}.service")).collect();
+        for name in &names {
+            lock(&front.views).insert(name.clone(), UnitView::default());
+        }
+        serve_private(&front, &socket).unwrap();
+        for name in names.iter().cycle().take(300) {
+            let client = zbus::blocking::connection::Builder::async_io_unix_stream(
+                UnixStream::connect(&socket).unwrap(),
+            )
+            .p2p()
+            .build()
+            .unwrap();
+            let reply = client.call_method(
+                None::<&str>,
+                unit_path(name),
+                Some("org.freedesktop.DBus.Properties"),
+                "GetAll",
+                &("",),
+            );
+            assert!(reply.is_ok(), "{name}: {reply:?}");
+        }
     }
 
     #[test]
