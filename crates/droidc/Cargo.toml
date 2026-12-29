@@ -22,7 +22,7 @@ elfpatch = { path = "../elfpatch" }
 # The systemd stand-in: tmpfiles.d for `boot.rs` until it runs the image's units itself. Lives in its
 # own repository, pinned by revision; Renovate proposes bumps. To build against a local checkout, see
 # "Working on rookery alongside droidc" in the README.
-rookery = { git = "https://github.com/droidc-dev/rookery", rev = "9aa230c6804d4e3921a1018874f28df82fbceabb" }
+rookery = { git = "https://github.com/droidc-dev/rookery", rev = "af6c53b52801ac3704ececb8d7b1e64de1d3d056" }
 clap = { version = "4", features = ["derive", "env"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

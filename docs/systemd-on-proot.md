@@ -137,7 +137,7 @@ bwrap with a tmpfs-style directory over `/sys/fs/cgroup` (still **not** proot or
 
 Run as Selkie's own uid (`run-as io.github.keplersj.selkie`, a debuggable build) with Selkie's exact proot
 command line (`libproot.so`, `--link2symlink`, the same binds and fake `/proc` files) against its
-real Bluefin LTS deployment (GNOME 50, systemd 257, aarch64). Four things broke that no earlier test
+real Bluefin LTS deployment (GNOME 50, systemd 257, aarch64). Five things broke that no earlier test
 could show, all fixed in `crates/cgshim` and each found by reading the manager's own log
 (`DROIDC_JOURNAL=stderr`):
 
@@ -151,6 +151,10 @@ could show, all fixed in `crates/cgshim` and each found by reading the manager's
    The shim reports success (there are no capabilities to lock down).
 4. A stale `/run/user/UID` from an earlier killed run makes the generator fail with `File exists`;
    a persistent `/run` bind needs clearing at session start.
+5. **`Failed to pin executor binary ...: Invalid argument`** / `Failed to allocate manager object`
+   (systemd 261, found later in Selkie on an x86_64 emulator with Android 14): `faccessat` with
+   `AT_EMPTY_PATH` needs the `faccessat2` system call, which Android refuses apps before Android 17. The
+   shim asks about `/proc/self/fd/N` instead.
 
 After those: `systemd --user` reaches **`running` in 1.3 s with no failed units and 56 activatable bus
 names**; `systemd-run --user` works and finished units go `inactive`; the image's own `xdg-user-dirs`,
