@@ -39,7 +39,7 @@ read it and droidc's own registry client can fetch it.
 - **Repository:** `ghcr.io/droidc-dev/droidc-engine`, published from this repository.
 - **`artifactType`:** `application/vnd.droidc.engine.v1`.
 - **Files per ABI:** `libdroidc.so` (bionic, run by the app), `libdroidc-guest.so` (static musl,
-  the guest's `/usr/bin/droidc`), `libcgshim.so`, `libifshim.so`, `libusbshim.so`, `libbufshim.so`, `libxrshim.so`. The 64-bit ABIs
+  the guest's `/usr/bin/droidc`), `libcgshim.so`, `libifshim.so`, `libusbshim.so`, `libprocshim.so`, `libbufshim.so`, `libxrshim.so`. The 64-bit ABIs
   also carry the direct launcher `libdroidc-launch.so` and its hook `libguesthook.so`
   ([`direct-launcher.md`](direct-launcher.md)); there is none for 32-bit ARM.
 

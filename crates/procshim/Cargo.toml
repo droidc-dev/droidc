@@ -1,0 +1,19 @@
+[package]
+name = "procshim"
+description = "LD_PRELOAD shim that shows the guest's portals the /.flatpak-info of a sandbox droidc started"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Loaded into the guest's processes, so it is built for the guest's libc (glibc), not the host's:
+# cargo zigbuild --release --target {aarch64,x86_64}-unknown-linux-gnu.2.28 -p procshim
+[lib]
+name = "procshim"
+crate-type = ["cdylib"]
+
+[dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+libc = "0.2"

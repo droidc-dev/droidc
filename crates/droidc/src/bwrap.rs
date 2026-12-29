@@ -14,11 +14,13 @@
 //!
 //! What a sandbox here is not: isolated. There are no namespaces, so the app shares the guest's pids,
 //! network and IPC, `--ro-*` binds are writable (proot has no read-only binds) and the seccomp filter
-//! is not applied. It gets the filesystem view Flatpak asked for, which is what apps need to run.
+//! is not applied. It gets the filesystem view Flatpak asked for, which is what apps need to run. Which
+//! app a process is, portals learn from the spawn-server (`sandboxes.rs`, `crates/procshim`).
 
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 
 /// Where the shim is bound in the guest (`shell-spec`).
@@ -168,6 +170,8 @@ pub struct Args {
     pub version: bool,
     /// `--die-with-parent`: the sandbox must not outlive the process that ran `bwrap`.
     pub die_with_parent: bool,
+    /// `--lock-file`: paths in the sandbox to hold a read lock on while it runs.
+    pub lock_files: Vec<String>,
     pub warnings: Vec<String>,
 }
 
@@ -356,9 +360,10 @@ pub fn parse(
                     "{opt} {fd}: joining another sandbox is not possible under proot; starting a new one"
                 ));
             }
+            "--lock-file" => a.lock_files.push(next(&mut queue, &opt)?),
             // Consumed and ignored: what they set up needs namespaces, labels or a real tmpfs.
-            "--perms" | "--size" | "--remount-ro" | "--lock-file" | "--uid" | "--gid"
-            | "--hostname" | "--exec-label" | "--file-label" | "--cap-add" | "--cap-drop"
+            "--perms" | "--size" | "--remount-ro" | "--uid" | "--gid" | "--hostname"
+            | "--exec-label" | "--file-label" | "--cap-add" | "--cap-drop"
             | "--userns-block-fd" | "--argv0" => {
                 next(&mut queue, &opt)?;
             }
@@ -390,6 +395,70 @@ pub fn parse(
         }
     }
     Ok(a)
+}
+
+/// The guest path behind the sandbox path `dest`: under the last bind at or above it. `None` when the
+/// sandbox has a file of its own there, or nothing.
+fn guest_path(ops: &[Op], dest: &str) -> Option<String> {
+    let dest = normalize(dest)?;
+    let mut found = None;
+    for op in ops {
+        match op {
+            Op::Bind { src, dest: d } => {
+                if let Some(d) = normalize(d).filter(|d| under(&dest, d)) {
+                    let r = rel(&dest, &d);
+                    found = Some(match (r, src.trim_end_matches('/')) {
+                        ("", _) => src.clone(),
+                        (r, src) => format!("{src}/{r}"),
+                    });
+                }
+            }
+            Op::Tmpfs { dest: d } | Op::Data { dest: d, .. } => {
+                if normalize(d).is_some_and(|d| under(&dest, &d)) {
+                    found = None;
+                }
+            }
+            Op::Dir { .. } | Op::Symlink { .. } => {}
+        }
+    }
+    found
+}
+
+/// `--lock-file`: a read lock on each file, held until the descriptors close. Flatpak takes an instance,
+/// a runtime or an app nobody has locked for unused: it drops the instance from `flatpak ps` and removes
+/// its directory, and an update may delete the files a running app uses. bubblewrap's pid 1 holds these
+/// locks in the sandbox; here the shim does, which lives exactly as long as the sandbox. A lock belongs
+/// to its process, so nothing may open these files again in the shim: closing any descriptor of a file
+/// ends the process's locks on it.
+///
+/// bubblewrap refuses to start without them. The app comes first here: a file that can't be locked (a
+/// filesystem without locks) is a warning.
+fn hold_locks(a: &Args) -> Vec<std::fs::File> {
+    let mut held = Vec::new();
+    for path in &a.lock_files {
+        // A file of the sandbox's own: nobody outside can look at its locks.
+        let Some(guest) = guest_path(&a.ops, path) else {
+            continue;
+        };
+        match read_lock(&guest) {
+            Ok(file) => held.push(file),
+            Err(e) => eprintln!("bwrap: warn: can't lock {path} ({guest}): {e}"),
+        }
+    }
+    held
+}
+
+fn read_lock(path: &str) -> std::io::Result<std::fs::File> {
+    let file = std::fs::File::open(path)?;
+    // SAFETY: an all-zero flock is valid: the whole file from its start.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = libc::F_RDLCK as _;
+    lock.l_whence = libc::SEEK_SET as _;
+    // SAFETY: a descriptor we own and a valid flock.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &lock) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(file)
 }
 
 /// The host's own launcher (`spawn-server -- proot ...`), taken apart: its rootfs and binds translate
@@ -451,6 +520,14 @@ impl Launcher {
             rootfs,
             binds,
         })
+    }
+
+    /// Whether this is proot, which traces what it runs and starts it in a process of its own. The
+    /// direct launcher becomes the program.
+    pub fn is_proot(&self) -> bool {
+        Path::new(&self.program)
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().contains("proot"))
     }
 
     /// The host path behind a (normalized) guest path: the innermost launcher bind, else the rootfs.
@@ -863,6 +940,8 @@ pub fn client(args: &[String]) -> Result<i32> {
         );
         fds.truncate(MAX_FDS);
     }
+    // Not among the sandbox's descriptors, which are the ones the shim was started with.
+    let locks = hold_locks(&a);
     let cwd = a
         .chdir
         .clone()
@@ -900,7 +979,8 @@ pub fn client(args: &[String]) -> Result<i32> {
     if let Some(fd) = json_fd {
         write_fd(fd, &format!("{{ \"exit-code\": {status} }}\n"));
     }
-    // --sync-fd stays open until here: the caller waits for it to close.
+    // --sync-fd stays open until here: the caller waits for it to close. So do the locks.
+    drop(locks);
     Ok(status)
 }
 

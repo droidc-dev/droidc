@@ -866,6 +866,24 @@ with `SCM_RIGHTS`. supervise preloads it the same way as ifshim, and sets `ADB_L
 uses its usbfs backend. Details, including re-enumeration into the bootloader:
 [design/usb.md](design/usb.md).
 
+### Which Flatpak a process is (`procshim`)
+
+`/usr/lib/droidc/procshim.so` (`DROIDC_PROCSHIM`, empty turns it off; `crates/procshim`) makes
+`/proc/PID/root/.flatpak-info` read as it does where Flatpak has namespaces (#344). flatpak-portal and
+xdg-desktop-portal open that file to know which app calls them. Without it `Flatpak.Spawn` is refused,
+and with it Chromium's and Electron's sandbox and the image loaders of GTK 4 apps (glycin). The shim asks
+the spawn-server about the pid and:
+
+- for a process in a Flatpak's sandbox, opens the info the server passes with `SCM_RIGHTS`;
+- for a program of the guest's own, reports no such file, which means a program outside any sandbox;
+- when the server can't tell or can't be reached, refuses with `EACCES`. "No such file" there would give
+  a sandboxed app the rights of one outside.
+
+`NSpid` in `/proc/PID/status` gets a second pid in a program that has met a Flatpak: flatpak-portal tells
+an app the pid of a process it had started from the last but one, and there is one pid namespace here.
+supervise preloads the shim the same way as ifshim. Static programs, and those that make system calls
+themselves, do not go through it.
+
 ### Game controllers in root mode (`droidc gamepad`)
 
 Android gives a controller's input to the app on screen, so the host has it and the guest doesn't.
@@ -1058,7 +1076,8 @@ some to the app), and the spawn-server starts a sibling proot:
   `/var/lib/flatpak/repo`). So the rootfs and the launcher's directory binds are also bound at their
   own host paths in the sandbox, where the chains resolve and nothing else looks.
 - The launcher's own flags are kept (`--kill-on-exit`, `--link2symlink`), `-0` only when the caller is
-  (proot's) root, and descriptors are put back at their numbers. `--info-fd` gets the proot's pid,
+  (proot's) root, and descriptors are put back at their numbers. `--info-fd` gets the pid of the
+  sandbox's first process (not proot's: `flatpak kill` kills that pid),
   `--json-status-fd` the pid and the exit code, `--sync-fd` closes when the sandbox ends, and the
   sandbox is killed when the shim goes (it kills the sandbox's process group when the shim's
   connection closes). `--die-with-parent` makes the shim go with its caller: it sets
@@ -1071,8 +1090,18 @@ some to the app), and the spawn-server starts a sibling proot:
   variables the guest droidc is bound in the sandbox at `/run/droidc/sandbox-env`, sets them and
   `execvp`s the command.
 - It is a filesystem view, not isolation: no namespaces (`--unshare-*`, `--userns`, `--pidns` are
-  ignored), no seccomp, `--ro-*` binds are writable, overlays are refused, and portals that read
-  `/proc/PID/root` see the guest's root, not the sandbox's.
+  ignored), no seccomp, `--ro-*` binds are writable and overlays are refused.
+- `--lock-file`s are held by the shim until the sandbox ends. Flatpak calls an instance running while
+  its `.ref` is locked, so `flatpak ps` lists it.
+- A portal finds out which app a caller is from `/proc/PID/root/.flatpak-info`, and `/proc/PID/root` is
+  the host's root for every process under proot. So the spawn-server keeps the `/.flatpak-info` that
+  Flatpak gave each sandbox, and answers for a pid (`{"identify": PID}`) with the sandbox it is in: by
+  its tracer, which is that sandbox's proot and which no process can change, or under the direct
+  launcher by its ancestors. `procshim` (below) puts that answer where portals look. The app's own copy
+  of the file is writable, and nothing reads it.
+- The spawn-server refuses every other request from inside a Flatpak's sandbox. Its socket is an
+  abstract one, which a sandbox shares, and an app that could ask there would get a root command, or a
+  sandbox that says it is another app.
 
 `--session` also starts `droidc login1`, a stand-in for `systemd-logind` on the system bus (one session,
 one seat, always active; `TakeDevice` and power operations refused), and sets `XDG_SESSION_ID=1`,

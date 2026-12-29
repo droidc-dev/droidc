@@ -82,6 +82,7 @@ pub mod power_profiles;
 pub mod print;
 pub mod record;
 pub mod registry;
+pub mod sandboxes;
 pub mod screencast;
 pub mod seal;
 pub mod secret_dh;
