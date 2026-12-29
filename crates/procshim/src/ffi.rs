@@ -38,7 +38,7 @@ fn fail(e: c_int) -> c_int {
 }
 
 fn trace(pid: u32, asked: &str, answer: &Answer) {
-    if std::env::var_os("PROCSHIM_TRACE").is_some() {
+    if client::tracing() {
         let _ = writeln!(std::io::stderr(), "procshim: {pid} {asked}: {answer:?}");
     }
 }

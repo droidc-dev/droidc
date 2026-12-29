@@ -24,7 +24,17 @@ pub enum Answer {
 /// server that should be there and isn't is no reason to take a sandboxed program for another: `Unknown`.
 pub fn identify(pid: u32) -> Option<Answer> {
     let name = std::env::var_os("DROIDC_SPAWNER").filter(|n| !n.is_empty())?;
-    Some(ask(name.as_bytes(), pid).unwrap_or(Answer::Unknown))
+    Some(ask(name.as_bytes(), pid).unwrap_or_else(|e| {
+        if tracing() {
+            let _ = writeln!(io::stderr(), "procshim: {pid}: no answer: {e}");
+        }
+        Answer::Unknown
+    }))
+}
+
+/// `PROCSHIM_TRACE` in the environment: say what was asked and answered, on stderr.
+pub fn tracing() -> bool {
+    std::env::var_os("PROCSHIM_TRACE").is_some()
 }
 
 fn ask(name: &[u8], pid: u32) -> io::Result<Answer> {

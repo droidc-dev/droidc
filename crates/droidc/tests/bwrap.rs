@@ -286,9 +286,13 @@ impl Flatpaks {
         let out = Command::new("/bin/sh")
             .args(["-c", script])
             .env("LD_PRELOAD", &self.procshim)
+            .env("PROCSHIM_TRACE", "1")
             .env("DROIDC_SPAWNER", &self.socket)
             .output()
             .unwrap();
+        if !out.status.success() {
+            eprintln!("{script}: {}", String::from_utf8_lossy(&out.stderr));
+        }
         out.status
             .success()
             .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -396,7 +400,7 @@ fn portals_see_each_sandboxes_own_app() {
     // A program outside any sandbox has no such file, and one that isn't there is nobody.
     let probe = |pid: u32| {
         fp.portal(&format!(
-            "LC_ALL=C cat /proc/{pid}/root/.flatpak-info 2>&1 | sed 's/.*: //'"
+            "LC_ALL=C cat /proc/{pid}/root/.flatpak-info 2>&1 | sed -n 's/^cat: .*: //p'"
         ))
         .unwrap()
     };
