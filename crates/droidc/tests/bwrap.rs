@@ -298,9 +298,13 @@ impl Flatpaks {
             .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
 
+    // The shell reads the file itself, through libc as the portals do: Ubuntu's `cat` makes its own
+    // system calls, which no preload library sees.
     fn app(&self, pid: u32) -> Option<String> {
-        self.portal(&format!("cat /proc/{pid}/root/.flatpak-info"))
-            .map(|t| t.lines().nth(1).unwrap_or("").to_string())
+        self.portal(&format!(
+            "while read -r line; do echo \"$line\"; done </proc/{pid}/root/.flatpak-info"
+        ))
+        .map(|t| t.lines().nth(1).unwrap_or("").to_string())
     }
 }
 
@@ -400,11 +404,12 @@ fn portals_see_each_sandboxes_own_app() {
     // A program outside any sandbox has no such file, and one that isn't there is nobody.
     let probe = |pid: u32| {
         fp.portal(&format!(
-            "LC_ALL=C cat /proc/{pid}/root/.flatpak-info 2>&1 | sed -n 's/^cat: .*: //p'"
+            "( : </proc/{pid}/root/.flatpak-info ) 2>&1 | sed -n 's/.*flatpak-info: //p'"
         ))
         .unwrap()
     };
-    assert_eq!(probe(std::process::id()), "No such file or directory");
+    let answer = probe(std::process::id());
+    assert!(answer.starts_with("No such file"), "{answer}");
     // flatpak-portal tells an app the pid of what it had started from the last but one `NSpid`.
     let child = honest.child_pid();
     let ns = fp
