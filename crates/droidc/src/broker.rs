@@ -610,6 +610,18 @@ pub(crate) fn start(
 mod tests {
     use super::*;
 
+    /// Writes a script to run. Another process writes it: a file this one had open for writing could
+    /// be held by a child that another test is just starting, and running it then fails with `ETXTBSY`.
+    fn write_script(path: &Path, text: &str) {
+        let status = Command::new("sh")
+            .args(["-c", r#"printf %s "$2" >"$1" && chmod 755 "$1""#, "sh"])
+            .arg(path)
+            .arg(text)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
     #[test]
     fn exec_is_split_like_a_shell_without_expansion() {
         assert_eq!(
@@ -771,9 +783,7 @@ mod tests {
     fn a_broker_that_exits_is_a_failure() {
         let d = tempfile::tempdir().unwrap();
         let bad = d.path().join("bad");
-        fs::write(&bad, "#!/bin/sh\nexit 1\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&bad, fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&bad, "#!/bin/sh\nexit 1\n");
         let sock = d.path().join("bus");
         let e = start(&sock, &bad, Scope::Session, Vec::new()).unwrap_err();
         assert!(e.to_string().contains("exited with"), "{e}");
@@ -785,13 +795,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let bad = d.path().join("bad");
         // Bash's named descriptor syntax can close the inherited fd even if it is above 9.
-        fs::write(
+        write_script(
             &bad,
             "#!/bin/bash\nfd=$2\nexec {fd}>&- || exit 2\nsleep 0.2\nexit 42\n",
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&bad, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let sock = d.path().join("bus");
         let e = start(&sock, &bad, Scope::Session, Vec::new()).unwrap_err();
         assert!(e.to_string().contains("exited with exit status: 42"), "{e}");
