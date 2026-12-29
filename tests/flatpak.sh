@@ -3,15 +3,16 @@
 # portals know which app asks. Chromium and Electron exit without Flatpak's Spawn portal, and GTK 4 apps
 # without the image loaders glycin starts through it.
 #
-# Usage: tests/flatpak.sh DROIDC SHIM_DIR
+# Usage: tests/flatpak.sh DROIDC SHIM_DIR [LAUNCHER]
 #   DROIDC    a droidc binary the guest can run (the static musl build)
 #   SHIM_DIR  has cgshim*.so, which `systemd --user` needs there, and procshim*.so
+#   LAUNCHER  droidc-launch, to run the sandboxes under the direct launcher instead of proot
 #
 # Needs docker. The guest is a container without user namespaces and with a plain directory for
-# /sys/fs/cgroup, as on Android, and a spawn-server beside it runs its sandboxes under proot.
+# /sys/fs/cgroup, as on Android, and a spawn-server beside it runs its sandboxes.
 set -euo pipefail
 
-[[ $# -eq 2 ]] || { sed -n '6,9p' "$0"; exit 2; }
+[[ $# -eq 2 || $# -eq 3 ]] || { sed -n '6,10p' "$0"; exit 2; }
 D=$(readlink -f "$1")
 SHIMS=()
 for shim in cgshim procshim; do
@@ -19,6 +20,11 @@ for shim in cgshim procshim; do
   [[ -n $so ]] || { echo "no $shim*.so in $2" >&2; exit 2; }
   SHIMS+=(-v "$(readlink -f "$so"):/usr/lib/droidc/$shim.so:ro")
 done
+LAUNCHER=proot
+if [[ $# -eq 3 ]]; then
+  LAUNCHER=/usr/bin/droidc-launch
+  SHIMS+=(-v "$(readlink -f "$3"):$LAUNCHER:ro")
+fi
 HERE=$(cd "$(dirname "$0")" && pwd)
 IMAGE=droidc-flatpak-test
 GUEST=droidc-flatpak
@@ -82,7 +88,7 @@ docker run -d --init --name "$GUEST" --security-opt seccomp=unconfined --securit
   -v "$D:/usr/bin/droidc:ro" -v "$D:/usr/bin/bwrap:ro" "${SHIMS[@]}" "$IMAGE" sleep infinity >/dev/null
 docker exec "$GUEST" install -d -m 700 -o 1000 -g 1000 "$RUN"
 background spawner.log env PROOT_NO_SECCOMP=1 DROIDC_SANDBOX_DIR=/tmp \
-  droidc spawn-server --socket flatpak-test -- proot -r / -w / -b /dev -b /proc -b /sys -b /tmp -b /run
+  droidc spawn-server --socket flatpak-test -- "$LAUNCHER" -r / -w / -b /dev -b /proc -b /sys -b /tmp -b /run
 background keeper.log env DROIDC_JOURNAL=stderr droidc --root /droot user-services --systemd on --stay
 if ! eventually 60 docker exec "$GUEST" test -f "$RUN/droidc/state.json"; then
   docker exec "$GUEST" tail -n 60 /tmp/keeper.log

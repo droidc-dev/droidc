@@ -351,7 +351,13 @@ jobs:
         with:
           name: procshim-${{ matrix.arch }}
           path: bin
-      - run: chmod +x bin/droidc-${{ matrix.arch }}-linux-musl
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: direct-${{ matrix.arch }}
+          path: bin
+      - run: chmod +x bin/droidc-${{ matrix.arch }}-linux-musl bin/droidc-launch-${{ matrix.arch }}
       - run: shellcheck tests/flatpak.sh
       - name: Portals know each Flatpak, and flatpak ps and kill work
         run: tests/flatpak.sh bin/droidc-${{ matrix.arch }}-linux-musl bin
+      - name: The same under the direct launcher
+        run: tests/flatpak.sh bin/droidc-${{ matrix.arch }}-linux-musl bin bin/droidc-launch-${{ matrix.arch }}

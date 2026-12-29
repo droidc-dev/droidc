@@ -746,15 +746,17 @@ fn peer_pid(sock: &UnixStream) -> Option<u32> {
 }
 
 /// Whether whoever connected is in a Flatpak's sandbox, or can't be shown not to be (it is gone already,
-/// and another process has its connection).
-fn in_flatpak(sandboxes: &Sandboxes, conn: &UnixStream) -> bool {
+/// and another process has its connection). `proot`: whether that is this server's launcher.
+fn in_flatpak(sandboxes: &Sandboxes, conn: &UnixStream, proot: bool) -> bool {
     let Some(pid) = peer_pid(conn) else {
         return true;
     };
     match sandboxes.owner(pid) {
         Owner::Sandbox(s) => s.flatpak_info.is_some(),
         Owner::Guest => {
-            sandboxes.guest_asked(pid);
+            if proot {
+                sandboxes.guest_asked(pid);
+            }
             false
         }
         Owner::Unknown => true,
@@ -971,6 +973,7 @@ pub fn serve_asking(
     let allow = allow_uid.unwrap_or_else(|| rustix::process::getuid().as_raw());
     let launcher = &resolve_launcher(launcher);
     let sandboxes = std::sync::Arc::new(Sandboxes::default());
+    let proot = crate::bwrap::Launcher::parse(launcher).is_ok_and(|l| l.is_proot());
     diagnostic(format_args!(
         "droidc spawn-server: listening on @{name} for uid {allow}{}",
         if asker.is_some() {
@@ -1037,7 +1040,7 @@ pub fn serve_asking(
             }
             // A Flatpak can reach this socket too. What it asks for would run outside its sandbox: as
             // root, or in one that says it is another app.
-            if in_flatpak(&sandboxes, &conn) {
+            if in_flatpak(&sandboxes, &conn, proot) {
                 diagnostic(format_args!(
                     "warn: refused a request from inside a Flatpak sandbox"
                 ));

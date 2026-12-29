@@ -20,7 +20,9 @@
 //! In a guest under proot every process has a tracer. One without has lost it (its proot was killed), and
 //! can't be told apart from a sandbox's: the answer is that nobody knows, and the portals refuse it. That
 //! the guest is under proot shows when something in it asks for a sandbox (`Sandboxes::guest_asked`): the
-//! guests of this repository's tests are containers, where nothing has a tracer.
+//! guests of this repository's tests are containers, where nothing has a tracer. It is not so where the
+//! server starts the direct launcher: there Selkie runs the desktop under proot and terminals without, so
+//! a process without a tracer is nothing unusual, and the server never asks.
 //!
 //! `crates/procshim` asks, in the portals' processes. This is as strong as the sandbox is: it runs with
 //! the same uid as everything else in the guest (see `bwrap.rs`).
