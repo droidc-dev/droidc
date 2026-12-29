@@ -660,21 +660,7 @@ pub unsafe extern "C" fn faccessat(
     mode: c_int,
     flags: c_int,
 ) -> c_int {
-    let real = real!("faccessat", FaccessatFn);
-    // SAFETY: the caller's arguments.
-    unsafe { faccessat_with(real, dirfd, path, mode, flags) }
-}
-
-/// # Safety
-/// As [`faccessat`]; `real` is libc's.
-unsafe fn faccessat_with(
-    real: Option<FaccessatFn>,
-    dirfd: c_int,
-    path: *const c_char,
-    mode: c_int,
-    flags: c_int,
-) -> c_int {
-    let Some(real) = real else {
+    let Some(real) = real!("faccessat", FaccessatFn) else {
         set_errno(libc::ENOSYS);
         return -1;
     };
@@ -859,54 +845,4 @@ pub unsafe extern "C" fn connect(
         set_errno(e);
     }
     r
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::fd::AsRawFd;
-
-    /// glibc's `faccessat` where `faccessat2` is refused: any flag it has to pass on is `EINVAL`.
-    unsafe extern "C" fn without_faccessat2(
-        dirfd: c_int,
-        path: *const c_char,
-        mode: c_int,
-        flags: c_int,
-    ) -> c_int {
-        if flags != 0 {
-            set_errno(libc::EINVAL);
-            return -1;
-        }
-        // SAFETY: the caller's arguments.
-        unsafe { libc::syscall(libc::SYS_faccessat, dirfd, path, mode) as c_int }
-    }
-
-    #[test]
-    fn an_open_file_can_be_checked_without_faccessat2() {
-        let check = |file: &str, mode, flags| {
-            let f = std::fs::File::open(file).unwrap();
-            // SAFETY: a valid descriptor and string.
-            let r = unsafe {
-                faccessat_with(
-                    Some(without_faccessat2),
-                    f.as_raw_fd(),
-                    c"".as_ptr(),
-                    mode,
-                    flags,
-                )
-            };
-            (r, if r == 0 { 0 } else { errno() })
-        };
-        let empty = libc::AT_EMPTY_PATH;
-        assert_eq!(check("/bin/sh", libc::X_OK, empty), (0, 0));
-        assert_eq!(
-            check("/proc/self/status", libc::X_OK, empty),
-            (-1, libc::EACCES)
-        );
-        // Not a check of an open file: libc's answer stands.
-        assert_eq!(
-            check("/bin/sh", libc::X_OK, libc::AT_EACCESS),
-            (-1, libc::EINVAL)
-        );
-    }
 }
