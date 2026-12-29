@@ -84,6 +84,16 @@ portal backends part of `graphical-session.target` and condition their activatio
 user manager's environment. A headless terminal therefore skips them rather than recording a display
 failure; when a desktop starts, droidc supplies its display and resets only those backends' failed state.
 
+systemd tells the session bus nothing of a unit that is skipped or fails once its start job runs, so a
+caller waits out its own 25 s timeout, and the portal frontend asks for its backends a dozen times as it
+starts (#305). So the bus starts the frontend and the backends through `droidc portal-start`, with
+transient service files in `$XDG_RUNTIME_DIR/dbus-1/services`: it has systemd start the unit, waits for
+the name, and exits when the unit can't take it, which the bus reports at once. Outside a graphical
+session it starts `droidc-outside-session-<unit>` in place of a backend's own unit, which wants a session.
+Those stop when a session starts. An image with no GTK backend (Plasma's) also gets its default session's
+`XDG_CURRENT_DESKTOP` there, without which the frontend finds no backend. `tests/portals.sh` checks this
+in a guest.
+
 On the fake cgroup tree, `podman-auto-update.timer` and its service are runtime-masked: the shim does
 not provide the kernel cgroups or user namespaces rootless Podman needs. When `/dev/fuse` cannot be
 opened read/write, `xdg-document-portal.service` is runtime-masked too. These masks live under
@@ -335,5 +345,4 @@ took five fixes, each found from the manager's own log (`DROIDC_JOURNAL=stderr`,
    units are masked. This one is a diagnosis from the log and the earlier non-systemd runs, not proven by
    a PipeWire debug log.
 
-Still open: `xdg-desktop-portal.service` fails on a dependency (GTK apps wait out portal timeouts); nothing
-here ran on a real device since these changes; the aarch64 shim is built but unexercised under proot.
+Still open: nothing here ran on a real device since these changes; the aarch64 shim is built but unexercised under proot.

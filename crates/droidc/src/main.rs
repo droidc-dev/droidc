@@ -198,6 +198,9 @@ enum Cmd {
     /// (inside the guest) publish when `systemd --user`'s next timer elapses
     #[command(name = "user-timers", hide = true)]
     UserTimers,
+    /// (inside the guest, run by the session bus) start a portal's unit and wait for its name
+    #[command(name = "portal-start", hide = true)]
+    PortalStart { name: String, unit: String },
     /// (as root, on the host) make kernel input devices for game controllers read from stdin
     #[command(hide = true)]
     Gamepad {
@@ -699,6 +702,7 @@ fn run(cli: &Cli, em: &Emitter) -> Result<(&'static str, Value)> {
         | Cmd::UserServices { .. }
         | Cmd::UserManager
         | Cmd::UserTimers
+        | Cmd::PortalStart { .. }
         | Cmd::Gamepad { .. }
         | Cmd::SpawnServer { .. }
         | Cmd::Spawn { .. }
@@ -811,6 +815,10 @@ fn main() {
         }
         Cmd::UserManager => Some(("user-manager", droidc::manager::run())),
         Cmd::UserTimers => Some(("user-timers", droidc::manager::follow_systemd())),
+        Cmd::PortalStart { name, unit } => Some((
+            "portal-start",
+            droidc::portal_start::run(name, unit).map(|()| 0),
+        )),
         Cmd::Gamepad { join } => Some(("gamepad", droidc::gamepad::run(join.as_deref()))),
         Cmd::Enter {
             binds,

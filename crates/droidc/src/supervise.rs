@@ -652,8 +652,8 @@ const PORTAL_BACKENDS: [&str; 2] = [
 /// systemd's default of five starts in ten seconds the unit then gives up for good, and no later call
 /// can start it: every GTK app waits out its 25 s D-Bus call timeout on each portal call during init
 /// (#305). With no limit a start after host-link is up works; host-link also starts a failed portal
-/// itself (see `host_link::restart_portal`), as systemd tells the bus nothing of a start that fails once
-/// its job runs, so dbus-daemon would hold the activation for the apps that asked. Where droidc's store
+/// itself (see `host_link::restart_portal`). [`crate::portal_start`] tells the bus of a start that fails,
+/// which systemd doesn't. Where droidc's store
 /// stands in for the document portal, the keeper serves it before any session starts (see
 /// [`UserServices::serve_documents`]), so the frontend can start before host-link too; these remain
 /// for a keeper that could not.
@@ -662,6 +662,37 @@ const PORTAL_FRONTEND: &str = "xdg-desktop-portal.service";
 const PORTAL_FRONTEND_DROPIN: &str = "droidc-no-start-limit.conf";
 
 const PORTAL_FRONTEND_UNIT: &str = "[Unit]\nStartLimitIntervalSec=0\n";
+
+/// Where the session bus looks for its services, in its order.
+fn service_dirs() -> Vec<PathBuf> {
+    let var = |k: &str| std::env::var_os(k);
+    let listed = var("XDG_DATA_DIRS")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| crate::data_dirs::DEFAULT.into());
+    crate::data_dirs::data_home(&var)
+        .into_iter()
+        .chain(std::env::split_paths(&listed))
+        .chain([PathBuf::from("/usr/share")])
+        .collect()
+}
+
+/// Has the session bus learn at once when a portal can't start (see [`crate::portal_start`]).
+fn offer_portals(runtime: &std::path::Path) -> Result<()> {
+    let droidc = std::env::current_exe().context("droidc's own path")?;
+    crate::portal_start::offer(runtime, &service_dirs(), &droidc)
+}
+
+/// Names the image's desktop to what the bus and the user manager start outside a session, where the
+/// portal finds no backend without it (see [`crate::portal_start::needs_desktop`]). A session names its
+/// own as it starts.
+pub(crate) fn name_portal_desktop(desktop: Option<String>) {
+    let unset = std::env::var_os("XDG_CURRENT_DESKTOP").is_none_or(|v| v.is_empty());
+    if let Some(d) =
+        desktop.filter(|_| unset && crate::portal_start::needs_desktop(&service_dirs()))
+    {
+        std::env::set_var("XDG_CURRENT_DESKTOP", d);
+    }
+}
 
 /// A keeper also serves headless terminals. D-Bus activation must skip display-dependent backends
 /// until a session supplies its display, and stop them when that session ends.
@@ -1358,6 +1389,9 @@ pub(crate) fn start_user_services(
             if !write_graphical_target(dir) {
                 eprintln!("warn: could not write {GRAPHICAL_TARGET}");
             }
+            if let Err(e) = offer_portals(dir) {
+                eprintln!("warn: portals: {e}; apps may wait for one that can't start");
+            }
             start_systemd_user_with_shim(std::path::Path::new(SYSTEMD), shim, dir, 4)
         });
         match started {
@@ -1417,6 +1451,8 @@ pub(crate) fn start_user_services(
         }
     }
     if !svc.systemd {
+        // This bus starts the portals itself.
+        crate::portal_start::withdraw(dir);
         if let Some(c) = start_session_bus(dir) {
             svc.children.push(c);
             svc.owner = Some(svc.children.len() - 1);
@@ -1862,7 +1898,7 @@ fn announce_session_display(
                         &(env,),
                     );
                     if target != GraphicalTarget::None {
-                        activate_graphical_session(&c, name.as_str(), target);
+                        activate_graphical_session(&c, &dir, name.as_str(), target);
                     }
                     r
                 });
@@ -1936,6 +1972,7 @@ fn start_gsd(services: &Services, x11: bool, vars: &[(&str, String)]) {
 /// the session does that itself.
 fn activate_graphical_session(
     c: &zbus::blocking::Connection,
+    runtime: &std::path::Path,
     display: &str,
     target: GraphicalTarget,
 ) {
@@ -1967,6 +2004,7 @@ fn activate_graphical_session(
                 eprintln!("warn: resetting {unit}: {e}");
             }
         }
+        crate::portal_start::end_outside_session(c, runtime);
         // A portal that started before this session (a host may let it start with only terminals open)
         // has no display and chose its backends for no desktop. One that is not running stays that way.
         let (dest, path, iface, m) = manager("TryRestartUnit");

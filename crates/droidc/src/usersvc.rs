@@ -381,6 +381,10 @@ pub fn run(mode: SystemdMode, root: Option<&crate::layout::Root>, stay: bool) ->
     // The session's own units are masked from the start (see `units_replaced_by_services`): the image's
     // session is a property of the deployment, whichever supervisor comes first.
     let spec = root.and_then(|r| crate::session::resolve(r).ok().flatten().map(|(s, _)| s));
+    supervise::name_portal_desktop(
+        root.and_then(|r| crate::session::catalog(r).ok())
+            .and_then(|c| c.default_entry().and_then(|e| e.current_desktop())),
+    );
     let mut svc = supervise::start_user_services(&run, mode, spec.as_ref())?;
     // Before the state below, which supervisors wait for: the portal can start before host-link (#305).
     // The bus answered as it started (or, with nothing to fall back to, may never: see #194).

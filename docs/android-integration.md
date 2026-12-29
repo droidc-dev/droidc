@@ -311,8 +311,10 @@ separately. Later integration points add kinds in both directions.
 Under the cgroup shim, the keeper runtime-masks `podman-auto-update.timer` and its service: rootless
 Podman requires kernel cgroups and user namespaces, not the shim's accounting directory. It also
 masks `xdg-document-portal.service` when `/dev/fuse` cannot be opened read/write (including Android
-app uids). GNOME and GTK portal backends are skipped without a graphical display and stopped with
-`graphical-session.target`; a new desktop session clears only their failed state before activation.
+app uids). GNOME and GTK portal backends' own units are skipped without a graphical display and stopped with
+`graphical-session.target`; a new desktop session clears only their failed state before activation. Outside
+a session, an app on its own gets backends from units of droidc's (see
+[systemd on proot](systemd-on-proot.md)), on the host compositor's display.
 
 Without a document portal, Flatpak apps cannot receive file-chooser picks. With `droidc host-link`
 running, droidc's non-FUSE document store provides Android Open/Save picks for one app per document
