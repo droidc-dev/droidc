@@ -289,3 +289,32 @@ jobs:
       - name: Disk usage
         if: always()
         run: du -sh "$RUNNER_TEMP/r"/* || true
+
+  # The desktop portal in a real guest: a GTK app opens without waiting for one (#305).
+  portals:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-latest, arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: droidc-${{ matrix.arch }}-linux-musl
+          path: bin
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: cgshim-${{ matrix.arch }}
+          path: bin
+      - run: chmod +x bin/droidc-${{ matrix.arch }}-linux-musl
+      - run: shellcheck tests/portals.sh
+      - name: Portals answer with no display, for an app on its own, and in and after a session
+        run: tests/portals.sh bin/droidc-${{ matrix.arch }}-linux-musl bin
