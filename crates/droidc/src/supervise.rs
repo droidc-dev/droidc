@@ -1820,6 +1820,13 @@ impl GraphicalTarget {
 /// How long after the session's Wayland socket an X server for it is still looked for.
 const X_WAIT: Duration = Duration::from_secs(60);
 
+/// How long the session's X server gets to take its first client. GNOME Shell lets it once its own
+/// interface is up, which takes a while on a slow device.
+const X_ANSWER: Duration = Duration::from_secs(120);
+
+/// What Mutter puts in the session's environment for X11.
+const X_VARS: [&str; 3] = ["DISPLAY", "XAUTHORITY", "GNOME_SETUP_DISPLAY"];
+
 /// Waits (in the background) for the session compositor's own Wayland socket and passes it to the
 /// session bus's activation environment, so D-Bus-activated apps open in the session rather than on
 /// the host compositor. Best effort; gives up after a minute.
@@ -1858,7 +1865,7 @@ fn announce_session_display(
                         vars.push((k, v));
                     }
                 }
-                // For terminals: the session's display, then its X server once one answers. Kept off
+                // For terminals: the session's display, then its X server once it takes clients. Kept off
                 // the bus's thread, so a stalled bus doesn't keep terminals from it.
                 let (rdir, rended, x_tmp) =
                     (dir.clone(), std::sync::Arc::clone(&ended), x_tmp.clone());
@@ -1870,6 +1877,9 @@ fn announce_session_display(
                     let x_deadline = std::time::Instant::now() + X_WAIT;
                     while std::time::Instant::now() < x_deadline {
                         if let Some(d) = crate::session_env::new_x_display(&x_tmp, &x_before) {
+                            if !x_takes_clients(&d, &x_tmp, &rended) {
+                                return;
+                            }
                             rvars.push(("DISPLAY", d));
                             if let Some(a) = crate::session_env::new_auth_file(&rdir, &auth_before)
                             {
@@ -1924,6 +1934,77 @@ fn announce_session_display(
             std::thread::sleep(Duration::from_millis(250));
         }
     });
+}
+
+/// Waits for the session's X server on `display` to take a client. False when the session ends first, and
+/// when it hasn't for [`X_ANSWER`] (seconds in `DROIDC_X11_WAIT` replace it in tests): then its display is
+/// also taken back ([`withdraw_x_display`]).
+fn x_takes_clients(display: &str, x_tmp: &std::path::Path, ended: &std::sync::Mutex<bool>) -> bool {
+    let limit = std::env::var("DROIDC_X11_WAIT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .map_or(X_ANSWER, Duration::from_secs);
+    let Some(socket) = crate::session_env::x_socket(display, x_tmp) else {
+        return false;
+    };
+    let started = std::time::Instant::now();
+    loop {
+        let left = limit.saturating_sub(started.elapsed());
+        if crate::displays::x_answers(&socket, left) {
+            return true;
+        }
+        // It hung up: the session is ending, or the compositor starts another.
+        if SessionRecord::active(ended).is_none() {
+            return false;
+        }
+        if started.elapsed() >= limit {
+            withdraw_x_display(display, ended);
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// The session's X server takes no clients, so one that finds `display` in its environment would wait on
+/// it for ever (#342). Takes X11 out of what the bus and the user manager start programs with: they use
+/// Wayland instead, or say at once that there is no display. Terminals are never told of it.
+///
+/// The compositor has it in its own environment, and so do the programs it starts itself.
+fn withdraw_x_display(display: &str, ended: &std::sync::Mutex<bool>) {
+    eprintln!(
+        "warn: the session's X server ({display}) takes no clients: X11 programs won't run in it. The \
+         compositor's messages above may say why"
+    );
+    let connection = zbus::blocking::Connection::session();
+    // Never after the session's end, when the next one's display may be there.
+    let Some(_active) = SessionRecord::active(ended) else {
+        return;
+    };
+    let r = connection.and_then(|c| {
+        // The bus can't unset a variable; an empty DISPLAY is none.
+        let empty: std::collections::HashMap<&str, &str> = X_VARS.map(|k| (k, "")).into();
+        c.call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "UpdateActivationEnvironment",
+            &(empty,),
+        )?;
+        let manager = "org.freedesktop.systemd1";
+        if zbus::blocking::fdo::DBusProxy::new(&c)?.name_has_owner(manager.try_into()?)? {
+            c.call_method(
+                Some(manager),
+                "/org/freedesktop/systemd1",
+                Some("org.freedesktop.systemd1.Manager"),
+                "UnsetEnvironment",
+                &(X_VARS.to_vec(),),
+            )?;
+        }
+        Ok(())
+    });
+    if let Err(e) = r {
+        eprintln!("warn: taking {display} out of the environment: {e}");
+    }
 }
 
 /// `droidc session-manager` (this binary; DROIDC_SESSION_MANAGER replaces it in tests), watched like the
@@ -2066,7 +2147,7 @@ fn deactivate_graphical_session(target: GraphicalTarget) {
             PATH,
             IFACE,
             "UnsetEnvironment",
-            &(vec!["WAYLAND_DISPLAY", "DISPLAY"],),
+            &([&["WAYLAND_DISPLAY"], &X_VARS[..]].concat(),),
         )
         .map(|_| ())
     });
@@ -3704,8 +3785,16 @@ mod tests {
                 fs::create_dir_all(xtmp.join(".X11-unix")).unwrap();
                 let w = UnixListener::bind(run2.join("wayland-1")).unwrap();
                 let x = UnixListener::bind(xtmp.join(".X11-unix/X0")).unwrap();
+                // Mutter's own, which is not for the session's programs.
+                let own = UnixListener::bind(xtmp.join(".X11-unix/X1")).unwrap();
+                let server = x.try_clone().unwrap();
+                std::thread::spawn(move || {
+                    for mut c in server.incoming().flatten() {
+                        let _ = std::io::Write::write_all(&mut c, &[0]);
+                    }
+                });
                 std::thread::sleep(Duration::from_millis(2500));
-                (w, x)
+                (w, x, own)
             });
             std::env::set_var("XDG_CURRENT_DESKTOP", "GNOME");
             let opts = session_opts(d.path(), spec.clone());
@@ -3737,7 +3826,7 @@ mod tests {
             );
 
             // A terminal (no display of its own) started while that session runs gets its display.
-            let (w, x) = opened.join().unwrap();
+            let (w, x, own) = opened.join().unwrap();
             crate::session_env::write(
                 &run,
                 1,
@@ -3761,7 +3850,7 @@ mod tests {
                 "wayland-1 :0 GNOME"
             );
             // Once the session is gone its record means nothing.
-            drop((w, x));
+            drop((w, x, own));
             assert_eq!(supervise(&["sh".into(), "-c".into(), show]).unwrap(), 0);
             assert_eq!(fs::read_to_string(&term).unwrap().trim(), "");
             let _ = fs::remove_file(crate::session_env::path(&run));

@@ -19,6 +19,10 @@
 //! are two or more. Here there is one namespace and one number, and it gave up. Chromium and Electron need
 //! that pid. Both numbers are the same because the pid is the same everywhere.
 //!
+//! It also answers `/proc/1/cgroup` where Android hides process 1, as on a host whose process 1 is systemd.
+//! libsystemd reads it first in every lookup of a process's unit or session, and fails without it instead
+//! of finding none (#342).
+//!
 //! Every other open passes through: a path is compared where it is and nothing is allocated (droidc #221).
 //!
 //! Layout: [`path`] is safe Rust with unit tests, [`client`] makes the socket calls, and `ffi` exports the

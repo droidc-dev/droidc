@@ -14,22 +14,63 @@
 
 use rustix::fs::{flock, FlockOperation};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-/// Whether something accepts connections on `p`. A missing file, a refused connection or a file that
+/// Connects to the socket at `p` without waiting: a listener whose queue is full would hold the caller up
+/// until it accepts, which an X server that never came up doesn't (#342). `AGAIN` is that listener.
+fn connect_now(p: &Path) -> rustix::io::Result<UnixStream> {
+    use rustix::net::{
+        connect, socket_with, AddressFamily, SocketAddrUnix, SocketFlags, SocketType,
+    };
+    let s = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )?;
+    connect(&s, &SocketAddrUnix::new(p)?)?;
+    Ok(s.into())
+}
+
+/// Whether something listens on `p`. A missing file, a refused connection or a file that
 /// is not a socket all count as dead; any other error (permissions) as live, to be safe.
 pub(crate) fn socket_live(p: &Path) -> bool {
-    match UnixStream::connect(p) {
-        Ok(_) => true,
-        Err(e) => {
-            let dead = [rustix::io::Errno::NOTSOCK, rustix::io::Errno::CONNREFUSED]
-                .iter()
-                .any(|c| e.raw_os_error() == Some(c.raw_os_error()));
-            !(dead || matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused))
+    use rustix::io::Errno;
+    !matches!(
+        connect_now(p),
+        Err(Errno::NOTSOCK | Errno::CONNREFUSED | Errno::NOENT)
+    )
+}
+
+/// Whether the X server on the socket `p` serves clients: it answers a connection's first message within
+/// `limit`. That it refuses this one, which brings no authorization, is an answer too.
+///
+/// A connection by itself proves nothing. The compositor makes the socket and hands it to Xwayland, which
+/// takes nobody in until the compositor's X11 side is up, and it never is when that fails (#342). One
+/// connection is made for the whole wait, since the queue holds only one or two.
+pub(crate) fn x_answers(p: &Path, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    let mut s = loop {
+        match connect_now(p) {
+            Ok(s) => break s,
+            Err(rustix::io::Errno::AGAIN) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(500))
+            }
+            Err(_) => return false,
         }
-    }
+    };
+    let left = deadline.saturating_duration_since(Instant::now());
+    // Little-endian, protocol 11.0, no authorization.
+    const HELLO: [u8; 12] = [b'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut answer = [0u8; 1];
+    s.set_nonblocking(false).is_ok()
+        && s.set_read_timeout(Some(left.max(Duration::from_millis(1))))
+            .is_ok()
+        && s.write_all(&HELLO).is_ok()
+        && s.read_exact(&mut answer).is_ok()
 }
 
 /// Whether some process holds `lock` (an exclusive `flock`). False when it cannot be opened.
@@ -189,6 +230,42 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn an_x_server_that_serves_nobody_does_not_answer() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("X0");
+        let short = Duration::from_millis(300);
+        assert!(!x_answers(&p, short), "no socket");
+
+        // A socket nobody accepts on, as Mutter leaves it: connections queue up, then find no room.
+        let x = UnixListener::bind(&p).unwrap();
+        rustix::net::listen(&x, 1).unwrap();
+        for _ in 0..4 {
+            assert!(!x_answers(&p, short));
+        }
+        let started = Instant::now();
+        assert!(socket_live(&p), "its listener is there");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "and asking doesn't wait"
+        );
+
+        // One that comes up late, and refuses.
+        let served = std::thread::spawn(move || {
+            std::thread::sleep(short);
+            for c in x.incoming() {
+                let mut c = c.unwrap();
+                let mut hello = [0u8; 12];
+                if c.read_exact(&mut hello).is_ok() && c.write_all(&[0]).is_ok() {
+                    return hello;
+                }
+            }
+            unreachable!()
+        });
+        assert!(x_answers(&p, Duration::from_secs(10)));
+        assert_eq!(&served.join().unwrap()[..3], &[b'l', 0, 11]);
     }
 
     #[test]

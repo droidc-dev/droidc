@@ -660,11 +660,17 @@ as Flatpak does; GLib picks the directory up when it appears. Installations adde
 
 Terminals get the session's display too (#169). droidc writes `$XDG_RUNTIME_DIR/droidc/session.env`
 (mode 0600, owned by the supervising pid) with `WAYLAND_DISPLAY` and the `XDG_*` desktop variables once
-the compositor's socket appears, and adds `DISPLAY` and `XAUTHORITY` once Xwayland's
-`/tmp/.X11-unix/X<n>` answers. A plain `droidc supervise -- …` (how Selkie starts a terminal) that has no
+the compositor's socket appears, and adds `DISPLAY` and `XAUTHORITY` once Xwayland on the session's
+`/tmp/.X11-unix/X<n>` answers a client. Mutter makes two such sockets; the first is the session's. A plain `droidc supervise -- …` (how Selkie starts a terminal) that has no
 `WAYLAND_DISPLAY` of its own takes the record's variables, but only while its Wayland socket still
 answers; `DISPLAY` and `XAUTHORITY` only while that X socket answers. The session removes the record when
 it ends, and a stale one is ignored rather than trusted.
+
+An X server that takes no clients is worse than none: whatever finds its `DISPLAY` waits for ever (#342).
+So when the session's hasn't answered for two minutes, droidc says so in the session's log and takes
+`DISPLAY`, `XAUTHORITY` and `GNOME_SETUP_DISPLAY` out of the bus's activation environment and the user
+manager's. Programs started from there or from a terminal then use Wayland, or fail at once. Those the
+compositor starts itself still inherit its own `DISPLAY`.
 
 Before the compositor starts, and again when the session ends, droidc clears what dead sessions left
 (#12): `wayland-N` sockets that refuse connections and whose `.lock` nobody holds (libwayland keeps an
@@ -866,7 +872,7 @@ with `SCM_RIGHTS`. supervise preloads it the same way as ifshim, and sets `ADB_L
 uses its usbfs backend. Details, including re-enumeration into the bootloader:
 [design/usb.md](design/usb.md).
 
-### Which Flatpak a process is (`procshim`)
+### Which Flatpak a process is, and process 1 (`procshim`)
 
 `/usr/lib/droidc/procshim.so` (`DROIDC_PROCSHIM`, empty turns it off; `crates/procshim`) makes
 `/proc/PID/root/.flatpak-info` read as it does where Flatpak has namespaces (#344). flatpak-portal and
@@ -881,6 +887,13 @@ the spawn-server about the pid and:
 
 `NSpid` in `/proc/PID/status` gets a second pid in a program that has met a Flatpak: flatpak-portal tells
 an app the pid of a process it had started from the last but one, and there is one pid namespace here.
+The shim also answers `/proc/1/cgroup` with `0::/init.scope`, as on a host whose process 1 is systemd,
+when the real one can't be read (#342). Android hides other users' processes, process 1 among them, and
+libsystemd reads that file in every lookup of a process's unit or session, to learn where the tree starts.
+Without it `sd_pid_get_user_unit` gives "No such process" instead of "in no unit". GNOME Shell carries on
+without systemd's help for the second, but for the first it gives X11 up and leaves an Xwayland that
+serves nobody. `tests/x11.sh` runs a GNOME session on such a `/proc`.
+
 supervise preloads the shim the same way as ifshim. Static programs, and those that make system calls
 themselves, do not go through it.
 

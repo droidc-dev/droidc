@@ -2,7 +2,7 @@
 //!
 //! `droidc supervise --session` records the session's display variables in
 //! `$XDG_RUNTIME_DIR/droidc/session.env` ([`FILE`]) once the session compositor's own Wayland socket
-//! appears there, and again when an X server (Xwayland) starts for it; the file goes when the session
+//! appears there, and again once its X server (Xwayland) takes clients; the file goes when the session
 //! ends. A plain `droidc supervise -- cmd` with no display of its own (a Selkie terminal) exports them,
 //! except any already set, so GUI programs started from the terminal open in the desktop.
 //!
@@ -93,7 +93,7 @@ pub fn remove_if_ours(runtime: &Path, owner: u32) -> bool {
 }
 
 /// The X socket of `display` (`:N` or `:N.S`) under `x_tmp` (`/tmp`).
-fn x_socket(display: &str, x_tmp: &Path) -> Option<PathBuf> {
+pub(crate) fn x_socket(display: &str, x_tmp: &Path) -> Option<PathBuf> {
     let n = display.strip_prefix(':')?;
     let n = n.split('.').next()?;
     n.parse::<u32>()
@@ -157,17 +157,18 @@ pub fn for_command(
         .collect()
 }
 
-/// The newest X display in `x_tmp/.X11-unix` that answers and isn't in `before` (the displays live
-/// when the session started), as `:N`.
+/// The session's X display: the first in `x_tmp/.X11-unix` that is listened on and isn't in `before` (the
+/// displays live when the session started), as `:N`. Mutter makes two, and the second is its own, for the
+/// X clients it starts before the first opens to everyone. A client on that one waits for ever (#342).
 pub fn new_x_display(x_tmp: &Path, before: &[u32]) -> Option<String> {
     live_x_displays(x_tmp)
         .into_iter()
         .filter(|d| !before.contains(d))
-        .max()
+        .min()
         .map(|d| format!(":{d}"))
 }
 
-/// The X displays in `x_tmp/.X11-unix` that answer now.
+/// The X displays in `x_tmp/.X11-unix` that are listened on now.
 pub fn live_x_displays(x_tmp: &Path) -> Vec<u32> {
     let dir = x_tmp.join(".X11-unix");
     fs::read_dir(&dir)
@@ -317,6 +318,9 @@ mod tests {
         drop(UnixListener::bind(x.join("X2")).unwrap());
         assert_eq!(new_x_display(tmp.path(), &before), None);
         let _new = UnixListener::bind(x.join("X1")).unwrap();
+        assert_eq!(new_x_display(tmp.path(), &before).as_deref(), Some(":1"));
+        // Mutter's second one is for itself.
+        let _own = UnixListener::bind(x.join("X3")).unwrap();
         assert_eq!(new_x_display(tmp.path(), &before).as_deref(), Some(":1"));
         assert_eq!(x_socket(":1.0", tmp.path()), Some(x.join("X1")));
     }
