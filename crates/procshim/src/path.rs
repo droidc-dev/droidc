@@ -11,7 +11,12 @@ pub enum Asked {
     Info(u32),
     /// `/proc/PID/status`
     Status(u32),
+    /// `/proc/1/cgroup`
+    InitCgroup,
 }
+
+/// `/proc/1/cgroup` where systemd is process 1 of a host with cgroup2.
+pub const INIT_CGROUP: &str = "0::/init.scope\n";
 
 /// What an absolute path asks, `None` for nearly every one.
 pub fn parse(path: &[u8]) -> Option<Asked> {
@@ -19,6 +24,7 @@ pub fn parse(path: &[u8]) -> Option<Asked> {
     match rest {
         b"/root" | b"/root/" => Some(Asked::Root(pid)),
         b"/status" => Some(Asked::Status(pid)),
+        b"/cgroup" => (pid == 1).then_some(Asked::InitCgroup),
         _ => (rest.strip_prefix(b"/root/")? == INFO).then_some(Asked::Info(pid)),
     }
 }
@@ -62,6 +68,7 @@ mod tests {
         assert_eq!(parse(b"/proc/12/root/"), Some(Asked::Root(12)));
         assert_eq!(parse(b"/proc/12/root/.flatpak-info"), Some(Asked::Info(12)));
         assert_eq!(parse(b"/proc/12/status"), Some(Asked::Status(12)));
+        assert_eq!(parse(b"/proc/1/cgroup"), Some(Asked::InitCgroup));
         for other in [
             &b""[..],
             b"/",
@@ -75,6 +82,10 @@ mod tests {
             b"/proc/12/root/etc",
             b"/proc/12/root/.flatpak-info/x",
             b"/proc/12/statusx",
+            b"/proc/12/cgroup",
+            b"/proc/self/cgroup",
+            b"/proc/1/cgroups",
+            b"/proc/1/task/1/cgroup",
             b"/proc/12/task/12/status",
             b"/proc/99999999999/root",
             b"proc/12/root",

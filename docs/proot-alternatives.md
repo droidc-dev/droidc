@@ -98,7 +98,7 @@ cause; a better tracer does not.
 
 | Issue | Problem | Note |
 | --- | --- | --- |
-| droidc#342 (P1), #114, #303 | `/proc/<pid>/cgroup` is Android's, so gnome-shell finds no unit and X11 clients hang | The hook can answer it for every guest reader. Still needs rookery (droidc#129) to own the units |
+| droidc#342 (P1), #114, #303 | `/proc/<pid>/cgroup` is Android's and process 1's is hidden, so gnome-shell's unit lookup failed and X11 clients hung | `procshim` answers for process 1, and X11 works. The shell is still in no unit, which needs rookery (droidc#129) |
 | droidc#344 (P1), Selkie#176, droidc#175 | `/proc/<pid>/root` must name the guest root, and a Flatpak's sandbox root | Hook maps it in the reader. Flatpak needs a `BwrapSpawner`-style launch |
 | Selkie#353, #10, #15, #351, #69 | `/proc/mounts`, `/proc/version`, `/proc/sys`, `uname` disagree with each other | Same binds as today; `uname` becomes a wrapper. Raw-syscall callers see the host value |
 | droidc#139, #50, #157 | cgroup shim races, first-boot units | Unchanged. rookery work |

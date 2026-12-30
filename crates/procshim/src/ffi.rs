@@ -80,6 +80,8 @@ unsafe fn answer(
         return r;
     }
     match asked {
+        Asked::InitCgroup if r < 0 => init_cgroup(flags),
+        Asked::InitCgroup => r,
         Asked::Status(_) if r < 0 || !MET_ONE.load(Ordering::Relaxed) => r,
         // No such process.
         Asked::Root(_) if r < 0 && matches!(errno(), libc::ENOENT | libc::ESRCH) => r,
@@ -139,24 +141,9 @@ fn status(pid: u32, flags: c_int, r: c_int) -> c_int {
     // SAFETY: the descriptor the real open just returned, which nothing else has seen yet.
     let mut real = unsafe { std::fs::File::from_raw_fd(r) };
     let mut text = Vec::new();
-    let copy = real.read_to_end(&mut text).and_then(|_| {
-        // SAFETY: a NUL-terminated name and flags.
-        let fd = unsafe {
-            libc::syscall(
-                libc::SYS_memfd_create,
-                c"status".as_ptr(),
-                libc::MFD_CLOEXEC,
-            )
-        } as c_int;
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: a new descriptor of ours.
-        let mut copy = unsafe { std::fs::File::from_raw_fd(fd) };
-        copy.write_all(path::two_pids(&String::from_utf8_lossy(&text)).as_bytes())?;
-        copy.rewind()?;
-        Ok(copy)
-    });
+    let copy = real
+        .read_to_end(&mut text)
+        .and_then(|_| in_memory(c"status", &path::two_pids(&String::from_utf8_lossy(&text))));
     match copy {
         Ok(copy) => give(copy.into(), flags),
         Err(_) => {
@@ -164,6 +151,43 @@ fn status(pid: u32, flags: c_int, r: c_int) -> c_int {
             real.into_raw_fd()
         }
     }
+}
+
+/// Android hides process 1 (`hidepid=2` on `/proc`). libsystemd reads its cgroup to learn where the tree
+/// starts before it looks for a unit, so without it "in no unit" becomes "No such process". GNOME Shell
+/// takes that for a failure, and leaves an X server that answers nobody (#342).
+fn init_cgroup(flags: c_int) -> c_int {
+    let e = errno();
+    if !matches!(e, libc::ENOENT | libc::ESRCH | libc::EACCES | libc::EPERM) {
+        return -1;
+    }
+    match in_memory(c"cgroup", path::INIT_CGROUP) {
+        Ok(f) => {
+            if client::tracing() {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "procshim: 1 cgroup: {:?}",
+                    path::INIT_CGROUP
+                );
+            }
+            give(f.into(), flags)
+        }
+        Err(_) => fail(e),
+    }
+}
+
+/// A file that holds `text`, at its start.
+fn in_memory(name: &CStr, text: &str) -> std::io::Result<std::fs::File> {
+    // SAFETY: a NUL-terminated name and flags.
+    let fd = unsafe { libc::syscall(libc::SYS_memfd_create, name.as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a new descriptor of ours.
+    let mut f = unsafe { std::fs::File::from_raw_fd(fd as c_int) };
+    f.write_all(text.as_bytes())?;
+    f.rewind()?;
+    Ok(f)
 }
 
 fn close(fd: c_int) {
@@ -298,3 +322,52 @@ export_open_2!(__open_2, "__open_2");
 export_open_2!(__open64_2, "__open64_2");
 export_openat_2!(__openat_2, "__openat_2");
 export_openat_2!(__openat64_2, "__openat64_2");
+
+type FopenFn = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut libc::FILE;
+
+// glibc's `fopen` doesn't come back through `open`. Of the files here only the cgroup is read with it, by
+// libsystemd.
+macro_rules! export_fopen {
+    ($sym:ident, $name:literal) => {
+        /// # Safety
+        /// Called as libc's `fopen`; `path` and `mode` are NUL-terminated strings.
+        #[no_mangle]
+        pub unsafe extern "C" fn $sym(path: *const c_char, mode: *const c_char) -> *mut libc::FILE {
+            let Some(real) = real!($name, FopenFn) else {
+                fail(libc::ENOSYS);
+                return std::ptr::null_mut();
+            };
+            // SAFETY: the real function, with the caller's arguments.
+            let f = unsafe { real(path, mode) };
+            if !f.is_null() || path.is_null() || mode.is_null() {
+                return f;
+            }
+            // SAFETY: the caller's promise.
+            let (p, m) = unsafe { (CStr::from_ptr(path), CStr::from_ptr(mode).to_bytes()) };
+            if path::parse(p.to_bytes()) != Some(Asked::InitCgroup)
+                || !m.starts_with(b"r")
+                || m.contains(&b'+')
+            {
+                return f;
+            }
+            let cloexec = if m.contains(&b'e') {
+                libc::O_CLOEXEC
+            } else {
+                0
+            };
+            let fd = init_cgroup(cloexec);
+            if fd < 0 {
+                return f;
+            }
+            // SAFETY: a descriptor nothing else has, for reading.
+            let f = unsafe { libc::fdopen(fd, c"r".as_ptr()) };
+            if f.is_null() {
+                close(fd);
+            }
+            f
+        }
+    };
+}
+
+export_fopen!(fopen, "fopen");
+export_fopen!(fopen64, "fopen64");
