@@ -8,8 +8,9 @@
 //! past its own start timeout, and every GTK app waits 25 s for each portal it asks for.
 //!
 //! That is the normal state of things with no desktop session running, which is how Selkie opens an app
-//! on its own: `xdg-desktop-portal-gnome.service` wants `graphical-session.target` active, and droidc's
-//! own condition on the backends (see `supervise::configure_user_units`) wants a session's display.
+//! on its own: `xdg-desktop-portal.service` (since 1.21) and `xdg-desktop-portal-gnome.service` want
+//! `graphical-session.target` active, and droidc's own condition on the backends (see
+//! `supervise::configure_user_units`) wants a session's display.
 //!
 //! So droidc answers for the start itself. [`offer`] writes the portal's and its backends' D-Bus service
 //! files again under `$XDG_RUNTIME_DIR/dbus-1/services`, the standard directory for a session's transient
@@ -17,10 +18,15 @@
 //! `droidc portal-start`, and tells callers at once when that exits. [`run`] has systemd start the unit
 //! as before, waits for the name, and exits when the unit can't take it.
 //!
-//! Outside a graphical session it starts a second unit for the backend ([`outside_session_unit`]), one
-//! that doesn't want a session: GNOME's backend then serves the settings portal alone, which needs no
-//! display, and the others use the display an app on its own is shown on (`wayland-0`, the default) or
-//! exit. [`end_outside_session`] stops these when a session starts, which has its own.
+//! Outside a graphical session it starts a second unit for the portal or backend
+//! ([`outside_session_unit`]), one that doesn't want a session (#399): GNOME's backend then serves the
+//! settings portal alone, which needs no display, and the others use the display an app on its own is
+//! shown on ([`DISPLAY`]) or exit. [`end_outside_session`] stops these when a session starts, which has
+//! its own.
+//!
+//! The portal asks for its backends only as it starts, so one that started before there was a display
+//! goes without those that need one for good. [`run`] leaves a note of that ([`NO_DISPLAY`]), and
+//! [`display_is_up`] has it start again for the first app that comes with a display.
 
 use crate::error::{Context, Error, Result};
 use std::collections::BTreeMap;
@@ -41,6 +47,14 @@ const OURS: &str = crate::file_chooser::BUS_NAME;
 /// First line of every file written here, so that [`withdraw`] removes no one else's.
 const MARK: &str = "# Written by droidc (droidc#305)";
 const UNIT_PREFIX: &str = "droidc-outside-session-";
+
+/// The display that what runs outside a session uses, under `$XDG_RUNTIME_DIR`: with none named, every
+/// toolkit takes this one, and it is where the host shows an app on its own.
+const DISPLAY: &str = "wayland-0";
+
+/// Under `$XDG_RUNTIME_DIR` while the portal that runs outside a session is one that started with no
+/// display.
+const NO_DISPLAY: &str = "droidc/portal-without-display";
 
 /// The bus gives a service two minutes (`service_start_timeout` in dbus-daemon's `session.conf`).
 const DEADLINE: Duration = Duration::from_secs(115);
@@ -131,14 +145,15 @@ fn plain_unit(unit: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.@:".contains(&b))
 }
 
-fn outside_session_name(unit: &str) -> String {
+/// The unit that stands in for `unit` outside a session.
+pub fn outside_session_name(unit: &str) -> String {
     format!("{UNIT_PREFIX}{unit}")
 }
 
-/// A backend's unit for when no graphical session runs. The image's own is made for a session: GNOME's
-/// refuses to start without one, and the display it would get is the session's. No `BusName=`: systemd
-/// loads only one unit for each name, and [`start`] waits for the name itself. No start limit, as an app
-/// on its own may come and go many times.
+/// The portal's or a backend's unit for when no graphical session runs. The image's own is made for a
+/// session: the portal's and GNOME's refuse to start without one, and the display a backend would get is
+/// the session's. No `BusName=`: systemd loads only one unit for each name, and [`start`] waits for the
+/// name itself. No start limit, as an app on its own may come and go many times.
 fn outside_session_unit(s: &Service) -> String {
     format!(
         "{MARK}\n[Unit]\nDescription={} outside a graphical session\nStartLimitIntervalSec=0\n\n\
@@ -187,12 +202,10 @@ pub fn offer(runtime: &Path, data_dirs: &[PathBuf], droidc: &Path) -> Result<()>
         fs::write(&at, text).context(at.display())
     };
     for s in &found {
-        if s.name != FRONTEND {
-            write(
-                units.join(outside_session_name(&s.unit)),
-                outside_session_unit(s),
-            )?;
-        }
+        write(
+            units.join(outside_session_name(&s.unit)),
+            outside_session_unit(s),
+        )?;
         // The bus wants a transient service's file named after it.
         write(
             bus.join(format!("{}.service", s.name)),
@@ -331,48 +344,124 @@ fn queued(c: &Connection, unit: &str) -> bool {
         .is_ok_and(|jobs| jobs.iter().any(|j| j.1 == unit))
 }
 
-/// `droidc portal-start NAME UNIT`, run by the session bus to start `name`.
-pub fn run(name: &str, unit: &str) -> Result<()> {
-    let bus = |e: zbus::Error| Error::internal(format!("session bus: {e}"));
-    let c = Connection::session().map_err(bus)?;
-    if !name.starts_with(BACKEND_PREFIX) {
-        return start(&c, name, unit);
-    }
-    let env: Vec<String> = c
+/// Whether a graphical session runs, by the user manager's environment.
+pub fn in_session(c: &Connection) -> zbus::Result<bool> {
+    let env: zbus::zvariant::OwnedValue = c
         .call_method(
             SYSTEMD,
             MANAGER_PATH,
             PROPERTIES,
             "Get",
             &("org.freedesktop.systemd1.Manager", "Environment"),
-        )
-        .and_then(|m| {
-            m.body()
-                .deserialize::<zbus::zvariant::OwnedValue>()
-                .and_then(|v| Vec::<String>::try_from(v).map_err(Into::into))
-        })
-        .map_err(bus)?;
-    if has_display(&env) {
+        )?
+        .body()
+        .deserialize()?;
+    Ok(has_display(&Vec::<String>::try_from(env)?))
+}
+
+/// `droidc portal-start NAME UNIT`, run by the session bus to start `name`.
+pub fn run(name: &str, unit: &str) -> Result<()> {
+    let bus = |e: zbus::Error| Error::internal(format!("session bus: {e}"));
+    let c = Connection::session().map_err(bus)?;
+    if in_session(&c).map_err(bus)? {
         return start(&c, name, unit);
     }
     let unit = outside_session_name(unit);
-    if just_failed(&c, &unit) {
-        return Err(Error::internal(format!("{unit} failed a moment ago")));
+    if name.starts_with(BACKEND_PREFIX) {
+        if just_failed(&c, &unit) {
+            return Err(Error::internal(format!("{unit} failed a moment ago")));
+        }
+        return start(&c, name, &unit);
     }
-    start(&c, name, &unit)
+    let runtime = crate::supervise::runtime_dir()?;
+    if has_app_display(&runtime) {
+        let _ = fs::remove_file(runtime.join(NO_DISPLAY));
+        return start(&c, name, &unit);
+    }
+    // Without the note the portal only stays as it started.
+    let note = runtime.join(NO_DISPLAY);
+    if let Err(e) =
+        fs::create_dir_all(runtime.join("droidc")).and_then(|()| fs::write(&note, &unit))
+    {
+        eprintln!("warn: portal-start: {}: {e}", note.display());
+    }
+    start(&c, name, &unit)?;
+    // A display that came up meanwhile may have been too late for some of the backends, and an app that
+    // came with it may have looked for the note before it was there.
+    display_is_up(&runtime, || Ok(c));
+    Ok(())
 }
 
-/// Stops the backends that were started outside a session, whose names the session's own need, and
-/// waits for them to go (within a few seconds).
-pub fn end_outside_session(c: &Connection, runtime: &Path) {
-    let units = fs::read_dir(runtime.join("systemd/user"))
+/// Whether there is a display for what runs outside a session.
+fn has_app_display(runtime: &Path) -> bool {
+    crate::displays::socket_live(&runtime.join(DISPLAY))
+}
+
+/// Has a portal that started with no display start again if there is one now, so it finds the backends
+/// that need one. Called before an app on its own starts; `bus` connects to the session bus, when
+/// there is such a portal. Returns whether it did.
+pub fn display_is_up(runtime: &Path, bus: impl FnOnce() -> zbus::Result<Connection>) -> bool {
+    let note = runtime.join(NO_DISPLAY);
+    if !note.exists() || !has_app_display(runtime) {
+        return false;
+    }
+    let (Ok(unit), Ok(c)) = (fs::read_to_string(&note), bus()) else {
+        return false;
+    };
+    // Whoever removes the note does it.
+    if fs::remove_file(&note).is_err() {
+        return false;
+    }
+    // The backends failed for want of a display, a moment ago perhaps (see [`just_failed`]).
+    for failed in outside_session_units(runtime) {
+        let _ = c.call_method(
+            SYSTEMD,
+            MANAGER_PATH,
+            MANAGER,
+            "ResetFailedUnit",
+            &(failed.as_str(),),
+        );
+    }
+    let restarted = c
+        .call_method(
+            SYSTEMD,
+            MANAGER_PATH,
+            MANAGER,
+            "TryRestartUnit",
+            &(unit.as_str(), "replace"),
+        )
+        .is_ok();
+    // The one that is going still has the name, and would take an app's call with it.
+    if restarted {
+        wait_for_jobs(&c, &[unit]);
+    }
+    restarted
+}
+
+/// Waits until the user manager is done with the jobs it has for `units`, within a few seconds.
+fn wait_for_jobs(c: &Connection, units: &[String]) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while units.iter().any(|u| queued(c, u)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The units that [`offer`] wrote.
+fn outside_session_units(runtime: &Path) -> impl Iterator<Item = String> {
+    fs::read_dir(runtime.join("systemd/user"))
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| n.starts_with(UNIT_PREFIX) && n.ends_with(".service"));
+        .filter(|n| n.starts_with(UNIT_PREFIX) && n.ends_with(".service"))
+}
+
+/// Stops the portal and the backends that were started outside a session, whose names the session's own
+/// need, and waits for them to go (within a few seconds).
+pub fn end_outside_session(c: &Connection, runtime: &Path) {
+    let _ = fs::remove_file(runtime.join(NO_DISPLAY));
     // One that never ran isn't loaded, and stopping it fails, which is as good.
-    let stopping: Vec<String> = units
+    let stopping: Vec<String> = outside_session_units(runtime)
         .filter(|unit| {
             c.call_method(
                 SYSTEMD,
@@ -384,10 +473,7 @@ pub fn end_outside_session(c: &Connection, runtime: &Path) {
             .is_ok()
         })
         .collect();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while stopping.iter().any(|u| queued(c, u)) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_for_jobs(c, &stopping);
 }
 
 #[cfg(test)]
@@ -465,7 +551,7 @@ mod tests {
     }
 
     #[test]
-    fn the_bus_asks_droidc_and_the_backend_gets_a_unit_of_its_own() {
+    fn the_bus_asks_droidc_and_each_gets_a_unit_of_its_own() {
         let d = tempfile::tempdir().unwrap();
         let run = d.path().join("run");
         let front = frontend();
@@ -501,8 +587,11 @@ mod tests {
         // systemd refuses a second unit for a bus name.
         assert!(!unit.contains("BusName="));
         assert!(!unit.contains("graphical-session.target"));
-        // The frontend's own unit serves either way.
-        assert_eq!(fs::read_dir(&units).unwrap().count(), 1);
+        // The frontend's own wants a session too (#399).
+        let unit = read(units.join("droidc-outside-session-xdg-desktop-portal.service"));
+        assert!(unit.contains("\nExecStart=/usr/libexec/xdg-desktop-portal\n"));
+        assert!(!unit.contains("BusName=") && !unit.contains("graphical-session.target"));
+        assert_eq!(fs::read_dir(&units).unwrap().count(), 2);
 
         // What others put there stays, and wins.
         let theirs = bus.join(format!("{FRONTEND}.service"));
