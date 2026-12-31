@@ -124,7 +124,7 @@ fn open_lock(p: &Path) -> Result<File> {
 }
 
 /// `flock`, retried on `EINTR`. `Ok(false)` when a non-blocking lock is held elsewhere.
-fn lock(f: &File, op: FlockOperation) -> Result<bool> {
+pub(crate) fn lock(f: &File, op: FlockOperation) -> Result<bool> {
     loop {
         match flock(f, op) {
             Ok(()) => return Ok(true),

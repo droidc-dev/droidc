@@ -408,13 +408,18 @@ pub fn display_is_up(runtime: &Path, bus: impl FnOnce() -> zbus::Result<Connecti
     if !note.exists() || !has_app_display(runtime) {
         return false;
     }
+    // One does it, and whoever comes meanwhile waits until it is done: an app would meet the portal that
+    // is about to go.
+    let Ok(lock) = fs::File::open(&note) else {
+        return false;
+    };
+    let locked = crate::usersvc::lock(&lock, rustix::fs::FlockOperation::LockExclusive);
+    if !locked.is_ok_and(|l| l) || !note.exists() {
+        return false;
+    }
     let (Ok(unit), Ok(c)) = (fs::read_to_string(&note), bus()) else {
         return false;
     };
-    // Whoever removes the note does it.
-    if fs::remove_file(&note).is_err() {
-        return false;
-    }
     // The backends failed for want of a display, a moment ago perhaps (see [`just_failed`]). One that is
     // still ending has no failure to forget yet: on a guest's cgroup tree that takes a while.
     let deadline = Instant::now() + SETTLE;
@@ -445,6 +450,7 @@ pub fn display_is_up(runtime: &Path, bus: impl FnOnce() -> zbus::Result<Connecti
     if restarted {
         wait_for_jobs(&c, &[unit]);
     }
+    let _ = fs::remove_file(&note);
     restarted
 }
 

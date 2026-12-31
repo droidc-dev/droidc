@@ -107,6 +107,7 @@ impl Manager {
     }
 
     fn try_restart_unit(&self, name: String, _mode: String) -> OwnedObjectPath {
+        std::thread::sleep(Duration::from_millis(300));
         self.0.lock().unwrap().restarted.push(name);
         ObjectPath::try_from("/org/freedesktop/systemd1/job/3")
             .unwrap()
@@ -413,7 +414,14 @@ fn a_portal_from_before_the_display_starts_again_once() {
         std::thread::sleep(Duration::from_millis(300));
         set(&units, "failed");
     });
-    assert!(up());
+    // A second app that comes meanwhile waits for the portal too.
+    std::thread::scope(|s| {
+        let first = s.spawn(up);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!up());
+        assert_eq!(restarted(), [PORTAL_OUTSIDE]);
+        assert!(first.join().unwrap());
+    });
     ending.join().unwrap();
     assert!(!up(), "an app's dialogs outlive the next app's start");
     assert_eq!(restarted(), [PORTAL_OUTSIDE]);
