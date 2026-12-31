@@ -84,6 +84,16 @@ portal backends part of `graphical-session.target` and condition their activatio
 user manager's environment. A headless terminal therefore skips them rather than recording a display
 failure; when a desktop starts, droidc supplies its display and resets only those backends' failed state.
 
+systemd tells the session bus nothing of a unit that is skipped or fails once its start job runs, so a
+caller waits out its own 25 s timeout, and the portal frontend asks for its backends a dozen times as it
+starts (#305). So the bus starts the frontend and the backends through `droidc portal-start`, with
+transient service files in `$XDG_RUNTIME_DIR/dbus-1/services`: it has systemd start the unit, waits for
+the name, and exits when the unit can't take it, which the bus reports at once. Outside a graphical
+session it starts `droidc-outside-session-<unit>` in place of a backend's own unit, which wants a session.
+Those stop when a session starts. An image with no GTK backend (Plasma's) also gets its default session's
+`XDG_CURRENT_DESKTOP` there, without which the frontend finds no backend. `tests/portals.sh` checks this
+in a guest.
+
 On the fake cgroup tree, `podman-auto-update.timer` and its service are runtime-masked: the shim does
 not provide the kernel cgroups or user namespaces rootless Podman needs. When `/dev/fuse` cannot be
 opened read/write, `xdg-document-portal.service` is runtime-masked too. These masks live under
@@ -137,7 +147,7 @@ bwrap with a tmpfs-style directory over `/sys/fs/cgroup` (still **not** proot or
 
 Run as Selkie's own uid (`run-as io.github.keplersj.selkie`, a debuggable build) with Selkie's exact proot
 command line (`libproot.so`, `--link2symlink`, the same binds and fake `/proc` files) against its
-real Bluefin LTS deployment (GNOME 50, systemd 257, aarch64). Four things broke that no earlier test
+real Bluefin LTS deployment (GNOME 50, systemd 257, aarch64). Five things broke that no earlier test
 could show, all fixed in `crates/cgshim` and each found by reading the manager's own log
 (`DROIDC_JOURNAL=stderr`):
 
@@ -151,6 +161,10 @@ could show, all fixed in `crates/cgshim` and each found by reading the manager's
    The shim reports success (there are no capabilities to lock down).
 4. A stale `/run/user/UID` from an earlier killed run makes the generator fail with `File exists`;
    a persistent `/run` bind needs clearing at session start.
+5. **`Failed to pin executor binary ...: Invalid argument`** / `Failed to allocate manager object`
+   (systemd 261, found later in Selkie on an x86_64 emulator with Android 14): `faccessat` with
+   `AT_EMPTY_PATH` needs the `faccessat2` system call, which Android refuses apps before Android 17. The
+   shim asks about `/proc/self/fd/N` instead.
 
 After those: `systemd --user` reaches **`running` in 1.3 s with no failed units and 56 activatable bus
 names**; `systemd-run --user` works and finished units go `inactive`; the image's own `xdg-user-dirs`,
@@ -331,5 +345,4 @@ took five fixes, each found from the manager's own log (`DROIDC_JOURNAL=stderr`,
    units are masked. This one is a diagnosis from the log and the earlier non-systemd runs, not proven by
    a PipeWire debug log.
 
-Still open: `xdg-desktop-portal.service` fails on a dependency (GTK apps wait out portal timeouts); nothing
-here ran on a real device since these changes; the aarch64 shim is built but unexercised under proot.
+Still open: nothing here ran on a real device since these changes; the aarch64 shim is built but unexercised under proot.

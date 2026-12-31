@@ -17,20 +17,23 @@ path = "src/main.rs"
 [dependencies]
 # Kept (unused until the real verifier is swapped into verify_glue.rs).
 droidc-verify = { path = "../droidc-verify" }
+# Patches the guest's loader and libc into the side cache the direct launcher binds (direct.rs).
+elfpatch = { path = "../elfpatch" }
 # The systemd stand-in: tmpfiles.d for `boot.rs` until it runs the image's units itself. Lives in its
 # own repository, pinned by revision; Renovate proposes bumps. To build against a local checkout, see
 # "Working on rookery alongside droidc" in the README.
-rookery = { git = "https://github.com/droidc-dev/rookery", rev = "e72ac5723e6db3690e18d282d3a777643397356c" }
+rookery = { git = "https://github.com/droidc-dev/rookery", rev = "af6c53b52801ac3704ececb8d7b1e64de1d3d056" }
 clap = { version = "4", features = ["derive", "env"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
+aes = "0.8"
 hex = "0.4"
 base64 = "0.22"
 flate2 = "1"
 tar = "0.4"
 zstd = "0.13"
-rustix = { version = "1", features = ["fs", "system", "process", "mm", "pipe", "event", "mount", "thread", "net"] }
+rustix = { version = "1", features = ["fs", "system", "process", "mm", "pipe", "event", "mount", "thread", "net", "time"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-manual-roots-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1.0"

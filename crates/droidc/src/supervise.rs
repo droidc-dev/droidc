@@ -326,6 +326,53 @@ pub(crate) const DEFAULT_IFSHIM: &str = "/usr/lib/droidc/ifshim.so";
 /// `/dev/bus/usb` node the host wrote gets the usbfs fd Android granted (docs/design/usb.md).
 const DEFAULT_USBSHIM: &str = "/usr/lib/droidc/usbshim.so";
 
+/// The Flatpak identity shim (`crates/procshim`, DROIDC_PROCSHIM; empty turns it off): the portals and
+/// the shell read `/proc/PID/root/.flatpak-info` to learn which app a process is, which only the
+/// spawn-server knows of a sandbox it started (#344).
+const DEFAULT_PROCSHIM: &str = "/usr/lib/droidc/procshim.so";
+
+/// The udmabuf shim (`crates/bufshim`, DROIDC_BUFSHIM; empty turns it off): where there is no
+/// `/dev/udmabuf`, software Vulkan's images are handed out as the memfds they are, so a nested
+/// compositor (gamescope) starts without a GPU.
+const DEFAULT_BUFSHIM: &str = "/usr/lib/droidc/bufshim.so";
+
+/// The OpenXR runtime for the guest's apps (`crates/xrshim`, DROIDC_XRSHIM; empty turns it off).
+/// Offered only when the host says where it listens for one (`DROIDC_XR_SOCKET`).
+const DEFAULT_XRSHIM: &str = "/usr/lib/droidc/xrshim.so";
+
+/// The manifest an OpenXR loader reads to find its runtime (`XR_RUNTIME_JSON`).
+fn openxr_manifest(library: &std::path::Path) -> String {
+    serde_json::json!({
+        "file_format_version": "1.0.0",
+        "runtime": { "name": "droidc xrshim", "library_path": library },
+    })
+    .to_string()
+}
+
+/// Points the guest's OpenXR loaders at the host's headset: writes the runtime's manifest into
+/// `dir` and names it in `XR_RUNTIME_JSON`, for everything this supervisor starts. Not when the
+/// host offers no headset, the library isn't installed, or the image chose a runtime itself.
+fn offer_openxr(dir: &std::path::Path) {
+    if std::env::var_os("DROIDC_XR_SOCKET").is_none_or(|s| s.is_empty())
+        || std::env::var_os("XR_RUNTIME_JSON").is_some()
+    {
+        return;
+    }
+    let library = match std::env::var_os("DROIDC_XRSHIM") {
+        Some(v) if v.is_empty() => return,
+        Some(v) => PathBuf::from(v),
+        None => PathBuf::from(DEFAULT_XRSHIM),
+    };
+    if !library.is_file() {
+        return;
+    }
+    let manifest = dir.join("droidc-openxr.json");
+    match fs::write(&manifest, openxr_manifest(&library)) {
+        Ok(()) => std::env::set_var("XR_RUNTIME_JSON", &manifest),
+        Err(e) => eprintln!("warn: could not write {}: {e}", manifest.display()),
+    }
+}
+
 /// `shim` in front of an existing `LD_PRELOAD` list, once.
 fn prepend_preload(shim: &std::path::Path, existing: Option<&str>) -> String {
     let shim = shim.display().to_string();
@@ -378,17 +425,19 @@ pub(crate) fn runs_on_glibc(exe: &std::path::Path) -> bool {
         .is_some_and(|n| n.starts_with("ld-linux"))
 }
 
-/// Puts the guest shims (network interfaces, USB) in front of everything this supervisor starts
-/// (the shell, the buses, the session), when they are installed and the guest is glibc. Done in our
-/// own environment rather than proot's: proot itself is a bionic binary.
+/// Puts the guest shims (network interfaces, USB, udmabuf, Flatpak identity) in front of everything this
+/// supervisor starts (the shell, the buses, the session), when they are installed and the guest is glibc.
+/// Done in our own environment rather than proot's: proot itself is a bionic binary.
 fn preload_shims() {
     if !runs_on_glibc(std::path::Path::new("/bin/sh")) {
         return;
     }
     let mut usb = false;
     for (var, default) in [
+        ("DROIDC_BUFSHIM", DEFAULT_BUFSHIM),
         ("DROIDC_USBSHIM", DEFAULT_USBSHIM),
         ("DROIDC_IFSHIM", DEFAULT_IFSHIM),
+        ("DROIDC_PROCSHIM", DEFAULT_PROCSHIM),
     ] {
         let shim = match std::env::var_os(var) {
             Some(v) if v.is_empty() => continue,
@@ -578,6 +627,16 @@ fn probe_preload(shim: &std::path::Path, prog: &str, args: &[&str], tries: u32) 
 /// pulls the target in once started (it is refused as a manual start itself, not as a dependency).
 const GRAPHICAL_TARGET: &str = "droidc-graphical-session.target";
 
+/// Whether the session's command runs gnome-session, itself or through `phosh-session`, whose compositor
+/// starts it. gnome-session brings `graphical-session.target` up itself and aborts with "A graphical
+/// session is already running!" when it is up before (#349), so droidc must not start it there.
+fn runs_gnome_session(exec: &[String]) -> bool {
+    exec.iter()
+        .flat_map(|a| a.split_whitespace())
+        .filter_map(|w| w.trim_matches(['\'', '"', ';']).rsplit('/').next())
+        .any(|w| matches!(w, "gnome-session" | "phosh-session"))
+}
+
 fn graphical_target_unit() -> &'static str {
     // The pre-target already orders itself before graphical-session.target.
     "[Unit]\nDescription=droidc graphical session\nWants=graphical-session-pre.target\nWants=graphical-session.target\nBefore=graphical-session.target\nPropagatesStopTo=graphical-session.target graphical-session-pre.target\n"
@@ -599,8 +658,8 @@ const PORTAL_BACKENDS: [&str; 2] = [
 /// systemd's default of five starts in ten seconds the unit then gives up for good, and no later call
 /// can start it: every GTK app waits out its 25 s D-Bus call timeout on each portal call during init
 /// (#305). With no limit a start after host-link is up works; host-link also starts a failed portal
-/// itself (see `host_link::restart_portal`), as systemd tells the bus nothing of a start that fails once
-/// its job runs, so dbus-daemon would hold the activation for the apps that asked. Where droidc's store
+/// itself (see `host_link::restart_portal`). [`crate::portal_start`] tells the bus of a start that fails,
+/// which systemd doesn't. Where droidc's store
 /// stands in for the document portal, the keeper serves it before any session starts (see
 /// [`UserServices::serve_documents`]), so the frontend can start before host-link too; these remain
 /// for a keeper that could not.
@@ -609,6 +668,37 @@ const PORTAL_FRONTEND: &str = "xdg-desktop-portal.service";
 const PORTAL_FRONTEND_DROPIN: &str = "droidc-no-start-limit.conf";
 
 const PORTAL_FRONTEND_UNIT: &str = "[Unit]\nStartLimitIntervalSec=0\n";
+
+/// Where the session bus looks for its services, in its order.
+fn service_dirs() -> Vec<PathBuf> {
+    let var = |k: &str| std::env::var_os(k);
+    let listed = var("XDG_DATA_DIRS")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| crate::data_dirs::DEFAULT.into());
+    crate::data_dirs::data_home(&var)
+        .into_iter()
+        .chain(std::env::split_paths(&listed))
+        .chain([PathBuf::from("/usr/share")])
+        .collect()
+}
+
+/// Has the session bus learn at once when a portal can't start (see [`crate::portal_start`]).
+fn offer_portals(runtime: &std::path::Path) -> Result<()> {
+    let droidc = std::env::current_exe().context("droidc's own path")?;
+    crate::portal_start::offer(runtime, &service_dirs(), &droidc)
+}
+
+/// Names the image's desktop to what the bus and the user manager start outside a session, where the
+/// portal finds no backend without it (see [`crate::portal_start::needs_desktop`]). A session names its
+/// own as it starts.
+pub(crate) fn name_portal_desktop(desktop: Option<String>) {
+    let unset = std::env::var_os("XDG_CURRENT_DESKTOP").is_none_or(|v| v.is_empty());
+    if let Some(d) =
+        desktop.filter(|_| unset && crate::portal_start::needs_desktop(&service_dirs()))
+    {
+        std::env::set_var("XDG_CURRENT_DESKTOP", d);
+    }
+}
 
 /// A keeper also serves headless terminals. D-Bus activation must skip display-dependent backends
 /// until a session supplies its display, and stop them when that session ends.
@@ -623,6 +713,9 @@ fn configure_user_units(
         ("podman-auto-update.timer", fake_cgroup),
         ("podman-auto-update.service", fake_cgroup),
         ("xdg-document-portal.service", !fuse_available),
+        // gnome-session's logout ends by restarting the user bus, which here is the container's: its
+        // terminals and droidc's own services are on it too.
+        ("gnome-session-restart-dbus.service", true),
     ] {
         let at = dest.join(name);
         let marker = runtime.join("droidc/masked-units").join(name);
@@ -1207,6 +1300,7 @@ pub(crate) fn start_user_services(
     // The keeper may be its own process: give the buses and their activated services the
     // network-interface shim too (a no-op where its supervisor already did).
     preload_shims();
+    offer_openxr(dir);
     if let Err(e) = ensure_machine_id(std::path::Path::new(MACHINE_ID)) {
         eprintln!("warn: could not initialise {MACHINE_ID}: {e}");
     }
@@ -1301,6 +1395,9 @@ pub(crate) fn start_user_services(
             if !write_graphical_target(dir) {
                 eprintln!("warn: could not write {GRAPHICAL_TARGET}");
             }
+            if let Err(e) = offer_portals(dir) {
+                eprintln!("warn: portals: {e}; apps may wait for one that can't start");
+            }
             start_systemd_user_with_shim(std::path::Path::new(SYSTEMD), shim, dir, 4)
         });
         match started {
@@ -1335,6 +1432,10 @@ pub(crate) fn start_user_services(
                         );
                         svc.bus = format!("unix:path={}", bus.display());
                         std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &svc.bus);
+                        // systemd runs the timers; a host that sets alarms hears of them from this.
+                        if let Some(c) = start_standin("user-timers", "DROIDC_USER_TIMERS") {
+                            svc.children.push(c);
+                        }
                         return Ok(svc);
                     }
                     eprintln!("warn: {why}; stopping systemd --user and starting a bus itself");
@@ -1356,6 +1457,8 @@ pub(crate) fn start_user_services(
         }
     }
     if !svc.systemd {
+        // This bus starts the portals itself.
+        crate::portal_start::withdraw(dir);
         if let Some(c) = start_session_bus(dir) {
             svc.children.push(c);
             svc.owner = Some(svc.children.len() - 1);
@@ -1365,6 +1468,10 @@ pub(crate) fn start_user_services(
                 "DBUS_SESSION_BUS_ADDRESS",
                 format!("unix:path={}", dir.join("bus").display()),
             );
+        }
+        // The image's user manager isn't running: rookery's runs the user's timers.
+        if let Some(c) = start_standin("user-manager", "DROIDC_USER_MANAGER") {
+            svc.children.push(c);
         }
         match std::env::var("DBUS_SESSION_BUS_ADDRESS") {
             Ok(a) => svc.bus = a,
@@ -1431,6 +1538,7 @@ pub fn supervise_with(cmd: &[String], opts: &Opts) -> Result<i32> {
     // Before anything is started (and before any thread): every child inherits it, the
     // container's user services included when this supervisor is the one that starts them.
     preload_shims();
+    offer_openxr(&dir);
     shared_tmp_dirs(&TMP_DIRS.map(std::path::Path::new));
     if let Some(e) = &entry {
         std::env::set_var("XDG_SESSION_TYPE", "wayland");
@@ -1465,6 +1573,7 @@ pub fn supervise_with(cmd: &[String], opts: &Opts) -> Result<i32> {
     if spec.is_some() {
         // Before the compositor picks its display: a dead session's leftovers would push it to the next.
         crate::displays::sweep_and_report(&dir);
+        crate::displays::make_socket_dirs(&crate::displays::x_tmp());
     }
     // The first of these to exit ends the supervisor; the first one's status wins ties.
     let critical = match (&entry, &spec, &opts.session) {
@@ -1504,8 +1613,8 @@ pub fn supervise_with(cmd: &[String], opts: &Opts) -> Result<i32> {
     stop_all(&all, Duration::from_secs(3));
     if spec.is_some() {
         record.end();
-        if user_manager {
-            deactivate_graphical_session();
+        if let Some(s) = &spec {
+            deactivate_graphical_session(GraphicalTarget::of(user_manager, &s.exec));
         }
         crate::displays::sweep_and_report(&dir);
     }
@@ -1599,7 +1708,8 @@ fn start_session(
     }
     // GNOME's settings daemons, once the shell's display is up (#68).
     let gsd = gnome.then(|| std::sync::Arc::clone(services));
-    announce_session_display(dir, &host_display, user_manager, record, gsd);
+    let target = GraphicalTarget::of(user_manager, &exec);
+    announce_session_display(dir, &host_display, target, record, gsd);
     Ok(match spec.renderer {
         Renderer::Wayland => {
             let mut env = entry.compositor_env(std::env::var_os("WLR_BACKENDS").is_some());
@@ -1686,8 +1796,36 @@ impl SessionRecord {
     }
 }
 
+/// Who brings the user manager's `graphical-session.target` up.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GraphicalTarget {
+    /// There is no user manager.
+    None,
+    /// The session's own command ([`runs_gnome_session`]).
+    Session,
+    /// droidc, with [`GRAPHICAL_TARGET`].
+    Droidc,
+}
+
+impl GraphicalTarget {
+    fn of(user_manager: bool, exec: &[String]) -> Self {
+        match (user_manager, runs_gnome_session(exec)) {
+            (false, _) => GraphicalTarget::None,
+            (true, true) => GraphicalTarget::Session,
+            (true, false) => GraphicalTarget::Droidc,
+        }
+    }
+}
+
 /// How long after the session's Wayland socket an X server for it is still looked for.
 const X_WAIT: Duration = Duration::from_secs(60);
+
+/// How long the session's X server gets to take its first client. GNOME Shell lets it once its own
+/// interface is up, which takes a while on a slow device.
+const X_ANSWER: Duration = Duration::from_secs(120);
+
+/// What Mutter puts in the session's environment for X11.
+const X_VARS: [&str; 3] = ["DISPLAY", "XAUTHORITY", "GNOME_SETUP_DISPLAY"];
 
 /// Waits (in the background) for the session compositor's own Wayland socket and passes it to the
 /// session bus's activation environment, so D-Bus-activated apps open in the session rather than on
@@ -1695,7 +1833,7 @@ const X_WAIT: Duration = Duration::from_secs(60);
 fn announce_session_display(
     dir: &std::path::Path,
     host_display: &str,
-    user_manager: bool,
+    target: GraphicalTarget,
     record: &SessionRecord,
     gsd: Option<std::sync::Arc<Services>>,
 ) {
@@ -1727,7 +1865,7 @@ fn announce_session_display(
                         vars.push((k, v));
                     }
                 }
-                // For terminals: the session's display, then its X server once one answers. Kept off
+                // For terminals: the session's display, then its X server once it takes clients. Kept off
                 // the bus's thread, so a stalled bus doesn't keep terminals from it.
                 let (rdir, rended, x_tmp) =
                     (dir.clone(), std::sync::Arc::clone(&ended), x_tmp.clone());
@@ -1739,6 +1877,9 @@ fn announce_session_display(
                     let x_deadline = std::time::Instant::now() + X_WAIT;
                     while std::time::Instant::now() < x_deadline {
                         if let Some(d) = crate::session_env::new_x_display(&x_tmp, &x_before) {
+                            if !x_takes_clients(&d, &x_tmp, &rended) {
+                                return;
+                            }
                             rvars.push(("DISPLAY", d));
                             if let Some(a) = crate::session_env::new_auth_file(&rdir, &auth_before)
                             {
@@ -1772,8 +1913,8 @@ fn announce_session_display(
                         "UpdateActivationEnvironment",
                         &(env,),
                     );
-                    if user_manager {
-                        activate_graphical_session(&c, name.as_str());
+                    if target != GraphicalTarget::None {
+                        activate_graphical_session(&c, &dir, name.as_str(), target);
                     }
                     r
                 });
@@ -1793,6 +1934,77 @@ fn announce_session_display(
             std::thread::sleep(Duration::from_millis(250));
         }
     });
+}
+
+/// Waits for the session's X server on `display` to take a client. False when the session ends first, and
+/// when it hasn't for [`X_ANSWER`] (seconds in `DROIDC_X11_WAIT` replace it in tests): then its display is
+/// also taken back ([`withdraw_x_display`]).
+fn x_takes_clients(display: &str, x_tmp: &std::path::Path, ended: &std::sync::Mutex<bool>) -> bool {
+    let limit = std::env::var("DROIDC_X11_WAIT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .map_or(X_ANSWER, Duration::from_secs);
+    let Some(socket) = crate::session_env::x_socket(display, x_tmp) else {
+        return false;
+    };
+    let started = std::time::Instant::now();
+    loop {
+        let left = limit.saturating_sub(started.elapsed());
+        if crate::displays::x_answers(&socket, left) {
+            return true;
+        }
+        // It hung up: the session is ending, or the compositor starts another.
+        if SessionRecord::active(ended).is_none() {
+            return false;
+        }
+        if started.elapsed() >= limit {
+            withdraw_x_display(display, ended);
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// The session's X server takes no clients, so one that finds `display` in its environment would wait on
+/// it for ever (#342). Takes X11 out of what the bus and the user manager start programs with: they use
+/// Wayland instead, or say at once that there is no display. Terminals are never told of it.
+///
+/// The compositor has it in its own environment, and so do the programs it starts itself.
+fn withdraw_x_display(display: &str, ended: &std::sync::Mutex<bool>) {
+    eprintln!(
+        "warn: the session's X server ({display}) takes no clients: X11 programs won't run in it. The \
+         compositor's messages above may say why"
+    );
+    let connection = zbus::blocking::Connection::session();
+    // Never after the session's end, when the next one's display may be there.
+    let Some(_active) = SessionRecord::active(ended) else {
+        return;
+    };
+    let r = connection.and_then(|c| {
+        // The bus can't unset a variable; an empty DISPLAY is none.
+        let empty: std::collections::HashMap<&str, &str> = X_VARS.map(|k| (k, "")).into();
+        c.call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "UpdateActivationEnvironment",
+            &(empty,),
+        )?;
+        let manager = "org.freedesktop.systemd1";
+        if zbus::blocking::fdo::DBusProxy::new(&c)?.name_has_owner(manager.try_into()?)? {
+            c.call_method(
+                Some(manager),
+                "/org/freedesktop/systemd1",
+                Some("org.freedesktop.systemd1.Manager"),
+                "UnsetEnvironment",
+                &(X_VARS.to_vec(),),
+            )?;
+        }
+        Ok(())
+    });
+    if let Err(e) = r {
+        eprintln!("warn: taking {display} out of the environment: {e}");
+    }
 }
 
 /// `droidc session-manager` (this binary; DROIDC_SESSION_MANAGER replaces it in tests), watched like the
@@ -1843,8 +2055,14 @@ fn start_gsd(services: &Services, x11: bool, vars: &[(&str, String)]) {
 }
 
 /// Tells the user manager which display the session has (units it activates, the portal among them, are
-/// started with the manager's environment, not the bus's) and starts the graphical session target.
-fn activate_graphical_session(c: &zbus::blocking::Connection, display: &str) {
+/// started with the manager's environment, not the bus's) and starts the graphical session target, unless
+/// the session does that itself.
+fn activate_graphical_session(
+    c: &zbus::blocking::Connection,
+    runtime: &std::path::Path,
+    display: &str,
+    target: GraphicalTarget,
+) {
     let mut env = vec![
         format!("WAYLAND_DISPLAY={display}"),
         "XDG_SESSION_TYPE=wayland".to_string(),
@@ -1873,6 +2091,17 @@ fn activate_graphical_session(c: &zbus::blocking::Connection, display: &str) {
                 eprintln!("warn: resetting {unit}: {e}");
             }
         }
+        crate::portal_start::end_outside_session(c, runtime);
+        // A portal that started before this session (a host may let it start with only terminals open)
+        // has no display and chose its backends for no desktop. One that is not running stays that way.
+        let (dest, path, iface, m) = manager("TryRestartUnit");
+        if let Err(e) = c.call_method(dest, path, iface, m.as_str(), &(PORTAL_FRONTEND, "replace"))
+        {
+            eprintln!("warn: restarting {PORTAL_FRONTEND} for the session: {e}");
+        }
+        if target == GraphicalTarget::Session {
+            return Ok(());
+        }
         let (dest, path, iface, m) = manager("StartUnit");
         c.call_method(
             dest,
@@ -1884,6 +2113,9 @@ fn activate_graphical_session(c: &zbus::blocking::Connection, display: &str) {
         .map(|_| ())
     })();
     match r {
+        Ok(()) if target == GraphicalTarget::Session => {
+            eprintln!("note: the session starts graphical-session.target itself, with WAYLAND_DISPLAY={display}")
+        }
         Ok(()) => eprintln!("note: started {GRAPHICAL_TARGET} with WAYLAND_DISPLAY={display}"),
         Err(e) => eprintln!("warn: starting {GRAPHICAL_TARGET}: {e}"),
     }
@@ -1891,30 +2123,126 @@ fn activate_graphical_session(c: &zbus::blocking::Connection, display: &str) {
 
 /// The session is over but the user manager stays (terminals still use it): stop the units the session
 /// started and drop its display from the manager's environment. Best effort.
-fn deactivate_graphical_session() {
+fn deactivate_graphical_session(target: GraphicalTarget) {
+    if target == GraphicalTarget::None {
+        return;
+    }
     const DEST: Option<&str> = Some("org.freedesktop.systemd1");
     const PATH: &str = "/org/freedesktop/systemd1";
     const IFACE: Option<&str> = Some("org.freedesktop.systemd1.Manager");
     let r = zbus::blocking::Connection::session().and_then(|c| {
-        c.call_method(
-            DEST,
-            PATH,
-            IFACE,
-            "StopUnit",
-            &(GRAPHICAL_TARGET, "replace"),
-        )?;
+        if target == GraphicalTarget::Session {
+            end_gnome_session(&c)?;
+        } else {
+            c.call_method(
+                DEST,
+                PATH,
+                IFACE,
+                "StopUnit",
+                &(GRAPHICAL_TARGET, "replace"),
+            )?;
+        }
         c.call_method(
             DEST,
             PATH,
             IFACE,
             "UnsetEnvironment",
-            &(vec!["WAYLAND_DISPLAY", "DISPLAY"],),
+            &([&["WAYLAND_DISPLAY"], &X_VARS[..]].concat(),),
         )
         .map(|_| ())
     });
     if let Err(e) = r {
         eprintln!("warn: stopping {GRAPHICAL_TARGET}: {e}");
     }
+}
+
+/// The target gnome-session's own leader starts at logout: it conflicts with every target of the session.
+const GNOME_SHUTDOWN: &str = "gnome-session-shutdown.target";
+
+/// How long the session's units get to stop once their compositor is gone, before they are killed.
+/// Phosh doesn't leave by itself then, and until it has, the next session finds this one half stopped
+/// and ends at once; systemd would wait a minute and a half.
+const GNOME_STOP_GRACE: Duration = Duration::from_secs(2);
+
+/// How long the end of a session may hold up its supervisor in all.
+const GNOME_STOP_LIMIT: Duration = Duration::from_secs(8);
+
+/// Ends what gnome-session started in the user manager, and waits for it, so the next session starts
+/// from nothing.
+fn end_gnome_session(c: &zbus::blocking::Connection) -> zbus::Result<()> {
+    type Job = (
+        u32,
+        String,
+        String,
+        String,
+        zbus::zvariant::OwnedObjectPath,
+        zbus::zvariant::OwnedObjectPath,
+    );
+    const DEST: Option<&str> = Some("org.freedesktop.systemd1");
+    const PATH: &str = "/org/freedesktop/systemd1";
+    const IFACE: Option<&str> = Some("org.freedesktop.systemd1.Manager");
+    c.call_method(
+        DEST,
+        PATH,
+        IFACE,
+        "StartUnit",
+        &(GNOME_SHUTDOWN, "replace-irreversibly"),
+    )?;
+    let start = std::time::Instant::now();
+    // Since when each unit has been stopping; `None` once it was killed.
+    let mut stopping: std::collections::HashMap<String, Option<std::time::Instant>> =
+        Default::default();
+    while start.elapsed() < GNOME_STOP_LIMIT {
+        let jobs: Vec<Job> = c
+            .call_method(DEST, PATH, IFACE, "ListJobs", &())?
+            .body()
+            .deserialize()?;
+        if !jobs.iter().any(|(_, unit, ..)| unit == GNOME_SHUTDOWN) {
+            return Ok(());
+        }
+        for (_, unit, kind, state, _, path) in &jobs {
+            if kind != "stop" || state != "running" || !unit.ends_with(".service") {
+                continue;
+            }
+            let since = stopping
+                .entry(unit.clone())
+                .or_insert_with(|| Some(std::time::Instant::now()));
+            if since.is_none_or(|s| s.elapsed() < GNOME_STOP_GRACE) {
+                continue;
+            }
+            *since = None;
+            // Only the session's: a unit someone else is stopping keeps its own time.
+            let part_of: Vec<String> = c
+                .call_method(
+                    DEST,
+                    path.as_str(),
+                    Some("org.freedesktop.DBus.Properties"),
+                    "Get",
+                    &("org.freedesktop.systemd1.Unit", "PartOf"),
+                )
+                .and_then(|m| m.body().deserialize::<zbus::zvariant::OwnedValue>())
+                .ok()
+                .and_then(|v| v.try_into().ok())
+                .unwrap_or_default();
+            if part_of_session(&part_of) {
+                eprintln!("note: {unit} did not stop with its session, killing it");
+                c.call_method(DEST, PATH, IFACE, "KillUnit", &(unit, "all", 9i32))?;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    eprintln!(
+        "warn: the session's units were still stopping after {}s",
+        GNOME_STOP_LIMIT.as_secs()
+    );
+    Ok(())
+}
+
+/// Whether a unit's `PartOf=` ties it to a graphical session's targets.
+fn part_of_session(part_of: &[String]) -> bool {
+    part_of
+        .iter()
+        .any(|u| u.starts_with("gnome-session") || u.starts_with("graphical-session"))
 }
 
 /// Names of the Wayland sockets (`wayland-N`) in `dir`.
@@ -2205,6 +2533,16 @@ pub(crate) static CHILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_openxr_manifest_names_the_runtime_library() {
+        let m: serde_json::Value = serde_json::from_str(&openxr_manifest(std::path::Path::new(
+            "/usr/lib/droidc/xrshim.so",
+        )))
+        .unwrap();
+        assert_eq!(m["file_format_version"], "1.0.0");
+        assert_eq!(m["runtime"]["library_path"], "/usr/lib/droidc/xrshim.so");
+    }
     use std::os::unix::net::UnixListener;
 
     #[test]
@@ -2498,6 +2836,20 @@ mod tests {
         assert_eq!(
             fs::read_to_string(portal).unwrap(),
             "[Service]\nExecStart=/bin/true\n"
+        );
+    }
+
+    #[test]
+    fn a_gnome_logout_does_not_restart_the_containers_bus() {
+        let d = tempfile::tempdir().unwrap();
+        configure_user_units(d.path(), false, true).unwrap();
+        assert_eq!(
+            fs::read_link(
+                d.path()
+                    .join("systemd/user/gnome-session-restart-dbus.service")
+            )
+            .unwrap(),
+            std::path::Path::new("/dev/null")
         );
     }
 
@@ -2870,6 +3222,37 @@ mod tests {
         let up = wait_for_socket(&path, Duration::from_secs(10));
         let answered = up && bus_answers(&path, Duration::from_secs(10));
         assert!(up && answered);
+    }
+
+    #[test]
+    fn sessions_that_run_gnome_session_own_the_graphical_target() {
+        let runs =
+            |a: &[&str]| runs_gnome_session(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(runs(&["env", "WLR_BACKENDS=wayland", "phosh-session"]));
+        assert!(runs(&["/usr/bin/gnome-session", "--session=gnome"]));
+        assert!(runs(&["phoc", "-C", "/r/phoc.ini", "-E", "phosh-session"]));
+        assert!(runs(&["sh", "-c", "exec '/usr/bin/gnome-session'"]));
+        assert!(!runs(&["gnome-shell", "--headless"]));
+        assert!(!runs(&["startplasma-wayland"]));
+        assert!(!runs(&["env", "X=1", "gnome-session-quit"]));
+
+        let phosh = ["phosh-session".to_string()];
+        assert_eq!(GraphicalTarget::of(true, &phosh), GraphicalTarget::Session);
+        assert_eq!(GraphicalTarget::of(false, &phosh), GraphicalTarget::None);
+        assert_eq!(
+            GraphicalTarget::of(true, &["gnome-shell".to_string()]),
+            GraphicalTarget::Droidc
+        );
+    }
+
+    #[test]
+    fn only_the_sessions_units_are_killed_when_it_ends() {
+        let part_of =
+            |a: &[&str]| part_of_session(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(part_of(&["gnome-session-initialized.target"]));
+        assert!(part_of(&["graphical-session.target"]));
+        assert!(!part_of(&[]));
+        assert!(!part_of(&["podman.target"]));
     }
 
     #[test]
@@ -3402,8 +3785,16 @@ mod tests {
                 fs::create_dir_all(xtmp.join(".X11-unix")).unwrap();
                 let w = UnixListener::bind(run2.join("wayland-1")).unwrap();
                 let x = UnixListener::bind(xtmp.join(".X11-unix/X0")).unwrap();
+                // Mutter's own, which is not for the session's programs.
+                let own = UnixListener::bind(xtmp.join(".X11-unix/X1")).unwrap();
+                let server = x.try_clone().unwrap();
+                std::thread::spawn(move || {
+                    for mut c in server.incoming().flatten() {
+                        let _ = std::io::Write::write_all(&mut c, &[0]);
+                    }
+                });
                 std::thread::sleep(Duration::from_millis(2500));
-                (w, x)
+                (w, x, own)
             });
             std::env::set_var("XDG_CURRENT_DESKTOP", "GNOME");
             let opts = session_opts(d.path(), spec.clone());
@@ -3435,7 +3826,7 @@ mod tests {
             );
 
             // A terminal (no display of its own) started while that session runs gets its display.
-            let (w, x) = opened.join().unwrap();
+            let (w, x, own) = opened.join().unwrap();
             crate::session_env::write(
                 &run,
                 1,
@@ -3459,7 +3850,7 @@ mod tests {
                 "wayland-1 :0 GNOME"
             );
             // Once the session is gone its record means nothing.
-            drop((w, x));
+            drop((w, x, own));
             assert_eq!(supervise(&["sh".into(), "-c".into(), show]).unwrap(), 0);
             assert_eq!(fs::read_to_string(&term).unwrap().trim(), "");
             let _ = fs::remove_file(crate::session_env::path(&run));

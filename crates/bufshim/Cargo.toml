@@ -1,0 +1,19 @@
+[package]
+name = "bufshim"
+description = "LD_PRELOAD shim that stands in for /dev/udmabuf, so software Vulkan can hand its images to a compositor on Android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Loaded into the guest's processes, so it is built for the guest's libc (glibc), not the host's:
+# cargo zigbuild --release --target {aarch64,x86_64}-unknown-linux-gnu.2.28 -p bufshim
+[lib]
+name = "bufshim"
+crate-type = ["cdylib"]
+
+[dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+libc = "0.2"

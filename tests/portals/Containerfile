@@ -1,0 +1,9 @@
+# A guest for tests/portals.sh: a systemd image with the portal frontend, the GNOME and GTK backends,
+# and GTK 4. weston stands in for Selkie's compositor and for a session's.
+FROM docker.io/library/ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+RUN apt-get update \
+  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    adwaita-icon-theme dbus-daemon dbus-user-session gir1.2-gtk-4.0 libglib2.0-bin python3-gi systemd \
+    weston xdg-desktop-portal xdg-desktop-portal-gnome xdg-desktop-portal-gtk \
+  && rm -rf /var/lib/apt/lists/*
+COPY gtk-app.py /usr/local/bin/gtk-app

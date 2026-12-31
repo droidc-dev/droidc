@@ -82,8 +82,10 @@ jobs:
     strategy:
       matrix:
         include:
-          - { runner: ubuntu-latest, arch: x86_64 }
-          - { runner: ubuntu-24.04-arm, arch: aarch64 }
+          - { runner: ubuntu-latest, arch: x86_64, musl: x86_64-unknown-linux-musl, gnu: x86_64-unknown-linux-gnu }
+          - { runner: ubuntu-24.04-arm, arch: aarch64, musl: aarch64-unknown-linux-musl, gnu: aarch64-unknown-linux-gnu }
+          # 32-bit ARM (a Wear OS watch): cross-built, and run under qemu's user emulation.
+          - { runner: ubuntu-latest, arch: armv7, musl: armv7-unknown-linux-musleabihf, gnu: armv7-unknown-linux-gnueabihf, run: qemu-arm }
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -98,23 +100,37 @@ jobs:
         run: sed -i "0,/^version = \".*\"/s//version = \"$VERSION\"/" Cargo.toml && grep -m1 '^version' Cargo.toml
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          targets: ${{ matrix.arch }}-unknown-linux-musl,${{ matrix.arch }}-unknown-linux-gnu
+          targets: ${{ matrix.musl }},${{ matrix.gnu }}
       - run: pip install --break-system-packages ziglang==0.13.0 cargo-zigbuild
+      - if: matrix.run != ''
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user
       - name: Build
         run: |
           set -euo pipefail
           mkdir -p dist
-          cargo zigbuild --release --target "$MATRIX_ARCH-unknown-linux-musl" -p droidc
-          f=target/$MATRIX_ARCH-unknown-linux-musl/release/droidc
+          cargo zigbuild --release --target "$MUSL" -p droidc
+          f=target/$MUSL/release/droidc
           file "$f" | grep -q 'statically linked'
-          "$f" --version | grep -F "$VERSION"
+          $RUN "$f" --version | grep -F "$VERSION"
           cp "$f" "dist/droidc-$MATRIX_ARCH-linux-musl"
-          for shim in cgshim ifshim usbshim; do
-            cargo zigbuild --release --target "$MATRIX_ARCH-unknown-linux-gnu.2.28" -p "$shim"
-            cp "target/$MATRIX_ARCH-unknown-linux-gnu/release/lib$shim.so" "dist/$shim-$MATRIX_ARCH.so"
+          for shim in cgshim ifshim usbshim procshim bufshim xrshim; do
+            cargo zigbuild --release --target "$GNU.2.28" -p "$shim"
+            cp "target/$GNU/release/lib$shim.so" "dist/$shim-$MATRIX_ARCH.so"
           done
+          # The direct launcher and its hook: 64-bit only.
+          if [ "$MATRIX_ARCH" != armv7 ]; then
+            rustup target add "$MATRIX_ARCH-unknown-none"
+            f=$(scripts/build-launch.sh "$MATRIX_ARCH")
+            file "$f" | grep -q 'statically linked'
+            cp "$f" "dist/droidc-launch-$MATRIX_ARCH"
+            cargo zigbuild --release --target "$GNU.2.28" -p guesthook
+            cp "target/$GNU/release/libguesthook.so" "dist/guesthook-$MATRIX_ARCH.so"
+          fi
         env:
           MATRIX_ARCH: ${{ matrix.arch }}
+          MUSL: ${{ matrix.musl }}
+          GNU: ${{ matrix.gnu }}
+          RUN: ${{ matrix.run }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-musl-${{ matrix.arch }}
@@ -138,19 +154,22 @@ jobs:
         run: sed -i "0,/^version = \".*\"/s//version = \"$VERSION\"/" Cargo.toml && grep -m1 '^version' Cargo.toml
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          targets: aarch64-linux-android,x86_64-linux-android
+          targets: aarch64-linux-android,x86_64-linux-android,armv7-linux-androideabi
       - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
         id: ndk
         with:
           ndk-version: r27c
       - run: cargo install cargo-ndk --locked
-      - name: Build both ABIs
+      - name: Build every ABI
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
         run: |
           set -euo pipefail
-          cargo ndk -t arm64-v8a -t x86_64 --platform 26 build --release -p droidc
+          cargo ndk -t arm64-v8a -t x86_64 -t armeabi-v7a --platform 26 build --release -p droidc
           mkdir -p dist
+          f=target/armv7-linux-androideabi/release/droidc
+          file "$f" | grep -q 'ELF 32-bit.*ARM.*interpreter /system/bin/linker,'
+          cp "$f" dist/droidc-armv7-linux-android
           for t in aarch64 x86_64; do
             f=target/$t-linux-android/release/droidc
             file "$f" | grep -q 'linker64'
@@ -214,7 +233,14 @@ jobs:
       - uses: oras-project/setup-oras@22ce207df3b08e061f537244349aac6ae1d214f6 # v1.2.4
         with:
           version: 1.2.3
-      - uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
+      # It downloads from GitHub several times and gives up at the first refusal, so it gets a second go.
+      - id: cosign
+        continue-on-error: true
+        uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
+        with:
+          cosign-release: v2.6.6
+      - if: steps.cosign.outcome == 'failure'
+        uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
         with:
           cosign-release: v2.6.6
       - name: Log in to GHCR
@@ -259,7 +285,14 @@ jobs:
       - uses: oras-project/setup-oras@22ce207df3b08e061f537244349aac6ae1d214f6 # v1.2.4
         with:
           version: 1.2.3
-      - uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
+      # It downloads from GitHub several times and gives up at the first refusal, so it gets a second go.
+      - id: cosign
+        continue-on-error: true
+        uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
+        with:
+          cosign-release: v2.6.6
+      - if: steps.cosign.outcome == 'failure'
+        uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
         with:
           cosign-release: v2.6.6
       - name: Log in to GHCR

@@ -52,7 +52,17 @@ pub fn shim(args: &[String]) -> i32 {
     code
 }
 
-pub const SCHEMES: [&str; 6] = ["http", "https", "mailto", "tel", "sms", "geo"];
+/// `android-app://<package>` opens that Android app at its launcher entry: the host starts only the
+/// package's own launch activity, so it carries no data and can't reach inside an app.
+pub const SCHEMES: [&str; 7] = [
+    "http",
+    "https",
+    "mailto",
+    "tel",
+    "sms",
+    "geo",
+    "android-app",
+];
 
 /// The URI's scheme if Android should open it.
 pub fn allowed(uri: &str) -> Option<&'static str> {
@@ -349,6 +359,10 @@ mod tests {
         assert_eq!(allowed("mailto:a@example.org"), Some("mailto"));
         assert_eq!(allowed("tel:+15551234"), Some("tel"));
         assert_eq!(allowed("geo:40.7,-111.9"), Some("geo"));
+        assert_eq!(
+            allowed("android-app://org.example.app"),
+            Some("android-app")
+        );
         assert_eq!(allowed("file:///etc/passwd"), None);
         assert_eq!(allowed("intent://x#Intent;end"), None);
         assert_eq!(allowed("https:"), None);

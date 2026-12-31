@@ -20,9 +20,18 @@ source=${DROIDC_ARTIFACT_SOURCE:-https://github.com/droidc-dev/droidc}
 created=${DROIDC_ARTIFACT_CREATED:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}
 licenses=${DROIDC_ARTIFACT_LICENSES:-MIT}
 
-for arch in aarch64 x86_64; do
+for arch in aarch64 x86_64 armv7; do
   for file in "droidc-$arch-linux-android" "droidc-$arch-linux-musl" \
-    "cgshim-$arch.so" "ifshim-$arch.so" "usbshim-$arch.so"; do
+    "cgshim-$arch.so" "ifshim-$arch.so" "usbshim-$arch.so" "procshim-$arch.so" "bufshim-$arch.so" "xrshim-$arch.so"; do
+    if [ ! -f "$dist/$file" ]; then
+      echo "Missing engine file: $dist/$file" >&2
+      exit 1
+    fi
+  done
+done
+# The direct launcher and its hook: 64-bit only (docs/design/direct-launcher.md).
+for arch in aarch64 x86_64; do
+  for file in "droidc-launch-$arch" "guesthook-$arch.so"; do
     if [ ! -f "$dist/$file" ]; then
       echo "Missing engine file: $dist/$file" >&2
       exit 1
@@ -61,24 +70,33 @@ blob_descriptor() {
 printf '{}' > "$tmp/config"
 blob_descriptor "$tmp/config" application/vnd.oci.empty.v1+json > "$tmp/config.json"
 : > "$tmp/manifests.jsonl"
-for arch in aarch64 x86_64; do
+for arch in aarch64 x86_64 armv7; do
+  variant=
   case "$arch" in
     aarch64) platform=arm64 ;;
     x86_64) platform=amd64 ;;
+    # 32-bit ARM with hard float, as Docker and Debian's armhf name it.
+    armv7) platform=arm variant=v7 ;;
   esac
   : > "$tmp/layers.jsonl"
   blob_descriptor "$dist/droidc-$arch-linux-android" application/octet-stream libdroidc.so >> "$tmp/layers.jsonl"
   blob_descriptor "$dist/droidc-$arch-linux-musl" application/octet-stream libdroidc-guest.so >> "$tmp/layers.jsonl"
-  for shim in cgshim ifshim usbshim; do
+  for shim in cgshim ifshim usbshim procshim bufshim xrshim; do
     blob_descriptor "$dist/$shim-$arch.so" application/octet-stream "lib$shim.so" >> "$tmp/layers.jsonl"
   done
+  if [ "$arch" != armv7 ]; then
+    blob_descriptor "$dist/droidc-launch-$arch" application/octet-stream libdroidc-launch.so >> "$tmp/layers.jsonl"
+    blob_descriptor "$dist/guesthook-$arch.so" application/octet-stream libguesthook.so >> "$tmp/layers.jsonl"
+  fi
   jq -n --slurpfile config "$tmp/config.json" --slurpfile layers "$tmp/layers.jsonl" \
     --slurpfile annotations "$tmp/annotations.json" \
     '{schemaVersion:2,mediaType:"application/vnd.oci.image.manifest.v1+json",
       artifactType:"application/vnd.droidc.engine.v1",config:$config[0],layers:$layers,
       annotations:$annotations[0]}' > "$tmp/manifest.json"
   blob_descriptor "$tmp/manifest.json" application/vnd.oci.image.manifest.v1+json \
-    | jq -c --arg arch "$platform" '. + {platform:{os:"android",architecture:$arch}}' >> "$tmp/manifests.jsonl"
+    | jq -c --arg arch "$platform" --arg variant "$variant" \
+      '. + {platform:({os:"android",architecture:$arch} + (if $variant == "" then {} else {variant:$variant} end))}' \
+      >> "$tmp/manifests.jsonl"
 done
 
 jq -n --slurpfile manifests "$tmp/manifests.jsonl" --slurpfile annotations "$tmp/annotations.json" \

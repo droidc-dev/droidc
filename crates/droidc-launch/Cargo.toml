@@ -1,0 +1,23 @@
+[package]
+name = "droidc-launch"
+description = "Runs a guest program without proot: maps it itself and answers its path and identity system calls in-process"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+# No dependencies, and no std: the shipped binary is freestanding (see src/main.rs and
+# scripts/build-launch.sh). On a hosted target the library builds for its unit tests and the binary is a
+# stub.
+[lib]
+name = "droidc_launch"
+
+[[bin]]
+name = "droidc-launch"
+path = "src/main.rs"
+test = false
+
+[dev-dependencies]
+libc = "0.2"

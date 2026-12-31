@@ -126,6 +126,17 @@ impl ImageRef {
 
 // ---------------------------------------------------------------- OCI documents
 
+/// Whether an index entry's `variant` is one `arch` runs: `arm64` is v8, and 32-bit `arm` here is
+/// ARMv7 with hard float (Debian's armhf, `linux/arm/v7`), which an ARMv5 or ARMv6 image is not built
+/// for and an ARMv8 one may not run on.
+fn variant_fits(arch: &str, variant: Option<&str>) -> bool {
+    match (arch, variant.filter(|v| !v.is_empty())) {
+        ("arm64", v) => matches!(v, None | Some("v8")),
+        ("arm", v) => matches!(v, None | Some("v7")),
+        _ => true,
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct PlatformDesc {
     pub architecture: String,
@@ -593,8 +604,7 @@ impl Registry {
                     d.platform.as_ref().map(|p| {
                         p.os == plat.os
                             && p.architecture == *want
-                            && (want != "arm64"
-                                || matches!(p.variant.as_deref(), None | Some("") | Some("v8")))
+                            && variant_fits(want, p.variant.as_deref())
                     }) == Some(true)
                 })
                 .ok_or_else(|| {
@@ -835,6 +845,16 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_index_entry_is_taken_only_for_a_variant_the_machine_runs() {
+        assert!(variant_fits("arm64", None) && variant_fits("arm64", Some("v8")));
+        assert!(variant_fits("arm", None) && variant_fits("arm", Some("")));
+        assert!(variant_fits("arm", Some("v7")));
+        assert!(!variant_fits("arm", Some("v5")) && !variant_fits("arm", Some("v6")));
+        assert!(!variant_fits("arm", Some("v8")));
+        assert!(variant_fits("amd64", Some("v2")));
+    }
 
     #[test]
     fn parse_refs() {

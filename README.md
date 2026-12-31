@@ -38,6 +38,11 @@ cargo ndk -t arm64-v8a -t x86_64 --platform 26 build --release -p droidc
 # -> target/aarch64-linux-android/release/droidc, target/x86_64-linux-android/release/droidc
 ```
 
+For a device whose programs are 32-bit ARM (most Wear OS watches), add the target
+`armv7-linux-androideabi` and `-t armeabi-v7a`; the guest side is `armv7-unknown-linux-musleabihf` and
+the shims `armv7-unknown-linux-gnueabihf`. CI builds these and runs the static binary under qemu; no
+integration test runs there, and nothing 32-bit has run on a device yet.
+
 `zig cc` is the C compiler for `ring` and `zstd-sys`; it needs no musl-gcc packages and no NDK, and
 works the same on x86_64 and arm64 GitHub runners (see `.github/workflows/ci.yml`).
 
@@ -83,6 +88,8 @@ droidc supervise --session --width 1920 --height 1200   # inside the guest: the 
 droidc session set --renderer screencast --exec '["gnome-shell","--headless"]' \
   --services '[["pipewire"],["wireplumber"]]' --name GNOME   # for images without session labels
 sudo droidc --root ~/droidc enter -- bash -l   # with root: namespaces + chroot instead of proot
+droidc-launch -r ~/droidc/current/rootfs -0 -w / -- /bin/sh   # without proot or root: the direct launcher (docs/design/direct-launcher.md)
+sudo droidc --root ~/droidc enter --seal -- bash -l   # the same, sealed: root only inside
 sudo droidc --root ~/droidc fix-ownership [--undo]   # apply the image's owners/setuid (root only from then on)
 sudo droidc --root ~/droidc switch <ref> --apply-ownership   # same, for the deployment switch activates
 ```

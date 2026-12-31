@@ -38,6 +38,90 @@ OUT=$(run_in /usr/bin/cat /etc/os-release)
 echo "$OUT" | grep -q 'CentOS Stream' || fail "proot cat"
 run_in /usr/bin/true || fail "proot true (hard-linked binary)"
 
+# The direct launcher (crates/droidc-launch) on the same deployment: the image's own shell, rpm and
+# dnf, started from `shell-spec --launcher direct` the way Selkie starts them. No proot, no root.
+if [ -n "${DROIDC_LAUNCH_BIN:-}" ]; then
+  echo "== run in the deployment (direct launcher)"
+  LAUNCH=$(readlink -f "$DROIDC_LAUNCH_BIN")
+  SPEC=$(J shell-spec --launcher direct)
+  echo "$SPEC" | jq -e '.ok and .data.launcher.kind == "direct" and .data.launcher.requires_root == false
+    and .data.launcher.link2symlink == true and .data.launcher.hook == "/usr/lib/droidc/guesthook.so"
+    and (.data.launcher.patched | length >= 2) and (.data.shims | index("/usr/bin/sudo"))' >/dev/null \
+    || fail "shell-spec --launcher direct: $SPEC"
+  echo "$SPEC" | jq -c '.data.launcher'
+  # Patched copies of the loader and libc are bound over the image's own, which stay as they were.
+  while IFS=$'\t' read -r host guest; do
+    [ -f "$host" ] || fail "direct: no patched copy at $host"
+    case "$host" in "$ROOT_REAL"/direct/*) ;; *) fail "direct: $host is not in the side cache" ;; esac
+    if cmp -s "$host" "$(readlink -f "$ROOT/current/rootfs$guest")"; then fail "direct: $guest was not patched"; fi
+    case "$guest" in /usr/lib64/* | /usr/lib/*) ;; *) fail "direct: $guest is not where the guest sees its loader and libc" ;; esac
+    # The guest reads the patched copy through that name.
+    direct_plain=("$LAUNCH" --link2symlink -r "$ROOT/current/rootfs" -b "$host:$guest" -b /proc)
+    [ "$("${direct_plain[@]}" -- /usr/bin/sha256sum "$guest" | cut -d ' ' -f 1)" = "$(sha256sum "$host" | cut -d ' ' -f 1)" ] \
+      || fail "direct: the guest does not read the patched $guest"
+  done < <(echo "$SPEC" | jq -r '.data.launcher.patched[] as $g | .data.binds[] | select(.guest == $g) | [.host, .guest] | @tsv')
+  # New hard links get the prefix this proot reads (see DROIDC_L2S_PREFIX above); Selkie's are Termux's.
+  DIRECT=("$LAUNCH" --link2symlink --l2s-prefix "$DROIDC_L2S_PREFIX" -0 -r "$(echo "$SPEC" | jq -r .data.rootfs)" -w /)
+  while IFS=$'\t' read -r host guest; do
+    DIRECT+=(-b "$host:$guest")
+  done < <(echo "$SPEC" | jq -r '.data.binds[] | [.host, .guest] | @tsv')
+  DIRECT+=(-b /dev -b /proc -b /sys)
+  if [ -n "${DROIDC_GUESTHOOK:-}" ]; then
+    DIRECT+=(-b "$(readlink -f "$DROIDC_GUESTHOOK"):/usr/lib/droidc/guesthook.so" --hook /usr/lib/droidc/guesthook.so)
+  fi
+  direct() { "${DIRECT[@]}" -- "$@"; }
+  OUT=$(direct /usr/bin/cat /etc/os-release) || fail "direct cat"
+  echo "$OUT" | grep -q 'CentOS Stream' || fail "direct cat: $OUT"
+  direct /usr/bin/true || fail "direct true (hard-linked binary)"
+  [ "$(direct /bin/sh -c 'id -u; readlink /proc/self/exe')" = "0
+$(direct /usr/bin/readlink -f /usr/bin/readlink)" ] || fail "direct: identity and /proc/self/exe"
+  N=$(direct /bin/sh -c 'rpm -qa | wc -l') || fail "direct rpm -qa"
+  [ "$N" -gt 100 ] || fail "direct rpm -qa: $N packages"
+  OUT=$(direct /usr/bin/rpm -q glibc bash) || fail "direct rpm -q"
+  echo "$OUT" | grep -q '^glibc-' || fail "direct rpm -q: $OUT"
+  # dnf (Python) wants its log directory; a new container's /var has none yet.
+  direct /usr/bin/mkdir -p /var/log || fail "direct mkdir"
+  OUT=$(direct /usr/bin/dnf --version) || fail "direct dnf --version: $OUT"
+  echo "$OUT" | head -n1
+  OUT=$(direct /usr/bin/dnf repolist --cacheonly) || fail "direct dnf repolist"
+  echo "$OUT" | grep -q 'baseos' || fail "direct dnf repolist: $OUT"
+  # State written through the launcher lands in the container's /var, outside the deployment.
+  OUT=$(direct /bin/sh -c 'mkdir -p /var/tmp/direct && echo written > /var/tmp/direct/probe && mv /var/tmp/direct/probe /var/tmp/direct/moved && cat /var/tmp/direct/moved') \
+    || fail "direct write"
+  [ "$OUT" = written ] || fail "direct write: $OUT"
+  [ "$(cat "$ROOT/var/tmp/direct/moved")" = written ] || fail "direct: the write is not in the container's /var"
+  # Hard links: made as proot's link2symlink makes them (Android refuses link(2) to an app), so that
+  # the two launchers read each other's.
+  OUT=$(direct /bin/sh -c 'cd /var/tmp/direct && echo linked > a && ln a b && ln b c && stat -c "%h %F" a c && rm a && stat -c %h b && cat c') \
+    || fail "direct hard links"
+  [ "$OUT" = "3 regular file
+3 regular file
+2
+linked" ] || fail "direct hard links: $OUT"
+  [ "$(readlink "$ROOT/var/tmp/direct/b")" = "$ROOT_REAL/var/tmp/direct/${DROIDC_L2S_PREFIX}a0001" ] \
+    || fail "direct: a hard link is not a link2symlink chain: $(readlink "$ROOT/var/tmp/direct/b")"
+  # (Ubuntu's proot has no link2symlink to compare with; Selkie's emulator test runs both launchers
+  # on one tree.)
+  OUT=$(direct /bin/sh -c 'cd /var/tmp/direct && rm b c && ls -A') || fail "direct: removing hard links"
+  [ "$OUT" = moved ] || fail "direct: hard links left files behind: $OUT"
+  rm -rf "$ROOT/var/tmp/direct" "$ROOT/var/log"
+  # dnf and Flatpak, whole: tests/guest-packages.sh in the guest. Flatpak's sandboxes are started by
+  # the spawner on the host, with this same launcher, as in Selkie.
+  SPAWNER="droidc-ci-$$"
+  PKG=("${DIRECT[@]}" -b "$D:/usr/bin/droidc" -b "$(readlink -f /etc/resolv.conf):/etc/resolv.conf"
+    -b "$(readlink -f "$(dirname "$0")/guest-packages.sh"):/run/guest-packages.sh")
+  while read -r shim; do PKG+=(-b "$D:$shim"); done < <(echo "$SPEC" | jq -r '.data.shims[]')
+  "$D" spawn-server --socket "$SPAWNER" -- "${PKG[@]}" 2> "$ROOT.spawner.log" &
+  SPAWNER_PID=$!
+  OUT=$(env -i PATH=/usr/bin:/usr/sbin TERM=dumb DROIDC_SPAWNER="$SPAWNER" \
+    ${https_proxy:+https_proxy="$https_proxy"} "${PKG[@]}" -- /bin/bash /run/guest-packages.sh 2>&1) \
+    || { echo "$OUT"; tail -n 5 "$ROOT.spawner.log"; kill "$SPAWNER_PID"; fail "direct: dnf and Flatpak"; }
+  kill "$SPAWNER_PID"; wait "$SPAWNER_PID" 2>/dev/null || true
+  echo "$OUT"
+  [ "$(echo "$OUT" | tail -n1)" = PACKAGES-OK ] || fail "direct: dnf and Flatpak"
+  echo "direct launcher: $N packages listed"
+fi
+
 echo "== /usr is read-only in the guest (plain proot and Selkie's -i uid:gid); /etc is not"
 G=(env PROOT_NO_SECCOMP=1 proot -r "$ROOT/current/rootfs" -w /)
 if "${G[@]}" /usr/bin/true 2>/dev/null; then
