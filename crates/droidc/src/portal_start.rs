@@ -63,6 +63,9 @@ const DEADLINE: Duration = Duration::from_secs(115);
 /// is not tried again for this long, as each try takes a good part of a second.
 const FAILED_RECENTLY: Duration = Duration::from_secs(2);
 
+/// How long units get to end, at most.
+const SETTLE: Duration = Duration::from_secs(5);
+
 /// What a D-Bus service file says about starting its name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Service {
@@ -412,8 +415,15 @@ pub fn display_is_up(runtime: &Path, bus: impl FnOnce() -> zbus::Result<Connecti
     if fs::remove_file(&note).is_err() {
         return false;
     }
-    // The backends failed for want of a display, a moment ago perhaps (see [`just_failed`]).
+    // The backends failed for want of a display, a moment ago perhaps (see [`just_failed`]). One that is
+    // still ending has no failure to forget yet: on a guest's cgroup tree that takes a while.
+    let deadline = Instant::now() + SETTLE;
     for failed in outside_session_units(runtime) {
+        while property::<String>(&c, &failed, "ActiveState").is_ok_and(|s| s == "deactivating")
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let _ = c.call_method(
             SYSTEMD,
             MANAGER_PATH,
@@ -438,9 +448,9 @@ pub fn display_is_up(runtime: &Path, bus: impl FnOnce() -> zbus::Result<Connecti
     restarted
 }
 
-/// Waits until the user manager is done with the jobs it has for `units`, within a few seconds.
+/// Waits until the user manager is done with the jobs it has for `units`, within [`SETTLE`].
 fn wait_for_jobs(c: &Connection, units: &[String]) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + SETTLE;
     while units.iter().any(|u| queued(c, u)) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }

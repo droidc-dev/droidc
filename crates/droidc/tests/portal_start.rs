@@ -114,8 +114,11 @@ impl Manager {
     }
 
     fn reset_failed_unit(&self, name: String) {
+        // As systemd: only a unit that has failed is reset, not one that is about to have.
         if let Some(s) = self.0.lock().unwrap().state.get_mut(&name) {
-            s.0 = "inactive";
+            if s.0 == "failed" {
+                s.0 = "inactive";
+            }
         }
     }
 
@@ -396,7 +399,22 @@ fn a_portal_from_before_the_display_starts_again_once() {
     assert!(!up(), "there is no display yet");
     assert!(restarted().is_empty());
     let display = std::os::unix::net::UnixListener::bind(guest.run().join("wayland-0")).unwrap();
+    // The backend's unit is still ending, and fails while the portal is about to start again.
+    let set = |units: &Shared, state| {
+        units
+            .lock()
+            .unwrap()
+            .state
+            .insert(OUTSIDE.into(), (state, monotonic_us()));
+    };
+    set(&guest.units, "deactivating");
+    let units = guest.units.clone();
+    let ending = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        set(&units, "failed");
+    });
     assert!(up());
+    ending.join().unwrap();
     assert!(!up(), "an app's dialogs outlive the next app's start");
     assert_eq!(restarted(), [PORTAL_OUTSIDE]);
     // The backend is tried again at once, though it failed a moment ago.
