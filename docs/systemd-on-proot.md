@@ -89,10 +89,14 @@ caller waits out its own 25 s timeout, and the portal frontend asks for its back
 starts (#305). So the bus starts the frontend and the backends through `droidc portal-start`, with
 transient service files in `$XDG_RUNTIME_DIR/dbus-1/services`: it has systemd start the unit, waits for
 the name, and exits when the unit can't take it, which the bus reports at once. Outside a graphical
-session it starts `droidc-outside-session-<unit>` in place of a backend's own unit, which wants a session.
-Those stop when a session starts. An image with no GTK backend (Plasma's) also gets its default session's
-`XDG_CURRENT_DESKTOP` there, without which the frontend finds no backend. `tests/portals.sh` checks this
-in a guest.
+session it starts `droidc-outside-session-<unit>` in place of the frontend's or a backend's own unit, which
+wants a session (`xdg-desktop-portal.service` has `Requisite=graphical-session.target` since 1.21, though
+Ubuntu's doesn't; #399). Those stop when a session starts. The frontend asks for its backends only as it
+starts, so one that started before any display (only terminals open) has none that need one, Settings and
+FileChooser among them: `droidc supervise` has it start again for the first app that comes with a display.
+An image with no GTK backend (Plasma's) also gets its default session's `XDG_CURRENT_DESKTOP` there,
+without which the frontend finds no backend. `tests/portals.sh` checks this in a guest, with the upstream
+unit and Ubuntu's.
 
 On the fake cgroup tree, `podman-auto-update.timer` and its service are runtime-masked: the shim does
 not provide the kernel cgroups or user namespaces rootless Podman needs. When `/dev/fuse` cannot be

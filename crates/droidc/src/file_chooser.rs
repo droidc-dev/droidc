@@ -751,8 +751,12 @@ const PORTAL_BINARIES: &[&str] = &[
 ];
 /// The directory built for an older portal, under `$XDG_RUNTIME_DIR`.
 const LEGACY_DIR: &str = "droidc/xdg-desktop-portal";
-/// The drop-in that points the portal's unit at it, under `$XDG_RUNTIME_DIR` (a user unit directory).
-const LEGACY_DROPIN: &str = "systemd/user/xdg-desktop-portal.service.d/50-droidc.conf";
+/// The drop-ins that point the portal at it, in a session and outside one (see `portal_start.rs`), under
+/// `$XDG_RUNTIME_DIR` (a user unit directory).
+const LEGACY_DROPINS: [&str; 2] = [
+    "systemd/user/xdg-desktop-portal.service.d/50-droidc.conf",
+    "systemd/user/droidc-outside-session-xdg-desktop-portal.service.d/50-droidc.conf",
+];
 
 /// The version in `xdg-desktop-portal --version`'s output (`xdg-desktop-portal 1.18.4`).
 pub fn parse_version(out: &str) -> Option<(u32, u32, u32)> {
@@ -869,11 +873,12 @@ pub fn install_legacy_dir(
     needed: bool,
 ) -> Result<bool> {
     let dir = runtime.join(LEGACY_DIR);
-    let dropin = runtime.join(LEGACY_DROPIN);
+    let dropins = LEGACY_DROPINS.map(|d| runtime.join(d));
     if !needed {
-        let had = dropin.exists();
-        if had {
-            std::fs::remove_file(&dropin).map_err(storage(&dropin))?;
+        let mut had = false;
+        for dropin in dropins.iter().filter(|d| d.exists()) {
+            std::fs::remove_file(dropin).map_err(storage(dropin))?;
+            had = true;
         }
         let _ = std::fs::remove_dir_all(&dir);
         return Ok(had);
@@ -909,7 +914,9 @@ pub fn install_legacy_dir(
         "[Service]\nEnvironment=\"{PORTAL_DIR_ENV}={}\"\n",
         dir.display()
     );
-    changed |= write_if_changed(&dropin, &unit)?;
+    for dropin in &dropins {
+        changed |= write_if_changed(dropin, &unit)?;
+    }
     Ok(changed)
 }
 
@@ -1080,14 +1087,15 @@ mod tests {
              org.freedesktop.impl.portal.Wallpaper=droidc;\n\
              org.freedesktop.impl.portal.Print=droidc;\n"
         );
-        let unit = std::fs::read_to_string(runtime.join(LEGACY_DROPIN)).unwrap();
-        assert_eq!(
-            unit,
-            format!(
-                "[Service]\nEnvironment=\"XDG_DESKTOP_PORTAL_DIR={}\"\n",
-                dir.display()
-            )
-        );
+        for dropin in LEGACY_DROPINS {
+            assert_eq!(
+                std::fs::read_to_string(runtime.join(dropin)).unwrap(),
+                format!(
+                    "[Service]\nEnvironment=\"XDG_DESKTOP_PORTAL_DIR={}\"\n",
+                    dir.display()
+                )
+            );
+        }
         assert!(
             !install_legacy_dir(&runtime, &dirs, &system, "GNOME", true).unwrap(),
             "nothing changes"
@@ -1125,7 +1133,7 @@ mod tests {
 
         // A newer portal: the drop-in and the directory go.
         assert!(install_legacy_dir(&runtime, &dirs, &system, "GNOME", false).unwrap());
-        assert!(!runtime.join(LEGACY_DROPIN).exists() && !dir.exists());
+        assert!(!LEGACY_DROPINS.iter().any(|d| runtime.join(d).exists()) && !dir.exists());
         assert!(!install_legacy_dir(&runtime, &dirs, &system, "GNOME", false).unwrap());
         let _ = std::fs::remove_dir_all(&tmp);
     }
