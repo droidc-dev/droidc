@@ -54,6 +54,7 @@
 //! `DROIDC_SPAWN_DEBUG=1` logs accepted connections and replies on the server's stderr.
 
 use crate::error::{Context, Error, Result};
+use crate::sandboxes::{Owner, Sandboxes};
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::net::{
     AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
@@ -127,7 +128,7 @@ enum Message {
     Failed {
         error: String,
     },
-    /// A command started (its host pid, also used for `bwrap --info-fd`).
+    /// A command started. For a sandbox, the pid of its first process, for `bwrap --info-fd`.
     Started {
         pid: u32,
     },
@@ -139,6 +140,28 @@ enum Message {
     Refused {
         refused: String,
     },
+    /// Who a process is (`Identify`).
+    Identity {
+        identity: Identity,
+    },
+}
+
+/// A question instead of a request, from `crates/procshim`: which sandbox `identify` (a pid) is in.
+#[derive(Debug, Serialize, Deserialize)]
+struct Identify {
+    identify: u32,
+}
+
+/// The answer. With `Flatpak` comes a descriptor: the sandbox's `/.flatpak-info`, which can only be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Identity {
+    /// In a Flatpak's sandbox.
+    Flatpak,
+    /// Outside any, as far as a portal is concerned.
+    Guest,
+    /// Gone, or nobody can say.
+    Unknown,
 }
 
 /// Signals that mean the caller gave up on a root command it is still waiting for.
@@ -589,6 +612,15 @@ fn peer_uid(sock: &UnixStream) -> Option<u32> {
         .map(|c| c.uid.as_raw())
 }
 
+/// Takes a sandbox off the server's list however its request ends.
+struct Listed<'a>(&'a Sandboxes, u32);
+
+impl Drop for Listed<'_> {
+    fn drop(&mut self) {
+        self.0.ended(self.1);
+    }
+}
+
 /// Removes a sandbox's staging directory when the request ends.
 struct Staging(std::path::PathBuf);
 
@@ -679,8 +711,95 @@ fn guest_droidc(l: &crate::bwrap::Launcher) -> Option<std::path::PathBuf> {
         .filter(|h| h.is_file())
 }
 
+/// The `/.flatpak-info` a sandbox starts with: what the last file put there says. `None` when it has none,
+/// or a bind brought one (Flatpak never does, and the server doesn't vouch for a file it wasn't given).
+fn flatpak_info(ops: &[crate::bwrap::Op]) -> Option<Vec<u8>> {
+    use crate::bwrap::{normalize, Op};
+    let mut info = None;
+    for op in ops {
+        let (Op::Bind { dest, .. }
+        | Op::Tmpfs { dest }
+        | Op::Dir { dest }
+        | Op::Symlink { dest, .. }
+        | Op::Data { dest, .. }) = op;
+        match (op, normalize(dest).as_deref()) {
+            (Op::Data { data, .. }, Some("/.flatpak-info")) => info = Some(data.clone()),
+            (Op::Bind { .. } | Op::Tmpfs { .. }, Some("/" | "/.flatpak-info")) => info = None,
+            _ => {}
+        }
+    }
+    info
+}
+
+/// `text` as a file nobody can change, whoever holds the descriptor.
+fn sealed(text: &[u8]) -> std::io::Result<OwnedFd> {
+    use rustix::fs::{fcntl_add_seals, memfd_create, MemfdFlags, SealFlags};
+    let fd = memfd_create(
+        "flatpak-info",
+        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+    )?;
+    let mut file = std::fs::File::from(fd);
+    file.write_all(text)?;
+    std::io::Seek::rewind(&mut file)?;
+    fcntl_add_seals(
+        &file,
+        SealFlags::SEAL | SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE,
+    )?;
+    Ok(file.into())
+}
+
+/// The pid of the process that connected.
+fn peer_pid(sock: &UnixStream) -> Option<u32> {
+    let pid = rustix::net::sockopt::socket_peercred(sock.as_fd())
+        .ok()?
+        .pid
+        .as_raw_nonzero()
+        .get();
+    u32::try_from(pid).ok()
+}
+
+/// Whether whoever connected is in a Flatpak's sandbox, or can't be shown not to be (it is gone already,
+/// and another process has its connection). `proot`: whether that is this server's launcher.
+fn in_flatpak(sandboxes: &Sandboxes, conn: &UnixStream, proot: bool) -> bool {
+    let Some(pid) = peer_pid(conn) else {
+        return true;
+    };
+    match sandboxes.owner(pid) {
+        Owner::Sandbox(s) => s.flatpak_info.is_some(),
+        Owner::Guest => {
+            if proot {
+                sandboxes.guest_asked(pid);
+            }
+            false
+        }
+        Owner::Unknown => true,
+    }
+}
+
+/// Answers [`Identify`].
+fn identify(sandboxes: &Sandboxes, conn: &UnixStream, pid: u32) -> Result<()> {
+    let identity = match sandboxes.owner(pid) {
+        Owner::Sandbox(s) => {
+            if let Some(info) = &s.flatpak_info {
+                let info = sealed(info).context("memfd")?;
+                let line = serde_json::to_string(&Message::Identity {
+                    identity: Identity::Flatpak,
+                })
+                .unwrap_or_default();
+                return send_fds(conn, &line, &[info.as_fd()]);
+            }
+            Identity::Guest
+        }
+        Owner::Guest => Identity::Guest,
+        Owner::Unknown => Identity::Unknown,
+    };
+    reply(conn, &Message::Identity { identity });
+    Ok(())
+}
+
 fn run_request(
     launcher: &[String],
+    sandboxes: &Sandboxes,
     sock: &UnixStream,
     req: &Request,
     fds: &[OwnedFd],
@@ -749,10 +868,41 @@ fn run_request(
             Ok(())
         });
     }
-    let mut child = cmd.spawn().context(&argv[0])?;
-    let pid = child.id();
     let sandboxed = req.sandbox.is_some();
-    reply(sock, &Message::Started { pid });
+    let proot = crate::bwrap::Launcher::parse(launcher).is_ok_and(|l| l.is_proot());
+    let mut child = match &req.sandbox {
+        None => cmd.spawn(),
+        Some(sb) => {
+            if !proot {
+                // See `sandboxes.rs`: its orphans stay its descendants.
+                // SAFETY: prctl is async-signal-safe and only sets a flag of the child's.
+                unsafe {
+                    cmd.pre_exec(|| {
+                        rustix::process::set_child_subreaper(rustix::process::Pid::from_raw(1))?;
+                        Ok(())
+                    });
+                }
+            }
+            let sandbox = crate::sandboxes::Sandbox {
+                flatpak_info: flatpak_info(&sb.ops),
+            };
+            sandboxes.start(sandbox, || cmd.spawn().map(|c| (c.id(), c)))
+        }
+    }
+    .context(&argv[0])?;
+    let pid = child.id();
+    let listed = sandboxed.then(|| Listed(sandboxes, pid));
+    let first = if sandboxed && proot {
+        crate::sandboxes::first_process(pid, || !matches!(child.try_wait(), Ok(None)))
+    } else {
+        None
+    };
+    reply(
+        sock,
+        &Message::Started {
+            pid: first.unwrap_or(pid),
+        },
+    );
     let exited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     // While it runs, the shim may send signals (it has the terminal, we do not).
     let signals = sock.try_clone().context("socket")?;
@@ -776,6 +926,7 @@ fn run_request(
     });
     let st = child.wait().context("wait")?;
     exited.store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(listed);
     Ok(st
         .code()
         .or_else(|| st.signal().map(|s| 128 + s))
@@ -834,6 +985,8 @@ pub fn serve_asking(
     let listener = UnixListener::from(sock);
     let allow = allow_uid.unwrap_or_else(|| rustix::process::getuid().as_raw());
     let launcher = &resolve_launcher(launcher);
+    let sandboxes = std::sync::Arc::new(Sandboxes::default());
+    let proot = crate::bwrap::Launcher::parse(launcher).is_ok_and(|l| l.is_proot());
     diagnostic(format_args!(
         "droidc spawn-server: listening on @{name} for uid {allow}{}",
         if asker.is_some() {
@@ -857,6 +1010,7 @@ pub fn serve_asking(
         let launcher = launcher.to_vec();
         let name = name.to_string();
         let asker = asker.clone();
+        let sandboxes = sandboxes.clone();
         std::thread::spawn(move || {
             if let Some(uid) = peer_uid(&conn) {
                 if uid != allow {
@@ -891,6 +1045,26 @@ pub fn serve_asking(
                     return;
                 }
             };
+            if let Ok(q) = serde_json::from_str::<Identify>(&line) {
+                if let Err(e) = identify(&sandboxes, &conn, q.identify) {
+                    diagnostic(format_args!("warn: identify: {e}"));
+                }
+                return;
+            }
+            // A Flatpak can reach this socket too. What it asks for would run outside its sandbox: as
+            // root, or in one that says it is another app.
+            if in_flatpak(&sandboxes, &conn, proot) {
+                diagnostic(format_args!(
+                    "warn: refused a request from inside a Flatpak sandbox"
+                ));
+                reply(
+                    &conn,
+                    &Message::Failed {
+                        error: "not available inside a Flatpak sandbox".into(),
+                    },
+                );
+                return;
+            }
             let parsed = serde_json::from_str::<Request>(&line)
                 .map_err(|e| Error::invalid(format!("bad request: {e}")));
             let mut refused = None;
@@ -906,7 +1080,7 @@ pub fn serve_asking(
                         return Ok(0);
                     }
                 }
-                run_request(&launcher, &conn, &req, &fds)
+                run_request(&launcher, &sandboxes, &conn, &req, &fds)
             });
             if let Some(why) = refused {
                 diagnostic(format_args!("droidc spawn-server: not run: {why}"));
@@ -1371,6 +1545,7 @@ mod tests {
             assert_eq!(
                 run_request(
                     &["/bin/true".into(), "-r".into(), "/".into()],
+                    &Sandboxes::default(),
                     &server,
                     &sandbox,
                     &fds,

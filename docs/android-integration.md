@@ -49,7 +49,7 @@ Value for effort, cheapest first. "Code" names where it would attach in the curr
 | 3 | **Open links and files** | `ACTION_VIEW` intents | `droidc open` and a hidden `dev.droidc.AndroidOpen` desktop entry, the default `x-scheme-handler` for http, https, mailto, tel, sms and geo where the user has none, so `xdg-open`, GNOME apps and the GNOME `OpenURI` portal open links on Android (**links done**); still open: files (`file:` paths need a copy into shared storage first) | `open.rs` |
 | 4 | **Suspend, lock, inhibit** | Activity pause/resume, `KeyguardManager`, wake locks | `droidc host-link`: `keep-awake` while a desktop app holds a gnome-session idle inhibitor (in droidc's GNOME session, `droidc session-manager` keeps the inhibitors, #68) (the host keeps the screen on), and the host's `screen-lock` turns GNOME's lock screen, idle blank and idle suspend off since Android locks the device (**done**); and the host's `lock-state` sets the session's `LockedHint` while Android's keyguard shows and `IdleHint` while it does or the screen is off (**done**); still open in `login1`: `PrepareForSleep`, `CanSuspend`/`CanPowerOff` (today `na`, and the power calls are refused) | `awake.rs`, `login1.rs` |
 | 5 | **Battery and power** | `BatteryManager`, power-save mode | `droidc host-link` serves `org.freedesktop.UPower` on the container's system bus (one battery and the display device), fed by the host's `battery` lines (**battery done**), and power-profiles-daemon's `org.freedesktop.UPower.PowerProfiles` (and `net.hadess.PowerProfiles`) with `power-saver` and `balanced`, following the host's `power-save` lines from Android's battery saver; a pick in GNOME's quick settings holds until Android's saver next changes, and `power-saver` holds are released with their holder (**done**) | `upower.rs`, `power_profiles.rs` |
-| 6 | **Network state** | `ConnectivityManager` | `droidc host-link` serves NetworkManager on the container's system bus, fed by the host's `network` lines: the manager's `Connectivity`, `Metered`, `State` and `PrimaryConnectionType`, so GLib's network monitor and the NetworkMonitor portal see Android's captive portals, lost connections and metered networks, and an object manager on `/org/freedesktop` with an empty `Settings` and one read-only device and active connection for Android's default network, so libnm (`nmcli`, gnome-shell's network menu, GNOME Settings, GNOME Software) sees it too (**done**); not served: saved connections, access points and scans, as Android's Quick Settings stay in charge | `network.rs` |
+| 6 | **Network state** | `ConnectivityManager` | `droidc host-link` serves NetworkManager on the container's system bus, fed by the host's `network` lines: the manager's `Connectivity`, `Metered`, `State` and `PrimaryConnectionType`, so GLib's network monitor and the NetworkMonitor portal see Android's captive portals, lost connections and metered networks, and an object manager on `/org/freedesktop` with one read-only device, active connection and profile (`Settings.Connection`) for Android's default network, so libnm (`nmcli`, gnome-shell's network menu, GNOME Settings, GNOME Software) sees it too (**done**); not served: other saved connections and scans, as Android's Quick Settings stay in charge | `network.rs` |
 | 7 | **Memory pressure** | `onTrimMemory`, lmkd | `org.freedesktop.LowMemoryMonitor` (GNOME and portals watch it) fed by trim events; Android's own kill policy is the real limit | B |
 | 8 | **Notifications** | `NotificationManager` (and through it Wear OS) | `droidc host-link` watches the bus as a monitor (the shell owns both names) and reports `org.freedesktop.Notifications` and `org.gtk.Notifications` (GNotification, portal) calls as `notify`/`close-notification`; taps and replies on `GNotification` buttons go back to the app, and Android's Do Not Disturb turns the desktop's banners off with it (**done**); next: progress, Live Updates, per-app channels, console sessions and terminal sequences, in [`design/live-notifications.md`](design/live-notifications.md) | `notifications.rs` |
 | 9 | **File chooser** | storage access framework | `droidc host-link` serves `org.freedesktop.impl.portal.FileChooser` as `org.freedesktop.impl.portal.desktop.droidc`, registered through `$XDG_DATA_HOME/xdg-desktop-portal/portals/droidc.portal` and a `FileChooser=droidc;gnome;kde;gtk;` line in the user's `portals.conf` (xdg-desktop-portal before 1.20.1 reads `.portal` files only from `/usr/share`, so for those host-link builds `$XDG_RUNTIME_DIR/droidc/xdg-desktop-portal` with the image's portals linked, `droidc.portal` and the `portals.conf` the portal would have read, and points the portal's unit at it with `XDG_DESKTOP_PORTAL_DIR` in a runtime drop-in); Open and Save dialogs become `file-chooser` lines, the host copies picks into `/run/droidc-files/<id>`, and saved files are copied back after each write (**open and save done**); where FUSE can't run (no `/dev/fuse`), host-link also serves `org.freedesktop.portal.Documents` from plain directories (`/run/droidc-files/doc`, linked from `$XDG_RUNTIME_DIR/doc`): a pick registered for a Flatpak app moves to `by-app/<app id>/<doc id>/` (what `flatpak run` binds at `/run/flatpak/doc`) and its old path becomes a symlink, so the app and the host see one file. Flatpak picks still depend on the frontend recognizing the caller as sandboxed; the test simulates registration rather than exercising that identification (#75). Also open: folders, `SaveFiles`, sharing one document with two apps, and `xdg-user-dirs` bound to shared storage (Selkie) | `file_chooser.rs`, `documents.rs`, C |
@@ -74,6 +74,23 @@ a live bus check or a guarantee of successful launch. In particular, actual sess
 Flatpak runtime and permissions may differ, and user installations are checked across the guest
 homes because the inventory is not scoped to one user.
 
+## The microphone
+
+`droidc audio-in` is the mirror of `audio-out`: it creates a virtual PipeWire source (`selkie-in`),
+makes it the default, and plays into it the raw S16LE PCM the host writes to its stdin (48 kHz mono
+by default). The host starts it only after the person allowed the microphone and stops it by closing
+stdin, which removes the source again. Nothing reaches the guest that the host did not write there.
+Not yet run against a real guest.
+
+## The camera
+
+`droidc camera-in` gives the guest one PipeWire video source (`selkie-camera`) through the image's
+`gst-launch-1.0` and `pipewiresink mode=provide`, fed with the raw I420 frames the host writes to its
+stdin (640x480 at 15 fps by default). It prints `wanted 1` when a program connects to the camera and
+`wanted 0` when the last one leaves; the host turns the real camera on only in between, after the
+person allowed it, and until then the node shows black. Closing stdin removes the node. Needs
+GStreamer's PipeWire plugin in the image. Not yet run against a real guest.
+
 ## The host link
 
 `droidc host-link` is the one channel for everything above that is neither sound (`audio-out`) nor
@@ -87,6 +104,50 @@ the host already owns the process, so there is no peer to check and nothing to l
 - Guest to host (stdout): `ready` with droidc's `version` and host-link `protocol`, first; then `open-uri` (`uri`) for each link
   the desktop opens. host-link serves `dev.droidc.HostLink1.OpenUri` on the session bus for
   `droidc open` to call, and only passes the schemes in `open::SCHEMES` (no `file:`, no `intent:`).
+  Bluetooth is a read-only `org.bluez` (`bluez.rs`): one adapter and the phone's paired devices from
+  `/run/android/bluetooth`, served only when those files are readable as host-link starts. Nothing
+  can be powered, found, paired or connected from the guest.
+  The phone's operator and signal are a read-only `org.freedesktop.ModemManager1` (`modem.rs`): one
+  modem from `/run/android/telephony`, served only when those files say something as host-link
+  starts. No SIM or messaging. `Modem.Voice` only starts a call: a call's `Start` goes to the host
+  as a `tel:` link for Android's dialer to confirm, and the call object ends there.
+  Haptics are `org.sigxcpu.Feedback` on the session bus (`feedback.rs`): a feedbackd event or a
+  `Vibrate` pattern becomes milliseconds written to `/run/android/haptics/vibrate`, which buzzes
+  the phone where the host made that file writable. No sounds or LEDs.
+  A fingerprint is `net.reactivated.Fprint` (`fprint.rs`): `VerifyStart` sends the host
+  `verify-user {id}`, and its `user-verified {id, ok}` answer becomes `VerifyStatus`. Nothing is
+  enrolled or stored; an image uses it only if `pam_fprintd` is in its PAM stack.
+  Saved passwords are the Secret Service, `org.freedesktop.secrets`, on the session bus
+  (`secrets.rs`): one `login` collection, also the `default` alias, whose items the host keeps.
+  `secrets-open` asks for `secrets-index {index}` (labels and attributes, so searches find items
+  locked); running an unlock prompt sends `secrets-unlock {id}`, answered after Android's
+  confirmation by `secrets-unlocked {id, ok, data}`; every change sends `secrets-save {index, data}`
+  whole. Sessions are `plain` or `dh-ietf1024-sha256-aes128-cbc-pkcs7` (`secret_dh.rs`), which some
+  clients insist on; a keyring that owns the name stays.
+  Sharing the screen is `org.freedesktop.impl.portal.ScreenCast` (`screencast.rs`), beside the file
+  chooser: `Start` sends `screen-share {on: true}` and waits a minute for the node of
+  `droidc camera-in --screen` (`selkie-screen`); closing the session sends `{on: false}`. No
+  `portals.conf` preference is written for it, so a desktop's own backend stays in charge.
+  The calendar needs no stand-in: while `/run/android/calendar/upcoming` holds a calendar,
+  `calendar.rs` keeps one read-only source for the image's own Evolution Data Server
+  (`~/.config/evolution/sources/droidc-android-calendar.source`) pointing at it.
+  Contacts are copied (`contacts.rs`): an address book source `droidc-android-contacts` is written
+  and, over the session bus, filled from `/run/android/contacts/all` whenever that changes; taken
+  back, the book is emptied and its source removed.
+  Location is `org.freedesktop.GeoClue2` on the system bus (`geoclue.rs`), read from the host's
+  `/run/android/location` files every few seconds while a client is started; with no fix there
+  (`unknown`) a client simply gets none. There is no agent: the person's answer is the host's.
+  "Set as wallpaper" goes through `org.freedesktop.impl.portal.Wallpaper`, served beside the
+  FileChooser (`wallpaper.rs`): the image is copied to `wallpaper/image` in the picks directory and
+  one `set-wallpaper` line (`name`, `on`) tells the host, which decides whether to apply it.
+  Printing goes through `org.freedesktop.impl.portal.Print` beside them (`print.rs`): the app's PDF is
+  copied to `print/<n>.pdf` in the picks directory and one `print` line (`name`, `title`) tells the
+  host, which opens Android's print screen. Printer, copies and pages are picked there. Only apps that
+  print through the portal reach it (GTK's do with `GDK_DEBUG=portals`, as for the picker).
+  Memory: `memory` lines (`level`: `low`, `medium` or `critical`) go out as `low-memory-monitor`'s
+  `LowMemoryWarning` on the container's system bus (`memory.rs`), which `GMemoryMonitor` listens for.
+  `android-app://<package>` is one of them (capability `open-android-app`): the host starts that
+  package's launcher activity and nothing else.
   The host opens it with `ACTION_VIEW`. `ready` comes after the bus name is taken, so a host that has
   seen it can rely on links working. `keep-awake` (`on`) follows bit 8 (idle) of gnome-session's
   `InhibitedActions`; it is sent only when it changes, starting from off.
@@ -113,7 +174,9 @@ the host already owns the process, so there is no peer to check and nothing to l
   It never calls `Lock`, so GNOME doesn't show a second lock screen.
 - Host to guest also: `do-not-disturb` (`on`, true for any interruption filter but "all") writes
   `org.gnome.desktop.notifications show-banners`, which GNOME's and Phosh's Do Not Disturb toggles
-  use. A guest toggle isn't sent back to Android yet.
+  use. A guest toggle goes back the other way as a write of `priority` or `off` to the host's
+  `/run/android/dnd/mode`, once the host has said what Android's state is and where it made that file
+  writable (`dnd.rs`).
 - Host to guest also: `notification-action` (`key`, optional `action` id, optional `text` for a
   reply) and `notification-closed` (`key`, optional `reason`), for a mirrored notification tapped or
   taken down on Android. `reason` is `dismissed` (the user swiped it; also when absent) or `expired`
@@ -191,7 +254,8 @@ the host already owns the process, so there is no peer to check and nothing to l
   one request line per connection to the host with an `id`; the host answers with `progress` lines and one
   `reply` carrying that `id`, which go back to that command. Only `adb-pair`, `adb-port`, `usb-list` and `usb-ask` are passed on.
   `droidc adb pair` asks the host to open Wireless debugging and take the pairing code in a notification,
-  then the guest's own `adb` pairs, so the key stays in the guest. Every other `droidc adb ARGS` asks for
+  then the guest's own `adb` pairs, so the key stays in the guest; where an earlier pairing still connects it
+  says so and asks for no code. Every other `droidc adb ARGS` asks for
   Wireless debugging's current port, connects, then runs `adb ARGS`. The adb server listens on
   `localfilesystem:/run/droidc-adb.sock` unless `ADB_SERVER_SOCKET` is set, never TCP 5037.
 
@@ -247,16 +311,17 @@ separately. Later integration points add kinds in both directions.
 Under the cgroup shim, the keeper runtime-masks `podman-auto-update.timer` and its service: rootless
 Podman requires kernel cgroups and user namespaces, not the shim's accounting directory. It also
 masks `xdg-document-portal.service` when `/dev/fuse` cannot be opened read/write (including Android
-app uids). GNOME and GTK portal backends are skipped without a graphical display and stopped with
-`graphical-session.target`; a new desktop session clears only their failed state before activation.
+app uids). GNOME and GTK portal backends' own units are skipped without a graphical display and stopped with
+`graphical-session.target`; a new desktop session clears only their failed state before activation. Outside
+a session, an app on its own gets backends from units of droidc's (see
+[systemd on proot](systemd-on-proot.md)), on the host compositor's display.
 
 Without a document portal, Flatpak apps cannot receive file-chooser picks. With `droidc host-link`
 running, droidc's non-FUSE document store provides Android Open/Save picks for one app per document
 (see the file-chooser row above); it is not a general FUSE document filesystem. Folder picks and
 sharing one document between multiple apps are not supported. The native portal remains available on
 Linux where FUSE can be opened. The frontend must recognize the caller as a Flatpak app to register
-the pick for that app. A frontend that looks for `/.flatpak-info` through `/proc/PID/root` may not see
-the proot sandbox's view of that file (see the bwrap shim in [the engine design](design-mvp.md)).
+the pick for that app, which takes `procshim` in the guest (see [the engine design](design-mvp.md)).
 
 ## Guest journals and logcat
 

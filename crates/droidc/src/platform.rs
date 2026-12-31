@@ -41,6 +41,8 @@ pub fn arch_from_machine(machine: &str) -> Result<&'static str> {
     match machine {
         "aarch64" | "arm64" | "aarch64_be" => Ok("arm64"),
         "x86_64" | "amd64" => Ok("amd64"),
+        // A 32-bit process on a 64-bit ARM kernel (a Wear OS watch) is told `armv8l`.
+        "armv7l" | "armv8l" | "armv7" | "armhf" | "arm" => Ok("arm"),
         other => Err(Error::invalid(format!(
             "unsupported machine architecture '{other}'"
         ))),
@@ -99,13 +101,19 @@ mod tests {
             "linux/amd64"
         );
         assert!(Platform::from_machine("riscv64").is_err());
-        assert!(Platform::from_machine("armv7l").is_err());
     }
 
     #[test]
     fn override_parse() {
         assert_eq!(Platform::parse("linux/arm64").unwrap().arch, "arm64");
         assert_eq!(Platform::parse("linux/x86_64").unwrap().arch, "amd64");
+        for machine in ["armv7l", "armv8l", "arm"] {
+            assert_eq!(
+                Platform::from_machine(machine).unwrap().to_string(),
+                "linux/arm"
+            );
+        }
+        assert!(Platform::from_machine("armv6l").is_err());
         assert!(Platform::parse("arm64").is_err());
         assert!(Platform::parse("windows/amd64").is_err());
     }
@@ -113,6 +121,6 @@ mod tests {
     #[test]
     fn detect_works_here() {
         let p = Platform::detect().unwrap();
-        assert!(p.arch == "amd64" || p.arch == "arm64");
+        assert!(["amd64", "arm64", "arm"].contains(&p.arch.as_str()));
     }
 }

@@ -7,9 +7,14 @@ trap 'rm -rf "$tmp"' EXIT
 dist=$tmp/dist
 out=$tmp/layout
 mkdir -p "$dist"
-for arch in aarch64 x86_64; do
+for arch in aarch64 x86_64 armv7; do
   for file in "droidc-$arch-linux-android" "droidc-$arch-linux-musl" \
-    "cgshim-$arch.so" "ifshim-$arch.so" "usbshim-$arch.so"; do
+    "cgshim-$arch.so" "ifshim-$arch.so" "usbshim-$arch.so" "procshim-$arch.so" "bufshim-$arch.so" "xrshim-$arch.so"; do
+    printf '%s\n' "$file" > "$dist/$file"
+  done
+done
+for arch in aarch64 x86_64; do
+  for file in "droidc-launch-$arch" "guesthook-$arch.so"; do
     printf '%s\n' "$file" > "$dist/$file"
   done
 done
@@ -24,7 +29,7 @@ jq -e '.imageLayoutVersion == "1.0.0"' "$out/oci-layout" > /dev/null
 jq -e '
   .schemaVersion == 2 and .mediaType == "application/vnd.oci.image.index.v1+json" and
   ([.manifests[].platform] | sort_by(.architecture)) ==
-    [{"os":"android","architecture":"amd64"},{"os":"android","architecture":"arm64"}] and
+    [{"os":"android","architecture":"amd64"},{"os":"android","architecture":"arm","variant":"v7"},{"os":"android","architecture":"arm64"}] and
   .annotations == {
     "org.opencontainers.image.version":"1.2.3",
     "org.opencontainers.image.revision":"0123456789",
@@ -45,27 +50,37 @@ check_descriptor() {
   [ "$(wc -c < "$blob")" -eq "$size" ]
 }
 
-for platform in arm64 amd64; do
+for platform in arm64 amd64 arm; do
   case "$platform" in
     arm64) arch=aarch64 ;;
     amd64) arch=x86_64 ;;
+    arm) arch=armv7 ;;
   esac
   descriptor=$(jq -c --arg platform "$platform" '.manifests[] | select(.platform.architecture == $platform)' "$out/index.json")
   check_descriptor "$descriptor"
   manifest=$out/blobs/sha256/$(jq -r '.digest | ltrimstr("sha256:")' <<< "$descriptor")
-  jq -e --slurpfile index "$out/index.json" '
+  # The direct launcher and its hook are 64-bit only.
+  launch=yes
+  pairs=("libdroidc-launch.so:droidc-launch-$arch" "libguesthook.so:guesthook-$arch.so")
+  if [ "$arch" = armv7 ]; then
+    launch=no
+    pairs=()
+  fi
+  jq -e --slurpfile index "$out/index.json" --arg launch "$launch" '
     .schemaVersion == 2 and .mediaType == "application/vnd.oci.image.manifest.v1+json" and
     .artifactType == "application/vnd.droidc.engine.v1" and .annotations == $index[0].annotations and
     .config.mediaType == "application/vnd.oci.empty.v1+json" and
     ([.layers[].mediaType] | all(. == "application/octet-stream")) and
     ([.layers[].annotations["org.opencontainers.image.title"]] | sort) ==
-      (["libdroidc.so","libdroidc-guest.so","libcgshim.so","libifshim.so","libusbshim.so"] | sort)
+      (["libdroidc.so","libdroidc-guest.so","libcgshim.so","libifshim.so","libusbshim.so","libprocshim.so","libbufshim.so","libxrshim.so"]
+        + (if $launch == "yes" then ["libdroidc-launch.so","libguesthook.so"] else [] end) | sort)
   ' "$manifest" > /dev/null
   config=$(jq -c '.config' "$manifest")
   check_descriptor "$config"
   [ "$(cat "$out/blobs/sha256/$(jq -r '.digest | ltrimstr("sha256:")' <<< "$config")")" = '{}' ]
   for pair in "libdroidc.so:droidc-$arch-linux-android" "libdroidc-guest.so:droidc-$arch-linux-musl" \
-    "libcgshim.so:cgshim-$arch.so" "libifshim.so:ifshim-$arch.so" "libusbshim.so:usbshim-$arch.so"; do
+    "libcgshim.so:cgshim-$arch.so" "libifshim.so:ifshim-$arch.so" "libusbshim.so:usbshim-$arch.so" "libprocshim.so:procshim-$arch.so" "libbufshim.so:bufshim-$arch.so" "libxrshim.so:xrshim-$arch.so" \
+    ${pairs[@]+"${pairs[@]}"}; do
     title=${pair%%:*}
     file=${pair#*:}
     layer=$(jq -c --arg title "$title" '.layers[] | select(.annotations["org.opencontainers.image.title"] == $title)' "$manifest")
@@ -115,5 +130,13 @@ if "$root/scripts/pack-engine-artifact.sh" "$dist" "$tmp/missing" 2>/dev/null; t
   echo "Expected missing input to be rejected" >&2
   exit 1
 fi
+[ ! -e "$tmp/missing" ]
+printf 'usbshim\n' > "$dist/usbshim-x86_64.so"
+rm "$dist/droidc-launch-aarch64"
+if "$root/scripts/pack-engine-artifact.sh" "$dist" "$tmp/missing" 2>"$tmp/error"; then
+  echo "Expected a missing direct launcher to be rejected" >&2
+  exit 1
+fi
+grep -q 'Missing engine file: .*/droidc-launch-aarch64' "$tmp/error"
 [ ! -e "$tmp/missing" ]
 echo "Engine OCI layout checks passed"

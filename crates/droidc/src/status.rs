@@ -71,6 +71,10 @@ pub enum Launcher {
     /// Real root (Magisk/KernelSU/Shizuku-as-root): new mount+pid namespace, the `mounts` below,
     /// the binds, then chroot. Native syscall speed, real cgroups for `systemd --user`.
     Chroot,
+    /// No root and no tracer: `droidc-launch` maps each guest program itself and answers its path
+    /// and identity system calls in-process (`docs/design/direct-launcher.md`). It takes proot's
+    /// command line, and Selkie adds the same Android binds.
+    Direct,
 }
 
 impl Launcher {
@@ -78,8 +82,15 @@ impl Launcher {
         Some(match s {
             "proot" => Launcher::Proot,
             "chroot" => Launcher::Chroot,
+            "direct" => Launcher::Direct,
             _ => return None,
         })
+    }
+
+    /// Runs as the app's uid and shows the guest its tree by rewriting paths, binds included: what
+    /// proot and the direct launcher share, and the chroot launcher does not.
+    pub fn rewrites_paths(self) -> bool {
+        matches!(self, Launcher::Proot | Launcher::Direct)
     }
 }
 
@@ -129,6 +140,16 @@ pub enum LauncherSpec {
         symlinks: Vec<Symlink>,
         warnings: Vec<String>,
     },
+    Direct {
+        requires_root: bool,
+        /// The deployment contains link2symlink chains; the launcher must run with --link2symlink.
+        link2symlink: bool,
+        /// Guest path the launcher preloads its hook from (`--hook`); Selkie binds the library there.
+        hook: String,
+        /// Guest files that `binds` covers with patched copies (see `direct.rs`).
+        patched: Vec<String>,
+        warnings: Vec<String>,
+    },
 }
 
 /// What `supervise --systemd` needs on top of the deployment's binds.
@@ -154,7 +175,7 @@ pub struct ShellSpec {
     pub sessions: Vec<Value>,
     pub launcher: LauncherSpec,
     /// Guest paths the launcher binds its guest droidc over (as it binds `/usr/bin/droidc`): the
-    /// `sudo`/`su`/`pkexec` shims, which ask the host spawner for a root command, and `bwrap`, which asks it for a sandbox. Only under proot;
+    /// `sudo`/`su`/`pkexec` shims, which ask the host spawner for a root command, and `bwrap`, which asks it for a sandbox. Only under proot and the direct launcher;
     /// chroot has a real root path, and binding over a setuid binary there would disable the real thing.
     pub shims: Vec<String>,
 }
@@ -235,6 +256,69 @@ pub fn shell_spec(root: &Root, launcher: Launcher) -> Result<ShellSpec> {
     )
 }
 
+/// Where the guest finds droidc's state.
+pub const GUEST_ROOT: &str = "/run/droidc/root";
+
+/// What `seal` hides from the default container, which lives in the root itself: the other
+/// containers, the blob store, the trust policy and the notes of pulled images.
+const SEALED_DIRS: [&str; 3] = ["containers", "blobs", "pulled"];
+const SEALED_FILES: [&str; 1] = ["policy.json"];
+
+/// Narrows a spec's view of droidc's state to this container's own (#107). By default the whole
+/// root is bound at [`GUEST_ROOT`], so a guest can read and change every container, the blob store
+/// and the trust policy. Sealed, a named container gets only its own directory, at the place under
+/// [`GUEST_ROOT`] where the guest's droidc looks for it; the default container, whose state is the
+/// root's top level, keeps the root with an empty directory or file bound over everything that is
+/// not its own.
+///
+/// What this is not: a boundary under proot. The guest runs as the same uid as the engine and
+/// proot only rewrites paths, so this keeps honest programs and stray writes out, not a program
+/// that sets out to escape. The chroot launcher with link2symlink still binds the whole root at
+/// its host path, which sealing leaves alone because the deployment's links need it.
+pub fn seal(root: &Root, mut spec: ShellSpec) -> Result<ShellSpec> {
+    let Some(at) = spec.binds.iter().position(|b| b.guest == GUEST_ROOT) else {
+        return Ok(spec);
+    };
+    let abs = |p: &Path| -> String {
+        std::path::absolute(p)
+            .unwrap_or_else(|_| p.to_path_buf())
+            .display()
+            .to_string()
+    };
+    if !root.is_default() {
+        spec.binds[at] = Bind {
+            host: abs(&root.cdir).trim_end_matches('/').to_string(),
+            guest: format!("{GUEST_ROOT}/containers/{}", root.container),
+        };
+        return Ok(spec);
+    }
+    let sealed = root.cdir.join("sealed");
+    let empty_dir = sealed.join("empty");
+    let empty_file = sealed.join("none");
+    fs::create_dir_all(&empty_dir).context(empty_dir.display())?;
+    if !empty_file.is_file() {
+        fs::write(&empty_file, b"").context(empty_file.display())?;
+    }
+    // Only over what exists: the chroot launcher would create a missing target inside the root.
+    for name in SEALED_DIRS {
+        if root.path.join(name).is_dir() {
+            spec.binds.push(Bind {
+                host: abs(&empty_dir),
+                guest: format!("{GUEST_ROOT}/{name}"),
+            });
+        }
+    }
+    for name in SEALED_FILES {
+        if root.path.join(name).is_file() {
+            spec.binds.push(Bind {
+                host: abs(&empty_file),
+                guest: format!("{GUEST_ROOT}/{name}"),
+            });
+        }
+    }
+    Ok(spec)
+}
+
 pub(crate) fn shell_spec_with_fonts(
     root: &Root,
     launcher: Launcher,
@@ -262,7 +346,7 @@ pub(crate) fn shell_spec_with_fonts(
     let mut binds = vec![
         bind(format!("{c}/var"), "/var"),
         bind(format!("{c}/home"), "/home"),
-        bind(r.clone(), "/run/droidc/root"),
+        bind(r.clone(), GUEST_ROOT),
     ];
     let mut phoc_warning = None;
     if catalog.sessions.iter().any(|entry| entry.nested_phosh()) {
@@ -298,13 +382,14 @@ pub(crate) fn shell_spec_with_fonts(
     }
     // The guest droidc lives at a host path only the launcher knows (Selkie's libdroidc-guest.so), so
     // the shims are listed for it to bind rather than bound here.
-    let shims = match launcher {
-        Launcher::Proot => crate::spawn::SHIMS
+    let shims = if launcher.rewrites_paths() {
+        crate::spawn::SHIMS
             .iter()
             .chain([&crate::open::SHIM])
             .map(|s| s.to_string())
-            .collect(),
-        Launcher::Chroot => Vec::new(),
+            .collect()
+    } else {
+        Vec::new()
     };
     let launcher_kind = launcher;
     let launcher = match launcher {
@@ -312,6 +397,21 @@ pub(crate) fn shell_spec_with_fonts(
             requires_root: false,
             link2symlink,
         },
+        Launcher::Direct => {
+            let guest = crate::apps::GuestFs::for_root(root)?;
+            let prepared = crate::direct::prepare(root, &guest, &cur);
+            let mut warnings = prepared.warnings;
+            warnings.extend(phoc_warning);
+            let patched = prepared.binds.iter().map(|b| b.guest.clone()).collect();
+            binds.extend(prepared.binds);
+            LauncherSpec::Direct {
+                requires_root: false,
+                link2symlink,
+                hook: crate::direct::HOOK_GUEST.into(),
+                patched,
+                warnings,
+            }
+        }
         Launcher::Chroot => {
             let mut warnings = Vec::new();
             warnings.extend(phoc_warning);

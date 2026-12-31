@@ -23,7 +23,9 @@ of droidc. Read `droiddeck-runtime-internals.md` first for background.
 ## Platform
 
 Platform comes from `uname(2)` `machine`, never from Android's ABI list:
-`aarch64`→`arm64`, `x86_64`→`amd64`. `--platform linux/arm64` overrides (used to unpack an arm64
+`aarch64`→`arm64`, `x86_64`→`amd64`, and `armv7l` or `armv8l` (what a 32-bit program is told on a
+64-bit ARM kernel, as on a Wear OS watch)→`arm`, for which an image's `linux/arm/v7` entry is taken.
+`--platform linux/arm64` overrides (used to unpack an arm64
 image on an x86_64 host for measurement only).
 
 ## On-disk layout (`--root`, env `DROIDC_ROOT`, default `$XDG_DATA_HOME/droidc`)
@@ -223,8 +225,8 @@ droidc [--root DIR] [--container NAME] [--json] [--dns IPS] <command>
   rollback                      swap current and previous
   status                        current, previous, staged
   doctor                        check the current process's guest preload configuration
-  gc
-  shell-spec [--launcher proot|chroot]  how to enter the current deployment (rootfs, binds, env, cwd)
+  gc [--pulled] [--drop-previous] [--dry-run]
+  shell-spec [--launcher proot|chroot|direct]  how to enter the current deployment (rootfs, binds, env, cwd)
   platform                      detected platform and probed host capabilities
   enter [--bind H:G] [--env K=V] [--hostname N] -- <cmd...>   (as root) run cmd in the deployment
   fix-ownership [--undo]        (as root) apply image uid/gid/mode/xattrs; --undo: back to the app uid
@@ -272,8 +274,14 @@ syscall rejection, or a seccomp-killed child returns `false`; `true` does not gu
 containers work under proot or that other required kernel features exist.
 
 `version` data: `{"version":"0.1.0 (9cf69ff)", "git_rev":"9cf69ff"|null,
-"host_link_protocol":1}`. The protocol is bumped on breaking changes to CLI output or NDJSON events
-that Selkie parses. Plain `version` prints the same data as a JSON object.
+"host_link_protocol":1, "features":["enter-seal","enter-join","gamepad","openxr","gc-plan","launcher-direct"]}`. The protocol is bumped on breaking changes to
+CLI output or NDJSON events that Selkie parses. `features` names what this engine can do that an
+older one with the same protocol could not, so Selkie asks for it only where it exists:
+`enter-seal` is [`enter --seal`](#enter---seal) and `seal-check`, `enter-join` is
+[`enter --join`](#enter---join). `gamepad` and
+`openxr` are those bridges, and `gc-plan` is `gc --dry-run` and `gc --drop-previous`. An engine
+without the list has none. Plain
+`version` prints the same data as a JSON object.
 
 `artifact pull` result data is the selected manifest's annotations as a JSON object mapping names
 to strings; plain output prints the same object. The default platform is `android/<host arch>`.
@@ -290,8 +298,15 @@ guest-to-host line; `protocol` is the same host-link protocol version.
 `{"changed":false,"id","manifest_digest","deployment"}` when the digest is already current.
 `switch --verify-only` resolves and verifies the signature (manifests and cosign `.sig` only, no
 layers) and returns `{"changed":false,"verify_only":true,"id","manifest_digest","signature",...}`.
+`pull <ref>` downloads an image and checks its signature without unpacking it or changing any
+container, so a later `switch` to it fetches nothing; the signature is always required. It notes the
+image in `<root>/pulled/<manifest digest>.json`, which keeps its blobs through `gc`, and returns
+`{"pulled":{"image_ref","manifest_digest","config_digest","index_digest"?,"platform","bytes","pulled_at","signature"},"download_bytes":n}`.
 `rollback`: `{"changed":true,"current","previous"}`. `gc`: `{"deployments_removed":[...],
-"blobs_removed":n,"bytes_freed":n}`. `stats` additionally has `link_strategy_used`.
+"blobs_removed":n,"bytes_freed":n}`; `gc --pulled` forgets every pulled image first and adds
+`"pulled_forgotten":n`. `gc --drop-previous` forgets the version the container could `rollback` to and
+adds `"previous_dropped":id`. With `--dry-run` nothing is removed: the answer says what would go and
+how much that frees, with `"dry_run":true`. `stats` additionally has `link_strategy_used`.
 `container list`: `{"containers":[{"name","current":{"id","image_ref"}|null,"previous":...|null}]}`
 (`default` is listed only when it has a deployment). `container rm`: `{"removed","bytes_freed","gc":{...}}`.
 
@@ -342,6 +357,13 @@ Proot has no read-only bind option; this bridge relies on Android's system-font 
 extra file's host permissions to prevent writes by the app uid. It is not enabled for real-root
 invocations or `--launcher chroot`, where those permissions are insufficient. Android permissions
 and SELinux can also make an otherwise present font unavailable.
+
+`shell-spec --launcher direct` is for the direct launcher (`droidc-launch`, no proot; see
+[`design/direct-launcher.md`](design/direct-launcher.md)). Everything is as for proot, fonts and
+`shims` included, with patched copies of the guest's loader and libc appended to `binds`, and
+`launcher` becomes
+`{"kind":"direct","requires_root":false,"link2symlink":…,"hook":"/usr/lib/droidc/guesthook.so","patched":[guest paths],"warnings":[]}`.
+Selkie binds its `libguesthook.so` at `hook` and passes the launcher proot's own options.
 
 `shell-spec --launcher chroot` is for devices where Selkie has real root (Magisk, KernelSU, Shizuku
 started as root). Selkie chooses; droidc runs as the app uid and cannot tell. `launcher` becomes:
@@ -413,7 +435,63 @@ inside the rootfs (directories, or an empty file when the source is a file) and 
 parent directory's owner, so the app-uid `gc` can still delete the deployment; a dangling symlink is
 followed inside the rootfs and its target created. A failing `optional` mount is a warning.
 
+Binds are made shallowest guest path first (stable, so of two on one path the later wins): a
+`--bind DIR:/run` then lies under the deployment's own binds below `/run` instead of over them.
+
 `DROIDC_ENTER_NO_NS=pid,ipc,...` skips those namespaces as if the kernel lacked them (testing).
+
+### `enter --join`
+
+Each `enter` makes a container of its own: its own `/run`, `/tmp` and processes. A session is
+several commands that must share them (the session bus and its services, the link to Android, each
+terminal), so all but the first are run with `droidc enter --join PID -- cmd...`, where PID is the
+first `enter`'s process id, or a file that holds it (waited for up to 20 seconds, as is the
+container behind it: whatever starts a container and what joins it are started together). It finds that `enter`'s init among its children, reads the plan from
+its command line, and refuses unless the plan's rootfs is this container's current one (a process
+id can be reused). It then joins each of the init's namespaces that isn't its own already (the
+user namespace first, as its root, when the container is sealed), `chroot`s to the rootfs when the
+container is not sealed (a sealed one's mount namespace has it as its root), and runs the command
+with the plan's environment plus any `--env`. The command is killed when the joining process is,
+and with the init where there is a pid namespace. `--bind`, `--hostname` and `--seal` belong to
+the first `enter` and are refused here.
+
+### `enter --seal`
+
+Plain `enter` runs the guest as the machine's real root behind a chroot: guest root can mount over
+Android, signal its processes and read every other container. `--seal` runs the guest in a user
+namespace of its own instead, so its root is root only inside.
+
+- **Ids.** Each container gets 131072 ids nothing else on the device uses, from 1073741824 up
+  (above every id Android gives out), recorded as a slot number in `seal.json` in the container's
+  directory and kept from then on. Guest ids 0 to 65535 are the first 65536 of them. If the store's
+  owner (the app) has an id of 65536 or more (an app of a second Android user), that id is mapped
+  to itself inside, on the one id after, so the files it owns still have an owner.
+- **Files.** Nothing on disk is re-owned. Each tree the guest sees (the rootfs and every bind) is a
+  detached copy of the mount (`open_tree(2)`) whose ids are mapped by the container's namespace
+  (`mount_setattr(2)` with `MOUNT_ATTR_IDMAP`, Linux 5.12 on a filesystem that supports it), so
+  on-disk id N is the guest's id N, and what the guest's root writes is root's on disk. A sealed
+  container can still be entered unsealed, and the other way round. A bind whose filesystem can't
+  be mapped is bound as it is, with a warning: its files belong to nobody inside. A rootfs that
+  can't be mapped is an error.
+- **Order.** Mapping a mount takes root over its filesystem, which the guest must not have. So
+  `enter`, still real root, makes the namespace and every mapped tree, changes directory to the
+  rootfs, and only then joins the namespace; the other namespaces are made after, so they belong
+  to it. The init gets the trees as inherited file descriptors, attaches the rootfs on its working
+  directory (which follows a process into a new mount namespace, where a descriptor opened before
+  would still name the old one) and the binds on their mount points.
+- **Leaving the host.** `pivot_root(2)` and a lazy unmount of the old root, not `chroot`: root in
+  a user namespace may call `chroot` again and walk out of one.
+- **What differs inside.** `/sys` is the host's, bound: a new sysfs takes owning the network
+  namespace, which the container shares with Android. A pid namespace is required. The guest can't
+  configure the network, load modules, or mount a filesystem that isn't allowed in a user
+  namespace.
+
+`droidc seal-check` (root) says whether all of that would work for the container's current
+deployment, running nothing in it: `{"sealed": true, "base": N}`, or `{"sealed": false, "reason":
+"..."}`. Selkie asks before it treats a root-mode container as sealed.
+
+A device node bound from Android (a GPU's, say) keeps Android's owner, who is nobody inside: the
+guest reaches it only if its mode lets everyone.
 
 `DROIDC_SELF` gives the real droidc executable path for host-side re-exec. If `DROIDC_LAUNCHER`
 is also set, droidc runs `<launcher> <self> <args>` (for example, `/system/bin/linker64` for a
@@ -582,18 +660,26 @@ as Flatpak does; GLib picks the directory up when it appears. Installations adde
 
 Terminals get the session's display too (#169). droidc writes `$XDG_RUNTIME_DIR/droidc/session.env`
 (mode 0600, owned by the supervising pid) with `WAYLAND_DISPLAY` and the `XDG_*` desktop variables once
-the compositor's socket appears, and adds `DISPLAY` and `XAUTHORITY` once Xwayland's
-`/tmp/.X11-unix/X<n>` answers. A plain `droidc supervise -- …` (how Selkie starts a terminal) that has no
+the compositor's socket appears, and adds `DISPLAY` and `XAUTHORITY` once Xwayland on the session's
+`/tmp/.X11-unix/X<n>` answers a client. Mutter makes two such sockets; the first is the session's. A plain `droidc supervise -- …` (how Selkie starts a terminal) that has no
 `WAYLAND_DISPLAY` of its own takes the record's variables, but only while its Wayland socket still
 answers; `DISPLAY` and `XAUTHORITY` only while that X socket answers. The session removes the record when
 it ends, and a stale one is ignored rather than trusted.
+
+An X server that takes no clients is worse than none: whatever finds its `DISPLAY` waits for ever (#342).
+So when the session's hasn't answered for two minutes, droidc says so in the session's log and takes
+`DISPLAY`, `XAUTHORITY` and `GNOME_SETUP_DISPLAY` out of the bus's activation environment and the user
+manager's. Programs started from there or from a terminal then use Wayland, or fail at once. Those the
+compositor starts itself still inherit its own `DISPLAY`.
 
 Before the compositor starts, and again when the session ends, droidc clears what dead sessions left
 (#12): `wayland-N` sockets that refuse connections and whose `.lock` nobody holds (libwayland keeps an
 exclusive `flock` on it), `/tmp/.X11-unix/X<n>` sockets that refuse connections with their
 `/tmp/.X<n>-lock`, and `.mutter-Xwaylandauth.*` once no X display answers. Nothing is judged by pid:
 the guest shares Android's PID namespace, and Xwayland's own `kill(pid, 0)` check takes a reused pid
-for a live server, so each crashed session pushed the next to another display number.
+for a live server, so each crashed session pushed the next to another display number. droidc also
+makes `/tmp/.X11-unix` and `/tmp/.ICE-unix` (mode 1777), as systemd-tmpfiles does at boot on a host:
+without the first, KWin starts no Xwayland.
 
 The session ends when the session compositor, the bridge or the given command exits; every service
 started for it is then stopped (TERM, then KILL after 3 s), and with `systemd --user` the session's
@@ -687,6 +773,47 @@ the same with droidc's system service directory (see `system_bus_config`). Every
 with `posix_spawn`, never fork: musl's x86_64 `fork()` is the `fork` system call, which Android
 refuses an app (`ENOSYS` on the emulator).
 
+### The user manager (`droidc user-manager`)
+
+Where the image's `systemd --user` doesn't run, the keeper starts `droidc user-manager` beside the
+session bus: [rookery](https://github.com/droidc-dev/rookery)'s manager, on the user's units. It
+runs the user's timers: it starts `timers.target`, which brings up every enabled `.timer` unit, and
+starts their services when they elapse (`OnCalendar=`, in the system's time zone, and the monotonic
+`On...Sec=` settings). And it answers as `org.freedesktop.systemd1`, so units can be started,
+stopped and looked at by name. The session's own services (the desktop, sound, portals) are still
+started by the supervisor and by bus activation: the manager doesn't start `default.target`.
+
+- `systemd1` is served under its name on the session bus and on
+  `$XDG_RUNTIME_DIR/systemd/private`, the socket `systemctl --user` connects to; neither is taken
+  where something already answers. It is a part of the interface: `StartUnit`, `StopUnit`,
+  `RestartUnit`, `TryRestartUnit`, `ReloadUnit`, `ReloadOrRestartUnit`, `GetUnit`, `LoadUnit`,
+  `ListUnits` (and `Filtered`, `ByPatterns`), `ResetFailed`, `ResetFailedUnit`, the `JobNew` and
+  `JobRemoved` signals, and a unit's `Id`, `Description`, `LoadState`, `ActiveState` and
+  `SubState`. That carries `systemctl --user start|stop|restart|is-active|list-units`. There is no
+  `enable`, no transient units (`systemd-run`), and `daemon-reload` answers without doing anything.
+- A unit is read when it is first asked for, with what it requires, and stays as it was read.
+  `systemctl is-active` on a unit that was never asked for is told there is no such object, where
+  systemd says `inactive`.
+- A `Type=dbus` service counts as started once its `BusName=` has an owner on the session bus; the
+  manager asks the bus four times a second while one is starting. Such a unit requires
+  `dbus.socket`, as under systemd, so the image's unit of that name must be there; rookery takes a
+  socket unit as up without listening on it, and the bus is the keeper's.
+- A `Type=notify` service is given `$NOTIFY_SOCKET` (`$XDG_RUNTIME_DIR/droidc/notify`) and
+  counts as started when it says `READY=1` there. Specifiers have the user's values: `%t` is
+  `$XDG_RUNTIME_DIR`, `%h` the home directory, `%U` and `%u` the user, and the machine's and
+  `os-release`'s for the rest.
+- With no timer enabled and nothing to answer on, it exits at once. The timers are read at start:
+  one enabled later runs when the container's services next start, or when it is started by name.
+- After each step it writes when the next timer elapses to `$XDG_RUNTIME_DIR/droidc/next-timer`, as
+  one line: seconds since 1970, then `wake` if a timer elapsing then set `WakeSystem=`, else `sleep`.
+  The file is replaced in one step and removed when no timer is waiting. A host reads it to wake the
+  device for a timer that asked: nothing in the guest can do that on Android. With `systemd --user`
+  running the timers, the keeper starts `droidc user-timers` instead, which asks it every 30 seconds
+  when its next timer elapses and writes the same line.
+- While a timer is waiting it sleeps at most a second at a time, which is how soon it notices that the clock was set or the
+  device slept (a monotonic clock stops in suspend, and nothing tells a process that it did).
+- `Persistent=`, `AccuracySec=` and `RandomizedDelaySec=` are read and not acted on yet.
+
 ### Network interfaces (`ifshim`)
 
 Android refuses an app's `NETLINK_ROUTE` socket (apps targeting API 30 and up), so glibc's
@@ -745,6 +872,129 @@ with `SCM_RIGHTS`. supervise preloads it the same way as ifshim, and sets `ADB_L
 uses its usbfs backend. Details, including re-enumeration into the bootloader:
 [design/usb.md](design/usb.md).
 
+### Which Flatpak a process is, and process 1 (`procshim`)
+
+`/usr/lib/droidc/procshim.so` (`DROIDC_PROCSHIM`, empty turns it off; `crates/procshim`) makes
+`/proc/PID/root/.flatpak-info` read as it does where Flatpak has namespaces (#344). flatpak-portal and
+xdg-desktop-portal open that file to know which app calls them. Without it `Flatpak.Spawn` is refused,
+and with it Chromium's and Electron's sandbox and the image loaders of GTK 4 apps (glycin). The shim asks
+the spawn-server about the pid and:
+
+- for a process in a Flatpak's sandbox, opens the info the server passes with `SCM_RIGHTS`;
+- for a program of the guest's own, reports no such file, which means a program outside any sandbox;
+- when the server can't tell or can't be reached, refuses with `EACCES`. "No such file" there would give
+  a sandboxed app the rights of one outside.
+
+`NSpid` in `/proc/PID/status` gets a second pid in a program that has met a Flatpak: flatpak-portal tells
+an app the pid of a process it had started from the last but one, and there is one pid namespace here.
+The shim also answers `/proc/1/cgroup` with `0::/init.scope`, as on a host whose process 1 is systemd,
+when the real one can't be read (#342). Android hides other users' processes, process 1 among them, and
+libsystemd reads that file in every lookup of a process's unit or session, to learn where the tree starts.
+Without it `sd_pid_get_user_unit` gives "No such process" instead of "in no unit". GNOME Shell carries on
+without systemd's help for the second, but for the first it gives X11 up and leaves an Xwayland that
+serves nobody. `tests/x11.sh` runs a GNOME session on such a `/proc`.
+
+supervise preloads the shim the same way as ifshim. Static programs, and those that make system calls
+themselves, do not go through it.
+
+### Game controllers in root mode (`droidc gamepad`)
+
+Android gives a controller's input to the app on screen, so the host has it and the guest doesn't.
+In root mode the host runs `droidc gamepad --join PIDFILE` as root and writes what each controller
+does to its standard input, a line at a time (`add ID VENDOR PRODUCT NAME`, `key ID CODE 0|1`,
+`abs ID CODE VALUE`, `syn ID`, `remove ID`; `gamepad.rs` has the codes and ranges). Each controller
+becomes a kernel input device made through `/dev/uinput`, with the buttons and axes of the
+kernel's gamepad layout and `FF_RUMBLE`, so a game reads it as one plugged into a PC. Rumble a game
+uploads and plays is written back (`rumble ID STRONG WEAK MS`, `stop ID`) for the host to play on
+the real controller.
+
+- The container's `/dev` is its own, and a sealed container can't make a device node, so the new
+  `/dev/input/eventN` is bind-mounted into the container the pid file names, from outside, and
+  opened to everyone first (inside, its owner is nobody). Nothing announces it: a program that
+  waits for udev to tell it about a new device won't see it; one that looks in `/dev/input` will.
+- The device is the whole machine's while it exists. Android sees it too, as another controller,
+  so the host must tell its own devices apart (Selkie names them).
+- Not offered without root: nothing but root may open `/dev/uinput`. There the host plays the device
+  itself (Selkie does it in proot, which answers for `/dev/input/eventN`). `version` lists `gamepad`.
+- Not yet tried on a device. The lines and the call numbers are tested; the calls are not.
+
+### A headset for the guest's apps (`xrshim`)
+
+`crates/xrshim` is an OpenXR runtime: a library the guest's own OpenXR loader loads into an app, in
+place of Monado or SteamVR. It owns no display and no tracking. It hands the session to the host
+app over the abstract socket named by `DROIDC_XR_SOCKET`, and the host decides whether and when
+the app is shown.
+
+`droidc supervise` offers it when the host named a socket, the library is installed
+(`/usr/lib/droidc/xrshim.so`, or `DROIDC_XRSHIM`; empty turns it off) and the image didn't choose a
+runtime itself: it writes the runtime's manifest to `$XDG_RUNTIME_DIR/droidc-openxr.json` and sets
+`XR_RUNTIME_JSON` for everything it starts. `droidc --version` lists the feature as `openxr`.
+
+The protocol (`crates/xrshim/src/proto.rs`, version 1) is one stream of length-prefixed
+little-endian messages; the guest speaks first:
+
+| From | Message | Carries |
+|---|---|---|
+| guest | `Hello` | protocol version, the app's and engine's names, headless or OpenGL, the extensions it enabled |
+| host | `System` | whether there is a headset for this app (and why not), one eye's recommended size |
+| guest | `Session` | a session exists; the interaction profiles the app has bindings for |
+| host | `State` | where the host wants the session: hidden, visible, focused, or exit, with a reason. Any time |
+| guest | `Wait` | the app is ready for its next frame |
+| host | `Frame` | when it will show, the frame period, whether to draw, the head's pose, each eye's pose and field of view |
+| guest | `Submit` | both eyes side by side as RGBA, top row first (0 by 0: nothing drawn) |
+| guest | `Ended`, `Bye` | the session, then the instance, is gone |
+
+The app sees a session that stays `IDLE` until the host's first `State` (the user's answer), and
+that then moves only by OpenXR's legal steps: `READY`, and after `xrBeginSession` `SYNCHRONIZED`,
+`VISIBLE`, `FOCUSED`; back down through `STOPPING` to `EXITING` when the host says exit. A host
+that closes the socket is an exit. The host paces the app: `xrWaitFrame` returns when `Frame`
+arrives, or after two seconds with "don't draw". Time is `CLOCK_MONOTONIC` on both sides.
+
+What an app gets: OpenXR 1.0, one stereo session, head tracking, `VIEW` and `LOCAL` spaces, and
+one of no graphics (`XR_MND_headless`), OpenGL (`XR_KHR_opengl_enable`, `XR_MNDX_egl_enable`) and
+Vulkan (`XR_KHR_vulkan_enable`, `XR_KHR_vulkan_enable2`). A swapchain image is an ordinary texture
+or `VkImage` in the app's own context or device; the runtime reads it back when the app releases
+it, on the app's thread, with `glReadPixels` or a copy on the app's queue that it waits for, and
+sends the two eyes at `xrEndFrame`. A Vulkan image can have two layers, one for each eye, for an
+app that draws both at once. That is a copy per frame, which costs little next to software
+rendering, and more where the guest has a GPU. It needs no Vulkan extension, so any driver will do,
+Mesa's Venus over a host's socket included; which one is the app's environment to say. Frames of a session the host has hidden are not sent.
+
+Limits, on purpose and known: actions can be created and attached but are never active (no
+controller or hand reaches the guest); one projection layer, no depth, no quad layers, opaque
+blending only; `STAGE` space is not offered because the
+host's floor height isn't known. An abstract socket's name can be taken by any program on the
+device, so when the host sets `DROIDC_XR_UID` the runtime refuses a listener of any other user.
+
+Checked here: the protocol, the lifecycle and the frame copy by unit tests; the whole API against
+a host played by the test (`tests/runtime.rs`); and once by hand with the stock loader and
+`hello_xr -g OpenGL` on Mesa's llvmpipe, which ran a session from start to stop and delivered
+stereo frames. Vulkan is checked by a small app in `tests/vulkan.rs` against Mesa's lavapipe, a real
+driver in software. Not checked: Vulkan through the stock loader or from an engine, on a hardware
+GPU or over Venus; anything inside a guest under proot, on arm64, with EGL or Wayland contexts, or
+with any host on a real headset.
+
+### Buffers for a nested compositor (`bufshim`)
+
+`/usr/lib/droidc/bufshim.so` (`DROIDC_BUFSHIM`, empty turns it off; `crates/bufshim`) lets a
+compositor that runs inside the guest and presents to the host's Wayland compositor (gamescope with
+`--backend wayland`) start on software Vulkan. gamescope needs a Vulkan device that exports its
+images as dma-bufs; lavapipe makes those by wrapping a memfd with `/dev/udmabuf`, which an Android
+app does not have. Where the device is missing, the shim answers `UDMABUF_CREATE` with a duplicate
+of the memfd, and stands an already-readable eventfd in for a file `epoll` refuses (a compositor
+polls a buffer to learn that rendering has finished; here it has by the time the buffer is handed
+over). The host's compositor must take such a buffer through `zwp_linux_dmabuf_v1` by mapping it,
+which Selkie's does.
+
+Drawing has to be finished before the buffer is handed over, because the stand-in has no fences of
+its own. KWin with llvmpipe only flushes, unless EGL offers native fences, and the host then showed
+frames with blocks missing. llvmpipe offers them when it can export a sync file from a dma-buf once
+at start, so the shim answers that (`DMA_BUF_IOCTL_EXPORT_SYNC_FILE`) with an eventfd that has
+already signalled. llvmpipe finishes its drawing before it gives a fence out.
+
+A real `/dev/udmabuf` is left alone, and so is everything on a GPU driver.
+supervise preloads it the same way as ifshim.
+
 ### `--systemd=off|auto|on` (opt-in while it is proven)
 
 bootc images are systemd images, and GNOME depends on `systemd --user` (session services,
@@ -776,7 +1026,8 @@ with the system bus and `droidc login1` its units expect:
 - Runtime masks disable Podman auto-update on the fake cgroup tree and the native document portal
   when FUSE cannot be opened. GNOME and GTK portal backends are conditioned on the user manager's
   display environment and stop with `graphical-session.target`; the next graphical session resets
-  only those backends' failed state. See [`android-integration.md`](android-integration.md) for
+  only those backends' failed state. The bus starts portals through `droidc portal-start`, so one that
+  can't start is an error at once rather than a 25 s wait. See [`android-integration.md`](android-integration.md) for
   non-FUSE file-chooser support and limitations.
 - `auto` uses it when the image has systemd and the shim exists; `off` (default) keeps
   `dbus-daemon` and the session's own services. Not verified on Android yet: see
@@ -841,7 +1092,8 @@ some to the app), and the spawn-server starts a sibling proot:
   `/var/lib/flatpak/repo`). So the rootfs and the launcher's directory binds are also bound at their
   own host paths in the sandbox, where the chains resolve and nothing else looks.
 - The launcher's own flags are kept (`--kill-on-exit`, `--link2symlink`), `-0` only when the caller is
-  (proot's) root, and descriptors are put back at their numbers. `--info-fd` gets the proot's pid,
+  (proot's) root, and descriptors are put back at their numbers. `--info-fd` gets the pid of the
+  sandbox's first process (not proot's: `flatpak kill` kills that pid),
   `--json-status-fd` the pid and the exit code, `--sync-fd` closes when the sandbox ends, and the
   sandbox is killed when the shim goes (it kills the sandbox's process group when the shim's
   connection closes). `--die-with-parent` makes the shim go with its caller: it sets
@@ -854,8 +1106,18 @@ some to the app), and the spawn-server starts a sibling proot:
   variables the guest droidc is bound in the sandbox at `/run/droidc/sandbox-env`, sets them and
   `execvp`s the command.
 - It is a filesystem view, not isolation: no namespaces (`--unshare-*`, `--userns`, `--pidns` are
-  ignored), no seccomp, `--ro-*` binds are writable, overlays are refused, and portals that read
-  `/proc/PID/root` see the guest's root, not the sandbox's.
+  ignored), no seccomp, `--ro-*` binds are writable and overlays are refused.
+- `--lock-file`s are held by the shim until the sandbox ends. Flatpak calls an instance running while
+  its `.ref` is locked, so `flatpak ps` lists it.
+- A portal finds out which app a caller is from `/proc/PID/root/.flatpak-info`, and `/proc/PID/root` is
+  the host's root for every process under proot. So the spawn-server keeps the `/.flatpak-info` that
+  Flatpak gave each sandbox, and answers for a pid (`{"identify": PID}`) with the sandbox it is in: by
+  its tracer, which is that sandbox's proot and which no process can change, or under the direct
+  launcher by its ancestors. `procshim` (below) puts that answer where portals look. The app's own copy
+  of the file is writable, and nothing reads it.
+- The spawn-server refuses every other request from inside a Flatpak's sandbox. Its socket is an
+  abstract one, which a sandbox shares, and an app that could ask there would get a root command, or a
+  sandbox that says it is another app.
 
 `--session` also starts `droidc login1`, a stand-in for `systemd-logind` on the system bus (one session,
 one seat, always active; `TakeDevice` and power operations refused), and sets `XDG_SESSION_ID=1`,
@@ -886,3 +1148,13 @@ bus's activation environment and the user manager's. `RegisterClient` hands out 
 GL helper synchronously, without `LIBGL_ALWAYS_SOFTWARE`, and stops responding until it exits (#303).
 `Logout` ends the session: the stand-in exits 64 and the supervisor stops the session with status 0.
 `Shutdown` and `Reboot` are refused, and `CanShutdown` is false. A real gnome-session keeps the name.
+
+## Sealed launcher spec
+
+`droidc shell-spec --sealed` narrows what the guest sees of droidc's state to its own container (#107).
+Unsealed, the whole root is bound at `/run/droidc/root`: every container, the blob store and the trust
+policy. Sealed, a named container gets only `containers/<name>`; the default container, whose state is
+the root's top level, keeps the root with `containers`, `blobs`, `pulled` and `policy.json` covered by
+something empty. Under proot this is not a boundary (same uid, paths only rewritten); it keeps honest
+programs and stray writes out. Off by default, and not yet run against a real guest: guest commands
+that read the blob store or another container will not find them.

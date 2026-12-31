@@ -5,7 +5,7 @@
 //! "Pair device with pairing code"; the host finds that pairing service by mDNS and takes the six-digit
 //! code in a notification, so Settings can stay on screen. The code comes back here and this adb pairs
 //! (`adb pair 127.0.0.1:<port>`, code on stdin), so the key stays in the guest's `~/.android` and the
-//! host never holds one.
+//! host never holds one. Where an earlier pairing still connects, it says so and asks for no code.
 //!
 //! Any other `droidc adb ARGS` asks the host for Wireless debugging's current port, runs
 //! `adb connect 127.0.0.1:<port>` (the pairing lasts, the port changes each time it turns on), then runs
@@ -215,6 +215,12 @@ fn connect(socket: &str) -> Result<u16> {
 }
 
 fn pair(socket: &str) -> Result<i32> {
+    // A pairing lasts: where an earlier one still stands, connecting works, and asking for a new code
+    // would only leave a notification nobody needs to answer.
+    if let Ok(port) = connect(socket) {
+        println!("Already paired. Connected to this device at {HOST}:{port}.");
+        return Ok(0);
+    }
     eprintln!("Asking Selkie to open Wireless debugging…");
     let v = ask_host(socket, &json!({"kind": "adb-pair"}), PAIR_WAIT, |m| {
         eprintln!("{m}")

@@ -3,7 +3,7 @@
 //! function.
 //!
 //! Variadic libc functions (`open`, `openat`, `prctl`) cannot be defined in stable Rust, so they are
-//! declared with their fixed arguments, the optional ones included. On x86_64 and aarch64 Linux a
+//! declared with their fixed arguments, the optional ones included. On x86_64, aarch64 and 32-bit ARM Linux a
 //! variadic call passes integer arguments exactly like a fixed one, so the callee reads the same
 //! registers. A caller that did not pass a mode leaves garbage in it, which only `O_CREAT` and
 //! `O_TMPFILE` look at.
@@ -218,7 +218,7 @@ macro_rules! export_open {
         /// Called as libc's `open`; `path` is a NUL-terminated string.
         // Stable Rust cannot define a variadic function, so this takes the mode as a fixed argument (see
         // the module docs). rustc's `invalid_runtime_symbol_definitions` flags that for the symbols std
-        // itself calls; on x86_64 and aarch64 Linux a variadic call passes the same registers, which the
+        // itself calls; on x86_64, aarch64 and 32-bit ARM Linux a variadic call passes the same registers, which the
         // preload tests exercise. The lint is newer than some toolchains, hence `unknown_lints`.
         #[allow(unknown_lints, invalid_runtime_symbol_definitions)]
         #[no_mangle]
@@ -240,7 +240,7 @@ macro_rules! export_openat {
         /// Called as libc's `openat`; `path` is a NUL-terminated string.
         // Stable Rust cannot define a variadic function, so this takes the mode as a fixed argument (see
         // the module docs). rustc's `invalid_runtime_symbol_definitions` flags that for the symbols std
-        // itself calls; on x86_64 and aarch64 Linux a variadic call passes the same registers, which the
+        // itself calls; on x86_64, aarch64 and 32-bit ARM Linux a variadic call passes the same registers, which the
         // preload tests exercise. The lint is newer than some toolchains, hence `unknown_lints`.
         #[allow(unknown_lints, invalid_runtime_symbol_definitions)]
         #[no_mangle]
@@ -644,6 +644,43 @@ macro_rules! export_readdir {
 export_readdir!(readdir, "readdir", libc::dirent);
 export_readdir!(readdir64, "readdir64", libc::dirent64);
 
+type FaccessatFn = unsafe extern "C" fn(c_int, *const c_char, c_int, c_int) -> c_int;
+
+/// systemd 261 checks its executor with `faccessat(fd, "", X_OK, AT_EMPTY_PATH)`. glibc makes that a
+/// `faccessat2` system call, which Android's app seccomp filter refuses before Android 17, and then
+/// answers `EINVAL`, because the older call has no flags: "Failed to pin executor binary", and the
+/// manager doesn't start. The file is asked about by its name in `/proc/self/fd` instead.
+///
+/// # Safety
+/// Called as libc's `faccessat`.
+#[no_mangle]
+pub unsafe extern "C" fn faccessat(
+    dirfd: c_int,
+    path: *const c_char,
+    mode: c_int,
+    flags: c_int,
+) -> c_int {
+    let Some(real) = real!("faccessat", FaccessatFn) else {
+        set_errno(libc::ENOSYS);
+        return -1;
+    };
+    // SAFETY: the real function with the caller's arguments.
+    let r = unsafe { real(dirfd, path, mode, flags) };
+    if r == 0 || errno() != libc::EINVAL || flags & libc::AT_EMPTY_PATH == 0 || dirfd < 0 {
+        return r;
+    }
+    // SAFETY: the caller's string.
+    if !unsafe { path_arg(path) }.is_some_and(|p| p.as_os_str().is_empty()) {
+        return r;
+    }
+    let Ok(name) = CString::new(format!("/proc/self/fd/{dirfd}")) else {
+        return r;
+    };
+    // `AT_EACCESS` is left out with the rest: a guest's processes all run as the app's one user.
+    // SAFETY: the real function; `name` outlives the call.
+    unsafe { real(libc::AT_FDCWD, name.as_ptr(), mode, 0) }
+}
+
 const PR_SET_SECUREBITS: c_int = 28;
 const PR_SET_SECCOMP: c_int = 22;
 const SECCOMP_MODE_FILTER: c_ulong = 2;
@@ -673,10 +710,43 @@ pub unsafe extern "C" fn prctl(
     a4: c_ulong,
     a5: c_ulong,
 ) -> c_int {
-    let Some(real) = real!(
-        "prctl",
-        unsafe extern "C" fn(c_int, c_ulong, c_ulong, c_ulong, c_ulong) -> c_int
-    ) else {
+    let real = real!("prctl", PrctlFn);
+    // SAFETY: the caller's arguments.
+    unsafe { prctl_with(real, option, a2, a3, a4, a5) }
+}
+
+type PrctlFn = unsafe extern "C" fn(c_int, c_ulong, c_ulong, c_ulong, c_ulong) -> c_int;
+
+/// What a 32-bit program built for 64-bit time calls in place of `prctl` (glibc renames it there), as
+/// Debian's armhf systemd is.
+///
+/// # Safety
+/// As [`prctl`].
+#[cfg(target_pointer_width = "32")]
+#[no_mangle]
+pub unsafe extern "C" fn __prctl_time64(
+    option: c_int,
+    a2: c_ulong,
+    a3: c_ulong,
+    a4: c_ulong,
+    a5: c_ulong,
+) -> c_int {
+    let real = real!("__prctl_time64", PrctlFn).or_else(|| real!("prctl", PrctlFn));
+    // SAFETY: the caller's arguments.
+    unsafe { prctl_with(real, option, a2, a3, a4, a5) }
+}
+
+/// # Safety
+/// As [`prctl`]; `real` is libc's function for the name the caller used.
+unsafe fn prctl_with(
+    real: Option<PrctlFn>,
+    option: c_int,
+    a2: c_ulong,
+    a3: c_ulong,
+    a4: c_ulong,
+    a5: c_ulong,
+) -> c_int {
+    let Some(real) = real else {
         set_errno(libc::ENOSYS);
         return -1;
     };

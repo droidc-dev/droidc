@@ -258,7 +258,7 @@ selected call sites.
    proot should stay as a fallback, chosen per image or per program, as DroidDeck does.
 4. **Unit and cgroup faking is needed in either mode.** rookery (#129) owning units, and a consistent
    `/proc/self/cgroup`, are needed whatever the execution mechanism. An example is gnome-shell's own
-   unit lookup, which breaks Xwayland (#342).
+   unit lookup, which broke Xwayland (#342) until `procshim` answered for the hidden process 1.
 5. **Suggested first step:** a flag-gated prototype with four parts:
    - the loader/libc call-site patcher;
    - a SIGSYS handler for the calls Android's filter blocks;
