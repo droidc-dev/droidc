@@ -355,8 +355,9 @@ Restart guest processes to pick up a newly selected file.
 
 Flatpak apps do not get the bridge. A sandbox has no `/run/droidc`, and fontconfig given a
 `FONTCONFIG_FILE` it cannot read loads no configuration at all, not even the runtime's own
-`/etc/fonts`, so the `bwrap` shim drops an inherited `FONTCONFIG_FILE` that names a generated
-`/run/droidc/fontconfig-<id>/` path unless the sandbox binds it (a `--setenv` from Flatpak is kept).
+`/etc/fonts`, so the `bwrap` shim drops a `FONTCONFIG_FILE` that names a generated
+`/run/droidc/fontconfig-<id>/` path unless the sandbox binds it, whether it is inherited or comes as a
+`--setenv`, which is how Flatpak passes on the session's environment.
 The app then reads its runtime's fontconfig. Android's fonts and the updated emoji font are not
 available to it: Flatpak does not expose paths under `/run`.
 

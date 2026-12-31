@@ -857,11 +857,11 @@ fn write_fd(fd: i32, text: &str) {
 /// The environment of the sandbox's command: what the caller has (unless `--clearenv`), then
 /// `--setenv` and `--unsetenv` in order.
 ///
-/// One inherited variable is dropped: the `FONTCONFIG_FILE` droidc exports for the session points
-/// into `/run/droidc`, which a sandbox does not have unless it binds it, and a fontconfig given a
-/// file that is not there loads no configuration at all, not even the runtime's own (#332). Without
-/// it the app reads the `/etc/fonts` of its runtime. A value the caller sets with `--setenv`, or
-/// that names a path the sandbox does bind, is the caller's choice and stays.
+/// Less one variable. The `FONTCONFIG_FILE` droidc sets for the session names a file under
+/// `/run/droidc`, which a sandbox only has if it binds it, and a fontconfig given a file that is not
+/// there loads no configuration at all, not even the runtime's own (#332). Without the variable the app
+/// reads its runtime's `/etc/fonts`. This looks at the result, not at what is inherited: Flatpak starts
+/// bubblewrap with an empty environment and repeats the session's as `--setenv`s.
 fn sandbox_env(
     inherited: impl IntoIterator<Item = (String, String)>,
     a: &Args,
@@ -874,27 +874,19 @@ fn sandbox_env(
             .filter(|(k, _)| k != crate::spawn::SOCKET_ENV)
             .collect()
     };
-    if env
-        .get("FONTCONFIG_FILE")
-        .is_some_and(|v| crate::fonts::is_session_config(v) && !binds_path(&a.ops, v))
-    {
-        env.remove("FONTCONFIG_FILE");
-    }
     for (k, v) in &a.env {
         match v {
             Some(v) => env.insert(k.clone(), v.clone()),
             None => env.remove(k),
         };
     }
+    if env
+        .get("FONTCONFIG_FILE")
+        .is_some_and(|v| crate::fonts::is_session_config(v) && guest_path(&a.ops, v).is_none())
+    {
+        env.remove("FONTCONFIG_FILE");
+    }
     env
-}
-
-/// Whether a bind puts `path`, or a directory above it, into the sandbox.
-fn binds_path(ops: &[Op], path: &str) -> bool {
-    ops.iter().any(|op| match op {
-        Op::Bind { dest, .. } => Path::new(path).starts_with(dest),
-        _ => false,
-    })
 }
 
 /// `--die-with-parent`: bubblewrap has the kernel SIGKILL the sandbox when its parent dies. Here the
@@ -1274,47 +1266,57 @@ mod tests {
     }
 
     /// The session's `FONTCONFIG_FILE` names a path a Flatpak sandbox does not have, so the app
-    /// would load no fontconfig at all (#332): it must not be inherited.
+    /// would load no fontconfig at all (#332). Flatpak passes it as `--setenv`; others inherit it.
     #[test]
-    fn the_sessions_fontconfig_file_is_not_inherited() {
-        let a = Args::default();
+    fn a_sandbox_without_the_sessions_fontconfig_is_not_pointed_at_it() {
         let env = sandbox_env(
             vars(&[("FONTCONFIG_FILE", SESSION_FONTS), ("HOME", "/root")]),
-            &a,
+            &Args::default(),
         );
-        assert!(!env.contains_key("FONTCONFIG_FILE"));
         // The rest of the environment is untouched.
-        assert_eq!(env["HOME"], "/root");
+        assert_eq!(env, BTreeMap::from([("HOME".into(), "/root".into())]));
+        let flatpak = Args {
+            env: vec![
+                ("FONTCONFIG_FILE".into(), Some(SESSION_FONTS.into())),
+                ("HOME".into(), Some("/root".into())),
+            ],
+            ..Args::default()
+        };
+        assert_eq!(
+            sandbox_env(vars(&[]), &flatpak),
+            BTreeMap::from([("HOME".into(), "/root".into())])
+        );
     }
 
     #[test]
-    fn other_fontconfig_files_and_explicit_values_stay() {
-        let a = Args::default();
-        let env = sandbox_env(vars(&[("FONTCONFIG_FILE", "/etc/fonts/mine.conf")]), &a);
-        assert_eq!(env["FONTCONFIG_FILE"], "/etc/fonts/mine.conf");
-        // `--setenv` is the caller's own choice, whatever the value.
+    fn other_fontconfig_files_stay() {
+        let mine = "/etc/fonts/mine.conf";
+        let env = sandbox_env(vars(&[("FONTCONFIG_FILE", mine)]), &Args::default());
+        assert_eq!(env["FONTCONFIG_FILE"], mine);
+        // Also one that replaces the session's.
         let a = Args {
-            env: vec![("FONTCONFIG_FILE".into(), Some(SESSION_FONTS.into()))],
+            env: vec![("FONTCONFIG_FILE".into(), Some(mine.into()))],
             ..Args::default()
         };
         let env = sandbox_env(vars(&[("FONTCONFIG_FILE", SESSION_FONTS)]), &a);
-        assert_eq!(env["FONTCONFIG_FILE"], SESSION_FONTS);
+        assert_eq!(env["FONTCONFIG_FILE"], mine);
     }
 
-    /// A sandbox that does bind the path (the directory, or `/run/droidc` or `/` above it) gets the
-    /// variable; a bind of a sibling, or one that only shares a name prefix, does not count.
+    /// A sandbox that binds the path (the directory, or `/run/droidc` or `/` above it) gets the
+    /// variable, unless something is mounted over it; a bind of a sibling does not count.
     #[test]
     fn a_sandbox_that_binds_the_config_keeps_it() {
         let bind = |dest: &str| Op::Bind {
             src: "/x".into(),
             dest: dest.into(),
         };
-        let env_with = |dest: &str| {
+        let kept = |ops: Vec<Op>| {
             let a = Args {
-                ops: vec![bind(dest)],
+                ops,
                 ..Args::default()
             };
             sandbox_env(vars(&[("FONTCONFIG_FILE", SESSION_FONTS)]), &a)
+                .contains_key("FONTCONFIG_FILE")
         };
         for dest in [
             "/",
@@ -1323,24 +1325,24 @@ mod tests {
             "/run/droidc/fontconfig-91a07cee",
             SESSION_FONTS,
         ] {
-            assert_eq!(env_with(dest)["FONTCONFIG_FILE"], SESSION_FONTS, "{dest}");
+            assert!(kept(vec![bind(dest)]), "{dest}");
         }
         for dest in [
             "/run/droidc/android-fonts",
             "/run/droidc/fontconfig-91a07ce",
             "/usr",
         ] {
-            assert!(!env_with(dest).contains_key("FONTCONFIG_FILE"), "{dest}");
+            assert!(!kept(vec![bind(dest)]), "{dest}");
         }
-        // Only a bind puts a path in the sandbox: a directory of its own does not.
-        let a = Args {
-            ops: vec![Op::Dir {
-                dest: "/run/droidc".into(),
-            }],
-            ..Args::default()
+        let run = || Op::Tmpfs {
+            dest: "/run".into(),
         };
-        let env = sandbox_env(vars(&[("FONTCONFIG_FILE", SESSION_FONTS)]), &a);
-        assert!(!env.contains_key("FONTCONFIG_FILE"));
+        assert!(!kept(vec![bind("/"), run()]));
+        assert!(kept(vec![run(), bind("/run/droidc")]));
+        // A directory of the sandbox's own has nothing in it.
+        assert!(!kept(vec![Op::Dir {
+            dest: "/run/droidc".into(),
+        }]));
     }
 
     #[test]
