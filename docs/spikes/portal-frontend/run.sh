@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# What the upstream portal frontend does in a guest with no desktop around it: which portals it
+# What the upstream portal frontend does in a guest with no desktop's backend: which portals it
 # offers for which backend interfaces, who it says is calling, and whether it runs from a bundle on
 # an image that has none. The results are in README.md. Needs docker.
 set -euo pipefail

@@ -19,8 +19,8 @@ Yes. Build it as a portal **backend** and keep upstream's `xdg-desktop-portal` a
 along where an image has none.
 
 1. Before any split, serve two small interfaces, `Access` and `AppChooser`. Without them the frontend
-   hides the camera, location, wallpaper and link portals in an image with no desktop's backend, which is
-   what an APK's base image is, even though droidc and Selkie already do that work (tested).
+   hides the camera, location, wallpaper and link portals in an image with no desktop's backend (tested),
+   as an APK's base image will usually be, even though droidc and Selkie already do that work.
 2. Move the portal code into its own crate in this workspace, behind a `Host` trait, then to its own
    repository, as rookery went.
 3. Move the Android half out of Selkie as well. The APK of a repackaged app needs that Kotlin code just as
@@ -48,8 +48,8 @@ droidc already stands in for. The rest need a backend interface. Where the image
 (GNOME's, KDE's, GTK's), that gives them, in a session and, since #405, to an app opened on its own (read).
 Where it has none, as an image made for one app won't, there is only droidc's.
 
-**Two gates** (tested, except Screenshot, which is read). droidc serves FileChooser, Wallpaper, Print and ScreenCast. With only those, the
-frontend offers FileChooser, Print and ScreenCast.
+**Two gates** (tested, except Screenshot, which is read). droidc serves FileChooser, Wallpaper, Print and
+ScreenCast. With only those, the frontend offers FileChooser, Print and ScreenCast.
 
 - `Access` is the "may this app ...?" question. The frontend leaves out **Camera, Location, Wallpaper,
   Background and Screenshot** when no backend has it.
