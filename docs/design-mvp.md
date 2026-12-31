@@ -1035,7 +1035,8 @@ with the system bus and `droidc login1` its units expect:
   when FUSE cannot be opened. GNOME and GTK portal backends are conditioned on the user manager's
   display environment and stop with `graphical-session.target`; the next graphical session resets
   only those backends' failed state. The bus starts portals through `droidc portal-start`, so one that
-  can't start is an error at once rather than a 25 s wait. See [`android-integration.md`](android-integration.md) for
+  can't start is an error at once rather than a 25 s wait, and an app opened without a session has them
+  too (#399). See [`android-integration.md`](android-integration.md) for
   non-FUSE file-chooser support and limitations.
 - `auto` uses it when the image has systemd and the shim exists; `off` (default) keeps
   `dbus-daemon` and the session's own services. Not verified on Android yet: see

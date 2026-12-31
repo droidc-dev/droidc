@@ -16,6 +16,18 @@ use zbus::zvariant::{ObjectPath, OwnedObjectPath};
 const GTK: &str = "org.freedesktop.impl.portal.desktop.gtk";
 const UNIT: &str = "xdg-desktop-portal-gtk.service";
 const OUTSIDE: &str = "droidc-outside-session-xdg-desktop-portal-gtk.service";
+const PORTAL: &str = "org.freedesktop.portal.Desktop";
+const PORTAL_UNIT: &str = "xdg-desktop-portal.service";
+const PORTAL_OUTSIDE: &str = "droidc-outside-session-xdg-desktop-portal.service";
+
+/// The name that `unit` takes.
+fn name_of(unit: &str) -> &'static str {
+    if [PORTAL_UNIT, PORTAL_OUTSIDE].contains(&unit) {
+        PORTAL
+    } else {
+        GTK
+    }
+}
 
 /// What the manager does with a unit it is asked to start.
 #[derive(Clone, Copy, PartialEq)]
@@ -34,6 +46,7 @@ struct Units {
     state: HashMap<String, (&'static str, u64)>,
     started: Vec<String>,
     stopped: Vec<String>,
+    restarted: Vec<String>,
     env: Vec<String>,
 }
 
@@ -61,7 +74,7 @@ impl Manager {
             u.does.get(&name).copied().unwrap_or(Does::Fail)
         };
         if does == Does::Run {
-            c.request_name(GTK).await.unwrap();
+            c.request_name(name_of(&name)).await.unwrap();
         }
         let state = match does {
             Does::Run => "active",
@@ -84,7 +97,7 @@ impl Manager {
         _mode: String,
         #[zbus(connection)] c: &zbus::Connection,
     ) -> OwnedObjectPath {
-        let _ = c.release_name(GTK).await;
+        let _ = c.release_name(name_of(&name)).await;
         let mut u = self.0.lock().unwrap();
         u.state.insert(name.clone(), ("inactive", monotonic_us()));
         u.stopped.push(name);
@@ -93,12 +106,29 @@ impl Manager {
             .into()
     }
 
+    fn try_restart_unit(&self, name: String, _mode: String) -> OwnedObjectPath {
+        std::thread::sleep(Duration::from_millis(300));
+        self.0.lock().unwrap().restarted.push(name);
+        ObjectPath::try_from("/org/freedesktop/systemd1/job/3")
+            .unwrap()
+            .into()
+    }
+
+    fn reset_failed_unit(&self, name: String) {
+        // As systemd: only a unit that has failed is reset, not one that is about to have.
+        if let Some(s) = self.0.lock().unwrap().state.get_mut(&name) {
+            if s.0 == "failed" {
+                s.0 = "inactive";
+            }
+        }
+    }
+
     async fn load_unit(
         &self,
         name: String,
         #[zbus(object_server)] server: &zbus::ObjectServer,
     ) -> OwnedObjectPath {
-        let which = if name == OUTSIDE { "outside" } else { "unit" };
+        let which = name.replace(['-', '.'], "_");
         let path = ObjectPath::try_from(format!("/org/freedesktop/systemd1/unit/{which}")).unwrap();
         let _ = server.at(&path, Unit(self.0.clone(), name)).await;
         path.into()
@@ -173,7 +203,7 @@ impl Guest {
         self.dir.path().join("run")
     }
 
-    /// An image with the GTK backend, on a bus that asks droidc for it.
+    /// An image with the portal and the GTK backend, on a bus that asks droidc for them.
     fn new(env: &[&str], does: &[(&str, Does)]) -> Option<Guest> {
         let found = std::env::var_os("PATH")
             .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("dbus-daemon").is_file()));
@@ -184,11 +214,13 @@ impl Guest {
         let dir = tempfile::tempdir().unwrap();
         let (run, data) = (dir.path().join("run"), dir.path().join("data"));
         std::fs::create_dir_all(data.join("dbus-1/services")).unwrap();
-        std::fs::write(
-            data.join(format!("dbus-1/services/{GTK}.service")),
-            format!("[D-BUS Service]\nName={GTK}\nExec=/bin/false\nSystemdService={UNIT}\n"),
-        )
-        .unwrap();
+        for (name, unit) in [(GTK, UNIT), (PORTAL, PORTAL_UNIT)] {
+            std::fs::write(
+                data.join(format!("dbus-1/services/{name}.service")),
+                format!("[D-BUS Service]\nName={name}\nExec=/bin/false\nSystemdService={unit}\n"),
+            )
+            .unwrap();
+        }
         std::fs::create_dir_all(&run).unwrap();
         droidc::portal_start::offer(
             &run,
@@ -235,6 +267,10 @@ impl Guest {
 
     /// Asks the bus to start the backend, as the portal frontend does.
     fn ask(&self) -> (zbus::Result<()>, Duration) {
+        self.ask_for(GTK)
+    }
+
+    fn ask_for(&self, name: &str) -> (zbus::Result<()>, Duration) {
         let t = Instant::now();
         let r = self
             .app
@@ -243,7 +279,7 @@ impl Guest {
                 "/org/freedesktop/DBus",
                 Some("org.freedesktop.DBus"),
                 "StartServiceByName",
-                &(GTK, 0u32),
+                &(name, 0u32),
             )
             .map(|_| ());
         (r, t.elapsed())
@@ -311,9 +347,101 @@ fn a_session_gets_the_images_own_unit() {
     // A session starts: what ran outside one makes way.
     guest.units.lock().unwrap().env = vec!["DISPLAY=:0".into()];
     droidc::portal_start::end_outside_session(&guest.app, &guest.run());
-    assert_eq!(guest.units.lock().unwrap().stopped, [OUTSIDE]);
+    assert!(guest
+        .units
+        .lock()
+        .unwrap()
+        .stopped
+        .contains(&OUTSIDE.to_string()));
     assert!(guest.ask().0.is_ok());
     assert_eq!(guest.started(), [OUTSIDE, UNIT]);
+}
+
+#[test]
+fn an_app_on_its_own_gets_a_portal_that_needs_no_session() {
+    // The image's own unit is refused without a session (#399).
+    let does = [(PORTAL_OUTSIDE, Does::Run), (PORTAL_UNIT, Does::Fail)];
+    let Some(guest) = Guest::new(&[], &does) else {
+        return;
+    };
+    let _display = std::os::unix::net::UnixListener::bind(guest.run().join("wayland-0")).unwrap();
+    let (r, _) = guest.ask_for(PORTAL);
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(guest.started(), [PORTAL_OUTSIDE]);
+    // It had a display from the start.
+    assert!(!droidc::portal_start::display_is_up(&guest.run(), || Ok(
+        guest.app.clone()
+    )));
+
+    // A session starts: the image's own, which can run now.
+    {
+        let mut u = guest.units.lock().unwrap();
+        u.env = vec!["WAYLAND_DISPLAY=wayland-1".into()];
+        u.does.insert(PORTAL_UNIT.into(), Does::Run);
+    }
+    droidc::portal_start::end_outside_session(&guest.app, &guest.run());
+    let mut stopped = guest.units.lock().unwrap().stopped.clone();
+    stopped.sort();
+    assert_eq!(stopped, [OUTSIDE, PORTAL_OUTSIDE]);
+    assert!(guest.ask_for(PORTAL).0.is_ok());
+    assert_eq!(guest.started(), [PORTAL_OUTSIDE, PORTAL_UNIT]);
+}
+
+#[test]
+fn a_portal_from_before_the_display_starts_again_once() {
+    let does = [(PORTAL_OUTSIDE, Does::Run), (OUTSIDE, Does::Fail)];
+    let Some(guest) = Guest::new(&[], &does) else {
+        return;
+    };
+    let restarted = || guest.units.lock().unwrap().restarted.clone();
+    let up = || droidc::portal_start::display_is_up(&guest.run(), || Ok(guest.app.clone()));
+    assert!(guest.ask_for(PORTAL).0.is_ok());
+    assert!(guest.ask().0.is_err(), "the backend needs a display");
+    assert!(!up(), "there is no display yet");
+    assert!(restarted().is_empty());
+    let display = std::os::unix::net::UnixListener::bind(guest.run().join("wayland-0")).unwrap();
+    // The backend's unit is still ending, and fails while the portal is about to start again.
+    let set = |units: &Shared, state| {
+        units
+            .lock()
+            .unwrap()
+            .state
+            .insert(OUTSIDE.into(), (state, monotonic_us()));
+    };
+    set(&guest.units, "deactivating");
+    let units = guest.units.clone();
+    let ending = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        set(&units, "failed");
+    });
+    // A second app that comes meanwhile waits for the portal too.
+    std::thread::scope(|s| {
+        let first = s.spawn(up);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!up());
+        assert_eq!(restarted(), [PORTAL_OUTSIDE]);
+        assert!(first.join().unwrap());
+    });
+    ending.join().unwrap();
+    assert!(!up(), "an app's dialogs outlive the next app's start");
+    assert_eq!(restarted(), [PORTAL_OUTSIDE]);
+    // The backend is tried again at once, though it failed a moment ago.
+    guest
+        .units
+        .lock()
+        .unwrap()
+        .does
+        .insert(OUTSIDE.into(), Does::Run);
+    assert!(guest.ask().0.is_ok());
+    drop(display);
+
+    // A session's portal is not this one's concern.
+    std::fs::remove_file(guest.run().join("wayland-0")).unwrap();
+    droidc::portal_start::end_outside_session(&guest.app, &guest.run());
+    assert!(guest.ask_for(PORTAL).0.is_ok());
+    droidc::portal_start::end_outside_session(&guest.app, &guest.run());
+    let _display = std::os::unix::net::UnixListener::bind(guest.run().join("wayland-0")).unwrap();
+    assert!(!up());
 }
 
 #[test]

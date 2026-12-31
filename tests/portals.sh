@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
-# The desktop portal answers in a real guest (droidc#305): droidc keeps `systemd --user` in a systemd
-# image, as in Selkie, and a GTK app opens without waiting for a portal. GTK asks xdg-desktop-portal
-# for several portals as it starts, and waits 25 s for each that gets no answer.
+# The desktop portal answers in a real guest (droidc#305, #399): droidc keeps `systemd --user` in a
+# systemd image, as in Selkie, and a GTK app opens without waiting for a portal. GTK asks
+# xdg-desktop-portal for several portals as it starts, and waits 25 s for each that gets no answer. An
+# app on its own, with no desktop session, also gets the Settings and FileChooser portals and follows the
+# dark style.
+#
+# All of it runs with the portal's unit as Ubuntu ships it and as upstream does (Fedora too), which
+# refuses to start without a session. The two run at once.
 #
 # Usage: tests/portals.sh DROIDC SHIM_DIR
 #   DROIDC    a droidc binary the guest can run (the static musl build)
@@ -11,7 +16,7 @@
 # which is how a guest sees both on Android.
 set -euo pipefail
 
-[[ $# -eq 2 ]] || { sed -n '6,9p' "$0"; exit 2; }
+[[ $# -eq 2 ]] || { sed -n '10,13p' "$0"; exit 2; }
 D=$(readlink -f "$1")
 SHIM=$(readlink -f "$(find "$2" -maxdepth 1 -name '*cgshim*.so' | head -n1)")
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -21,10 +26,13 @@ RUN=/run/user/1000
 # Under the 25 s a call waits for a portal that never answers.
 LIMIT=15
 FAILED=0
-GUESTS=()
+UNITS=(ubuntu upstream)
 
 cleanup() {
-  [[ ${#GUESTS[@]} -eq 0 ]] || docker rm -f "${GUESTS[@]}" >/dev/null 2>&1 || true
+  local unit
+  for unit in "${UNITS[@]}"; do
+    docker rm -f "droidc-portals-$unit-late" "droidc-portals-$unit-app" >/dev/null 2>&1 || true
+  done
   # The guest's own user made these.
   docker run --rm -v "$WORK:/w" "$IMAGE" find /w -mindepth 1 -delete >/dev/null 2>&1 || true
   rm -rf "$WORK"
@@ -36,17 +44,18 @@ fail() {
   FAILED=1
 }
 
-# guest NAME: a guest, once its keeper is ready.
+# guest NAME: a guest, once its keeper is ready. One called upstream-* has the upstream portal's unit.
 guest() {
-  local name=droidc-portals-$1
+  local name=droidc-portals-$1 unit=()
   docker rm -f "$name" >/dev/null 2>&1 || true
-  GUESTS+=("$name")
+  [[ $1 != upstream-* ]] ||
+    unit=(-v "$HERE/portals/upstream-unit.conf:/usr/lib/systemd/user/xdg-desktop-portal.service.d/upstream.conf:ro")
   mkdir -p "$WORK/$1/cgroup" "$WORK/$1/root"
   chmod -R 0777 "$WORK/$1"
   docker run -d --name "$name" --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
     --tmpfs /run:mode=1777,exec --tmpfs /tmp:mode=1777,exec \
     -v "$WORK/$1/cgroup:/sys/fs/cgroup" -v "$WORK/$1/root:/droot" \
-    -v "$D:/usr/bin/droidc:ro" -v "$SHIM:/usr/lib/droidc/cgshim.so:ro" "$IMAGE" \
+    -v "$D:/usr/bin/droidc:ro" -v "$SHIM:/usr/lib/droidc/cgshim.so:ro" "${unit[@]}" "$IMAGE" \
     sh -c "install -d -m 700 -o 1000 -g 1000 $RUN && exec setpriv --reuid=1000 --regid=1000 --clear-groups \
       env HOME=/tmp XDG_RUNTIME_DIR=$RUN DROIDC_JOURNAL=stderr \
       droidc --root /droot user-services --systemd on --stay" >/dev/null
@@ -75,88 +84,154 @@ wait_for() {
   fail "$2 never came up in guest $1"
 }
 
-# settings NAME WHEN: the settings portal, which GTK asks for first, answers.
-settings() {
+# portals NAME WHEN: the Settings portal, which GTK asks for first, and the FileChooser portal answer.
+portals() {
+  local out portal
+  for portal in Settings FileChooser; do
+    if out=$(in_guest "$1" gdbus call --session --timeout "$LIMIT" --dest org.freedesktop.portal.Desktop \
+      --object-path /org/freedesktop/portal/desktop \
+      --method org.freedesktop.DBus.Properties.Get "org.freedesktop.portal.$portal" version 2>&1); then
+      echo "ok: $2, the $portal portal is version $out"
+    else
+      fail "$2, no $portal portal: $out"
+    fi
+  done
+}
+
+# app NAME WHEN DISPLAY: a libadwaita app opens its window without waiting for a portal, and is dark, as
+# the guest's settings ask for. Started as Selkie starts an app on its own.
+app() {
   local out
-  if out=$(in_guest "$1" gdbus call --session --timeout "$LIMIT" --dest org.freedesktop.portal.Desktop \
-    --object-path /org/freedesktop/portal/desktop \
-    --method org.freedesktop.DBus.Properties.Get org.freedesktop.portal.Settings version 2>&1); then
-    echo "ok: $2, the settings portal is version $out"
+  out=$(in_guest "$1" env -u DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY="$3" droidc --root /droot supervise --systemd on -- \
+    timeout "$LIMIT" gtk-app 2>&1) || true
+  if grep -q '^mapped after' <<<"$out" && ! grep -q 'Cannot get portal .* Timeout' <<<"$out"; then
+    echo "ok: $2, a GTK app $(grep '^mapped after' <<<"$out")"
   else
-    fail "$2, no settings portal: $out"
+    fail "$2, a GTK app opened no window in ${LIMIT}s: $out"
+  fi
+  if grep -q '^dark: True' <<<"$out"; then
+    echo "ok: $2, a libadwaita app is dark"
+  else
+    fail "$2, a libadwaita app does not follow the dark style: $out"
   fi
 }
 
-# app NAME WHEN [K=V ...]: a GTK app opens its window without waiting for a portal.
-app() {
-  local name=$1 when=$2 out
-  shift 2
-  out=$(in_guest "$name" "$@" timeout "$LIMIT" gtk-app 2>&1) || true
-  if grep -q '^mapped after' <<<"$out" && ! grep -q 'Cannot get portal .* Timeout' <<<"$out"; then
-    echo "ok: $when, a GTK app $(grep '^mapped after' <<<"$out")"
+# runs NAME WHEN UNIT OTHER: UNIT runs, and OTHER, which would have the same bus name, does not.
+runs() {
+  if in_guest "$1" systemctl --user is-active -q "$3" && ! in_guest "$1" systemctl --user is-active -q "$4"; then
+    echo "ok: $2, $3 runs"
   else
-    fail "$when, a GTK app opened no window in ${LIMIT}s: $out"
+    fail "$2, $3 does not run, or $4 does: $(in_guest "$1" systemctl --user --no-pager --no-legend \
+      --plain list-units --all '*portal*' || true)"
   fi
+}
+
+# host_display NAME: the host's compositor, where an app on its own is shown.
+host_display() {
+  in_guest "$1" sh -c 'weston --backend=headless --socket=wayland-0 --idle-time=0 >/tmp/weston.log 2>&1 &'
+  wait_for "$1" wayland-0
+}
+
+# picker NAME WHEN: with host-link up, an app's Open dialog goes to the host (Android's picker).
+picker() {
+  in_guest "$1" sh -c 'sleep 60 | droidc --root /droot supervise --systemd on -- droidc --root /droot host-link \
+    >/tmp/host-link.out 2>/tmp/host-link.log &'
+  for _ in $(seq 60); do
+    in_guest "$1" grep -q 'file chooser: registered' /tmp/host-link.log && break
+    sleep 0.5
+  done
+  in_guest "$1" gdbus call --session --timeout "$LIMIT" --dest org.freedesktop.portal.Desktop \
+    --object-path /org/freedesktop/portal/desktop --method org.freedesktop.portal.FileChooser.OpenFile \
+    '' 'Pick one' '{}' >/dev/null || true
+  for _ in $(seq 20); do
+    if in_guest "$1" grep -q '"kind":"file-chooser".*Pick one' /tmp/host-link.out; then
+      echo "ok: $2, an Open dialog is Android's picker"
+      return
+    fi
+    sleep 0.5
+  done
+  fail "$2, an Open dialog did not reach the host: $(in_guest "$1" cat /tmp/host-link.out /tmp/host-link.log || true)"
 }
 
 docker build -q -t "$IMAGE" -f "$HERE/portals/Containerfile" "$HERE/portals" >/dev/null
 
-echo "== a guest with no display (terminals only)"
-guest none
-t0=$SECONDS
-out=$(in_guest none gdbus call --session --timeout "$LIMIT" --dest org.freedesktop.portal.Desktop \
-  --object-path /org/freedesktop/portal/desktop --method org.freedesktop.DBus.Introspectable.Introspect 2>&1) || true
-if grep -q 'interface name="org.freedesktop.portal' <<<"$out"; then
-  echo "ok: with no display, the portal answers after $((SECONDS - t0))s"
-else
-  fail "with no display, the portal does not answer: $(tail -n 3 <<<"$out")"
-fi
+PORTAL=xdg-desktop-portal.service
+OUTSIDE=droidc-outside-session-
 
-echo "== an app on its own, on the host's compositor"
-guest app
-in_guest app sh -c 'weston --backend=headless --socket=wayland-0 --idle-time=0 >/tmp/weston.log 2>&1 &'
-wait_for app wayland-0
-app app "on its own" WAYLAND_DISPLAY=wayland-0
-settings app "outside a session"
-
-echo "== a session, after an app on its own"
-in_guest app droidc --root /droot session set --name GNOME --renderer wayland \
-  --exec '["weston","--backend=headless","--socket=wayland-1","--idle-time=0"]' >/dev/null
-# As Selkie starts one: the supervisor finds the keeper's bus itself.
-in_guest app sh -c 'unset DBUS_SESSION_BUS_ADDRESS; WAYLAND_DISPLAY=wayland-0 droidc --root /droot supervise --session --systemd on \
-  >/tmp/session.log 2>&1 &'
-wait_for app wayland-1
-for _ in $(seq 60); do
-  in_guest app systemctl --user is-active -q graphical-session.target && break
-  sleep 0.5
-done
-app app "in a session" WAYLAND_DISPLAY=wayland-1
-settings app "in a session"
-for backend in gnome gtk; do
-  unit=xdg-desktop-portal-$backend.service
-  if in_guest app systemctl --user is-active -q "$unit" &&
-    ! in_guest app systemctl --user is-active -q "droidc-outside-session-$unit"; then
-    echo "ok: in a session, the $backend backend is the image's own unit"
+# The portal is asked for before there is any display, by a terminal say, and an app is opened later.
+late() {
+  local g=$1-late out
+  guest "$g"
+  out=$(in_guest "$g" gdbus call --session --timeout "$LIMIT" --dest org.freedesktop.portal.Desktop \
+    --object-path /org/freedesktop/portal/desktop --method org.freedesktop.DBus.Introspectable.Introspect 2>&1) || true
+  if grep -q 'interface name="org.freedesktop.portal' <<<"$out"; then
+    echo "ok: with no display, the portal answers"
   else
-    fail "in a session, the $backend backend is not the image's own unit: $(in_guest app systemctl --user \
-      --no-pager --no-legend --plain list-units --all '*portal*' || true)"
+    fail "with no display, the portal does not answer: $(tail -n 3 <<<"$out")"
   fi
-done
+  host_display "$g"
+  app "$g" "on its own, with a portal from before the display" wayland-0
+  portals "$g" "outside a session, with a portal from before the display"
+}
 
-echo "== an app on its own, after the session"
-in_guest app pkill -f 'socket=wayland-1'
-for _ in $(seq 60); do
-  in_guest app systemctl --user is-active -q graphical-session.target || break
-  sleep 0.5
-done
-app app "after a session" WAYLAND_DISPLAY=wayland-0
-settings app "after a session"
+# An app on its own, then a session, then an app on its own again.
+around() {
+  local g=$1-app backend
+  guest "$g"
+  host_display "$g"
+  app "$g" "on its own" wayland-0
+  portals "$g" "outside a session"
+  runs "$g" "outside a session" "$OUTSIDE$PORTAL" "$PORTAL"
 
-if [[ $FAILED -ne 0 ]]; then
-  for g in "${GUESTS[@]}"; do
-    echo "== $g: the keeper's log (end)"
-    docker logs "$g" 2>&1 | tail -n 80 | cut -c1-300
+  in_guest "$g" droidc --root /droot session set --name GNOME --renderer wayland \
+    --exec '["weston","--backend=headless","--socket=wayland-1","--idle-time=0"]' >/dev/null
+  # As Selkie starts one: the supervisor finds the keeper's bus itself.
+  in_guest "$g" sh -c 'unset DBUS_SESSION_BUS_ADDRESS; WAYLAND_DISPLAY=wayland-0 droidc --root /droot supervise --session --systemd on \
+    >/tmp/session.log 2>&1 &'
+  wait_for "$g" wayland-1
+  for _ in $(seq 60); do
+    in_guest "$g" systemctl --user is-active -q graphical-session.target && break
+    sleep 0.5
   done
-  exit 1
-fi
+  app "$g" "in a session" wayland-1
+  portals "$g" "in a session"
+  for backend in "" gnome gtk; do
+    runs "$g" "in a session" "xdg-desktop-portal${backend:+-$backend}.service" \
+      "${OUTSIDE}xdg-desktop-portal${backend:+-$backend}.service"
+  done
+
+  in_guest "$g" pkill -f 'socket=wayland-1'
+  for _ in $(seq 60); do
+    in_guest "$g" systemctl --user is-active -q graphical-session.target || break
+    sleep 0.5
+  done
+  app "$g" "after a session" wayland-0
+  portals "$g" "after a session"
+  runs "$g" "after a session" "$OUTSIDE$PORTAL" "$PORTAL"
+  picker "$g" "after a session"
+}
+
+# Each in a shell of its own, whose FAILED is its status.
+declare -A pids
+for unit in "${UNITS[@]}"; do
+  for what in late around; do
+    ("$what" "$unit"; exit "$FAILED") >"$WORK/$unit-$what.log" 2>&1 &
+    pids[$unit-$what]=$!
+  done
+done
+for what in late around; do
+  for unit in "${UNITS[@]}"; do
+    status=0
+    wait "${pids[$unit-$what]}" || status=$?
+    echo "== $unit's portal unit: $([[ $what == late ]] && echo "a portal from before the display" ||
+      echo "before, in and after a session")"
+    cat "$WORK/$unit-$what.log"
+    [[ $status -eq 0 ]] && continue
+    FAILED=1
+    name=droidc-portals-$unit-${what/around/app}
+    echo "== $name: the keeper's log (end)"
+    docker logs "$name" 2>&1 | tail -n 80 | cut -c1-300
+  done
+done
+[[ $FAILED -eq 0 ]] || exit 1
 echo "portals: all passed"

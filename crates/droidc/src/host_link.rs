@@ -931,7 +931,16 @@ fn register_file_chooser(restart: bool) {
     if legacy {
         systemctl(&["daemon-reload"]);
     }
-    if restart_portal(&systemctl) {
+    // Outside a session the portal runs in a unit of droidc's (#399).
+    let session = zbus::blocking::Connection::session()
+        .and_then(|c| crate::portal_start::in_session(&c))
+        .unwrap_or(false);
+    let unit = if session {
+        PORTAL.to_string()
+    } else {
+        crate::portal_start::outside_session_name(PORTAL)
+    };
+    if restart_portal(&systemctl, &unit) {
         eprintln!("host-link: file chooser: registered");
     } else {
         eprintln!("host-link: file chooser: registered; the portal sees it when it starts");
@@ -941,17 +950,17 @@ fn register_file_chooser(restart: bool) {
 /// The portal frontend, which `droidc supervise` gives no start limit (see its `PORTAL_FRONTEND`).
 const PORTAL: &str = "xdg-desktop-portal.service";
 
-/// Restarts a running portal so it reads what changed, and starts one that had failed: the portal
+/// Restarts a running portal (its `unit`) so it reads what changed, and starts one that had failed: it
 /// exits when it starts before the document store (no document portal) and, as systemd sends no
 /// reply to the bus for a start that fails once its job runs, dbus-daemon keeps the activation
 /// pending and the apps that asked wait on it (#305). Starting it takes the name and answers them.
 /// `systemctl` says whether a `systemctl --user` command succeeded.
-fn restart_portal(systemctl: &dyn Fn(&[&str]) -> bool) -> bool {
-    if systemctl(&["is-failed", PORTAL]) {
-        systemctl(&["reset-failed", PORTAL]);
-        return systemctl(&["start", PORTAL]);
+fn restart_portal(systemctl: &dyn Fn(&[&str]) -> bool, unit: &str) -> bool {
+    if systemctl(&["is-failed", unit]) {
+        systemctl(&["reset-failed", unit]);
+        return systemctl(&["start", unit]);
     }
-    systemctl(&["try-restart", PORTAL])
+    systemctl(&["try-restart", unit])
 }
 
 /// Points an xdg-desktop-portal too old to read `$XDG_DATA_HOME` at a directory that includes droidc
@@ -1329,14 +1338,17 @@ mod tests {
     /// commands all succeed (or all fail when `ok` is false); returns what it ran and its result.
     fn portal_commands(failed: bool, ok: bool) -> (Vec<String>, bool) {
         let ran = RefCell::new(Vec::new());
-        let result = restart_portal(&|args: &[&str]| {
-            ran.borrow_mut().push(args.join(" "));
-            if args[0] == "is-failed" {
-                failed
-            } else {
-                ok
-            }
-        });
+        let result = restart_portal(
+            &|args: &[&str]| {
+                ran.borrow_mut().push(args.join(" "));
+                if args[0] == "is-failed" {
+                    failed
+                } else {
+                    ok
+                }
+            },
+            PORTAL,
+        );
         (ran.into_inner(), result)
     }
 

@@ -688,6 +688,14 @@ fn offer_portals(runtime: &std::path::Path) -> Result<()> {
     crate::portal_start::offer(runtime, &service_dirs(), &droidc)
 }
 
+/// Has a portal that started before there was a display find the one an app on its own comes with (see
+/// [`crate::portal_start::display_is_up`]).
+fn portals_see_the_display(runtime: &std::path::Path) {
+    if crate::portal_start::display_is_up(runtime, zbus::blocking::Connection::session) {
+        eprintln!("note: started the desktop portal again, now that there is a display");
+    }
+}
+
 /// Names the image's desktop to what the bus and the user manager start outside a session, where the
 /// portal finds no backend without it (see [`crate::portal_start::needs_desktop`]). A session names its
 /// own as it starts.
@@ -1603,6 +1611,7 @@ pub fn supervise_with(cmd: &[String], opts: &Opts) -> Result<i32> {
                 .iter()
                 .map(|(k, v)| (k.as_str(), Some(v.as_str())))
                 .collect();
+            portals_see_the_display(&dir);
             vec![spawn(cmd, &env)?]
         }
     };
@@ -2092,8 +2101,8 @@ fn activate_graphical_session(
             }
         }
         crate::portal_start::end_outside_session(c, runtime);
-        // A portal that started before this session (a host may let it start with only terminals open)
-        // has no display and chose its backends for no desktop. One that is not running stays that way.
+        // The image's own portal, should it have started before this session, has no display and chose
+        // its backends for no desktop. One that is not running stays that way.
         let (dest, path, iface, m) = manager("TryRestartUnit");
         if let Err(e) = c.call_method(dest, path, iface, m.as_str(), &(PORTAL_FRONTEND, "replace"))
         {
