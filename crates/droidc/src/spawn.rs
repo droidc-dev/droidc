@@ -45,7 +45,7 @@
 //! server that would have to ask answers at once, without a question to the host, that "a password is
 //! required" (status 1, as real `sudo -n` does). A grant the host already made with `remember` still
 //! counts, so `sudo -n true` succeeds silently after it. Scripts use it to find out whether they can
-//! escalate without bothering the user.
+//! escalate without bothering the user. `sudo -nv` answers the same question, by running `true`.
 //!
 //! The server immediately acknowledges connections with an empty `Waiting`, and sends `Started`
 //! for both root commands and sandboxes. The client waits at most 15 seconds for its first reply
@@ -1130,15 +1130,16 @@ fn root_env_from(vars: impl Iterator<Item = (String, String)>) -> BTreeMap<Strin
 /// What the shim's own argv means.
 #[derive(Debug, PartialEq, Eq)]
 struct ShimArgs {
-    /// The root command to run (empty for `sudo -v`).
+    /// The root command to run (empty for `sudo -v`, which has nothing to do here).
     argv: Vec<String>,
     /// `sudo -n` / `--non-interactive`: fail rather than wait for the host's approval.
     non_interactive: bool,
 }
 
 /// `sudo`'s single-letter flags that take no value and are accepted here, so they may be combined
-/// (`-nE`).
-const SUDO_FLAGS: &str = "EHiklnv";
+/// (`-nE`). Not `-l`: it lists what sudo allows, which nothing here does, and a script that asks with
+/// `-nl` must not get a root shell.
+const SUDO_FLAGS: &str = "EHiknv";
 /// `sudo`'s single-letter options that take a value, which may follow in the same word (`-uroot`).
 const SUDO_VALUE_FLAGS: &str = "pu";
 
@@ -1177,6 +1178,7 @@ fn parse_shim(name: &str, args: &[String]) -> Result<ShimArgs> {
     let mut cmd: Vec<String> = Vec::new();
     let mut login = false;
     let mut non_interactive = false;
+    let mut validate = false;
     while let Some(a) = rest.pop_front() {
         if name == "sudo" {
             if let Some(words) = split_sudo_cluster(&a) {
@@ -1216,12 +1218,8 @@ fn parse_shim(name: &str, args: &[String]) -> Result<ShimArgs> {
                 }
             }
             "root" | "0" if name == "su" && cmd.is_empty() => {}
-            "-v" | "--validate" => {
-                return Ok(ShimArgs {
-                    argv: Vec::new(),
-                    non_interactive,
-                })
-            }
+            // Not the end: an `-n` may follow (`-vn`).
+            "-v" | "--validate" => validate = true,
             a if a.starts_with('-') => {
                 return Err(Error::invalid(format!("{name}: {a} is not supported here")))
             }
@@ -1232,7 +1230,13 @@ fn parse_shim(name: &str, args: &[String]) -> Result<ShimArgs> {
             }
         }
     }
-    let argv = if cmd.is_empty() {
+    let argv = if validate && non_interactive {
+        // "May I, without asking?": whether a command that does nothing may run.
+        vec!["true".into()]
+    } else if validate {
+        // There are no credentials to refresh.
+        Vec::new()
+    } else if cmd.is_empty() {
         // Interactive root shell, as `sudo -i` and `su` give.
         vec!["/bin/bash".into(), "-l".into()]
     } else if login {
@@ -1910,6 +1914,7 @@ mod tests {
         assert!(ni("sudo", &["-nuroot", "id"]));
         assert!(p("sudo", &["-nu", "alice", "id"]).is_err());
         assert!(p("sudo", &["-nS", "id"]).is_err());
+        assert!(p("sudo", &["-nl"]).is_err());
         assert_eq!(
             p("sudo", &["-ni", "id"]).unwrap(),
             ShimArgs {
@@ -1922,8 +1927,24 @@ mod tests {
         assert!(!ni("sudo", &["--", "-n"]));
         assert_eq!(p("sudo", &["--", "-n"]).unwrap().argv, ["-n"]);
         assert!(!ni("sudo", &["id", "-nE"]));
-        // `sudo -nv` validates without running anything, as `-v` does.
-        assert_eq!(p("sudo", &["-nv"]).unwrap().argv, Vec::<String>::new());
+        // `sudo -nv` must not say yes before anything is allowed; a plain `-v` has nothing to do.
+        for args in [
+            &["-nv"][..],
+            &["-vn"],
+            &["-n", "-v"],
+            &["-v", "-n"],
+            &["--validate", "--non-interactive"],
+        ] {
+            assert_eq!(
+                p("sudo", args).unwrap(),
+                ShimArgs {
+                    argv: vec!["true".into()],
+                    non_interactive: true,
+                },
+                "{args:?}"
+            );
+        }
+        assert_eq!(p("sudo", &["-v"]).unwrap().argv, Vec::<String>::new());
         // The other shims have no such option.
         assert!(!ni("su", &["-n", "-c", "id"]));
         assert!(!ni("pkexec", &["-n", "id"]));

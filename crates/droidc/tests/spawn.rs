@@ -226,3 +226,71 @@ fn nested_root_commands_keep_ifshim_when_netlink_is_denied() {
     let off = run("off");
     assert!(off.status.success(), "{off:?}");
 }
+
+/// `sudo -n` end to end (#333): the shim ends at once with sudo's own words and status 1, and the host
+/// is asked nothing; once the host allowed everything, the command runs.
+#[test]
+fn sudo_n_never_asks_the_host() {
+    use std::io::{BufRead, BufReader, Write};
+    let droidc = env!("CARGO_BIN_EXE_droidc");
+    let dir = tempfile::tempdir().unwrap();
+    let sudo = dir.path().join("sudo");
+    std::os::unix::fs::symlink(droidc, &sudo).unwrap();
+    let socket = format!("droidc-sudo-n-{}", std::process::id());
+    let mut server = Server(
+        Command::new(droidc)
+            .args(["spawn-server", "--socket", &socket, "--"])
+            // Stands in for the launcher: runs what follows `-w DIR`.
+            .args(["/bin/sh", "-c", "shift 2; exec \"$@\"", "sh"])
+            .env("DROIDC_SPAWNER_ASK", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut answers = server.0.stdin.take().unwrap();
+    let mut questions = BufReader::new(server.0.stdout.take().unwrap()).lines();
+    let run = |args: &[&str]| {
+        let out = Command::new("timeout")
+            .args(["-k", "2", "20"])
+            .arg(&sudo)
+            .args(args)
+            .env("DROIDC_SPAWNER", &socket)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        )
+    };
+    let refused = (Some(1), "sudo: a password is required".to_string());
+    let mut first = run(&["-n", "true"]);
+    for _ in 0..50 {
+        if first == refused {
+            break;
+        }
+        // The server may not have bound its socket yet.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        first = run(&["-n", "true"]);
+    }
+    assert_eq!(first, refused);
+    assert_eq!(run(&["-nE", "true"]), refused);
+    assert_eq!(run(&["-nv"]), refused);
+
+    // The first thing the host hears of is a plain `sudo`.
+    std::thread::scope(|s| {
+        let asked = s.spawn(|| run(&["sh", "-c", "exit 7"]));
+        let question = questions.next().unwrap().unwrap();
+        assert!(question.starts_with(r#"{"ask":{"id":1,"#), "{question}");
+        assert!(question.contains("exit 7"), "{question}");
+        writeln!(
+            answers,
+            r#"{{"answer":{{"id":1,"allow":true,"remember":true}}}}"#
+        )
+        .unwrap();
+        assert_eq!(asked.join().unwrap().0, Some(7));
+    });
+    assert_eq!(run(&["-n", "sh", "-c", "exit 6"]), (Some(6), String::new()));
+    assert_eq!(run(&["-nv"]), (Some(0), String::new()));
+}
