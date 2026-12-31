@@ -3,6 +3,9 @@
 # can't tell that it runs in no systemd unit: it left Xwayland running but serving nobody, so every program
 # that connected waited for ever. X11 has to work, and where it can't, nothing may wait for it.
 #
+# The same session also looks at Android's network through droidc's NetworkManager, as GNOME Shell's menu
+# shows it (#340).
+#
 # Usage: tests/x11.sh DROIDC SHIM_DIR
 #   DROIDC    a droidc binary the guest can run (the static musl build)
 #   SHIM_DIR  has cgshim*.so and procshim*.so
@@ -11,7 +14,7 @@
 # its user only their own processes, which is how a guest sees both on Android.
 set -euo pipefail
 
-[[ $# -eq 2 ]] || { sed -n '6,8p' "$0"; exit 2; }
+[[ $# -eq 2 ]] || { sed -n '9,11p' "$0"; exit 2; }
 D=$(readlink -f "$1")
 CGSHIM=$(readlink -f "$(find "$2" -maxdepth 1 -name '*cgshim*.so' | head -n1)")
 PROCSHIM=$(readlink -f "$(find "$2" -maxdepth 1 -name '*procshim*.so' | head -n1)")
@@ -82,7 +85,7 @@ session() {
     'weston --backend=headless --socket=wayland-0 --idle-time=0 >/tmp/weston.log 2>&1 &'
   wait_for "$name" "the host's compositor" test -S "$RUN/wayland-0"
   in_guest "$name" droidc --root /droot session set --name GNOME --renderer wayland \
-    --exec '["gnome-shell","--headless","--virtual-monitor","1024x768"]' >/dev/null
+    --exec '["gnome-shell","--unsafe-mode","--headless","--virtual-monitor","1024x768"]' >/dev/null
   in_guest "$name" env "$@" LIBGL_ALWAYS_SOFTWARE=1 WAYLAND_DISPLAY=wayland-0 sh -c \
     'droidc --root /droot supervise --session --systemd on >/tmp/session.log 2>&1 &'
   wait_for "$name" "the desktop" test -S "$RUN/wayland-1"
@@ -100,6 +103,38 @@ unit() {
   shift
   in_guest "$name" env "DBUS_SESSION_BUS_ADDRESS=unix:path=$RUN/bus" \
     systemd-run --user --quiet --wait --collect --pipe timeout "$LIMIT" "$@" 2>&1
+}
+
+# network_menus NAME: GNOME Shell's quick settings follow Android from one network to the next.
+network_menus() {
+  local name=$1 link network out
+  exec {link}> >(docker exec -i -u 1000:1000 "droidc-x11-$name" env HOME=/tmp XDG_RUNTIME_DIR=$RUN \
+    droidc --root /droot supervise -- droidc --root /droot host-link >/dev/null 2>&1)
+  for network in "wifi Android Wi-Fi" "cellular Mobile Broadband" "vpn Android VPN"; do
+    echo '{"kind":"network","connected":true,"validated":true,"transport":"'"${network%% *}"'"}' >&"$link"
+    for _ in $(seq 20); do
+      sleep 0.5
+      # Eval answers only in --unsafe-mode.
+      out=$(in_guest "$name" env "DBUS_SESSION_BUS_ADDRESS=unix:path=$RUN/bus" \
+        gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell \
+        --method org.gnome.Shell.Eval 'Main.panel.statusArea.quickSettings._network.quickSettingsItems
+          .filter(i => i.visible).map(i => i.subtitle).join()' 2>&1) || true
+      [[ $out == "(true, '\"${network#* }\"')" ]] && break
+    done
+    if [[ $out == "(true, '\"${network#* }\"')" ]]; then
+      echo "ok: the network menu shows ${network#* }"
+    else
+      fail "the network menu shows no ${network#* }: $out"
+    fi
+  done
+  # The network goes before the link does: libnm takes a NetworkManager that vanishes apart in an order
+  # the shell can't follow, whoever's it is.
+  echo '{"kind":"network","connected":false}' >&"$link"
+  sleep 1
+  exec {link}>&-
+  if out=$(in_guest "$name" grep -B1 -A3 'ui/status/network.js' /tmp/session.log); then
+    fail "GNOME Shell's network menu threw: $out"
+  fi
 }
 
 docker build -q -t "$IMAGE" -f "$HERE/x11/Containerfile" "$HERE/x11" >/dev/null
@@ -123,6 +158,7 @@ if session gnome; then
   else
     fail "a terminal's DISPLAY is '$display', the session's is '$want'"
   fi
+  network_menus gnome
 fi
 
 echo "== a GNOME session whose X11 fails"
