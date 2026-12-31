@@ -1,7 +1,7 @@
 # A portal of its own: `xdg-desktop-portal-droidc`
 
-Design note, 2026-12-31. Status: **proposal, for Kepler's review**. Nothing here is built, and no code has
-moved. The question, in Kepler's words: "Should we formalize/generalize an xdg-portal-droidc like we did
+Design note, 2026-12-31. Status: **accepted**. Kepler chose all three picks below the same day. Nothing here is
+built yet, and no code has moved: the work is tracked in #412. The question, in Kepler's words: "Should we formalize/generalize an xdg-portal-droidc like we did
 for rookery? I'd love for it to be as feature rich as possible for Linux apps running directly on Android
 with droidc. I can see it being valuable for repacking Flatpaks and AppImages as Android APKs."
 
@@ -26,9 +26,11 @@ along where an image has none.
 3. Move the Android half out of Selkie as well. The APK of a repackaged app needs that Kotlin code just as
    much, and today only Selkie has it.
 
-## Decisions for Kepler
+## Decisions
 
-| | Decision | Pick | Instead |
+Made by Kepler on 2026-12-31.
+
+| | Decision | Chosen | Considered |
 |---|---|---|---|
 | 1 | Frontend | Ship upstream's with an image that lacks it: 12.8 MB, no code of ours | Serve `org.freedesktop.portal.*` ourselves: smaller, but a second implementation of a security boundary to keep up with upstream |
 | 2 | Where it lives | A crate here first, its own repository once the `Host` trait has settled, with the Kotlin half beside it | Its own repository from the first commit, or a crate here for good |
@@ -274,7 +276,7 @@ another look after the zbus bump.
 
 ### Name
 
-- **`xdg-desktop-portal-droidc`** is my pick. It follows `-gnome`, `-kde` and `-gtk`, a packager will guess it, and
+- **`xdg-desktop-portal-droidc`** is the name. It follows `-gnome`, `-kde` and `-gtk`, a packager will guess it, and
   the backend is `droidc` in people's `portals.conf` already.
 - `xdg-desktop-portal-android` says what it is for rather than whose it is, and suits a project that hosts other
   than droidc would use. It also reads as Google's.
@@ -283,16 +285,16 @@ another look after the zbus bump.
 
 ## Order of work
 
-Each step stands on its own. Tickets follow once the direction is picked.
+Each step stands on its own. #412 tracks them. Steps without a ticket get one when they are next.
 
 | | Step | Done when | Tickets |
 |---|---|---|---|
-| 1 | `Access` and `AppChooser`, for an image with no desktop's backend | The camera, location, wallpaper and links portals exist there | #93, #79 in part |
-| 2 | The crate and its `Host` trait, no change in behaviour | droidc's portal tests pass against the crate, with a fake host | |
-| 3 | Settings, Notification, Inhibit | A GTK app follows dark mode in an image with no desktop's backend (#405 did the others), and a notification's button works | #217 |
+| 1 | `Access` and `AppChooser`, for an image with no desktop's backend | The camera, location, wallpaper and links portals exist there | #407, for #93 and #79 |
+| 2 | The crate and its `Host` trait, no change in behaviour | droidc's portal tests pass against the crate, with a fake host | #408 |
+| 3 | Settings, Notification, Inhibit | A GTK app follows dark mode in an image with no desktop's backend (#405 did the others), and a notification's button works | #409, #217, #410 |
 | 4 | Its own repository | droidc pins it | |
-| 5 | The frontend bundle | An app in an image without a portal opens Android's picker | #64 |
-| 6 | The Android library, out of Selkie | A sample app without Selkie's code answers the picker | #64 |
+| 5 | The frontend bundle | An app in an image without a portal opens Android's picker | #411 |
+| 6 | The Android library, out of Selkie | A sample app without Selkie's code answers the picker | Selkie#421 |
 | 7 | One AppImage as an APK, by hand | It installs, opens a file and takes a picture on the tablet | #64, #388 |
 | 8 | Email, Secret, DynamicLauncher, Background, Account | | |
 | 9 | Folders, Screenshot and colours, window sharing, two cameras | | #95, #93 |
