@@ -1,8 +1,10 @@
 # A portal of its own: `xdg-desktop-portal-droidc`
 
 Design note, 2026-12-31. Status: **accepted**. Kepler chose all three picks below the same day. Nothing here is
-built yet, and no code has moved: the work is tracked in #412. The question, in Kepler's words: "Should we formalize/generalize an xdg-portal-droidc like we did
-for rookery? I'd love for it to be as feature rich as possible for Linux apps running directly on Android
+built yet, and no code has moved: the work is tracked in #412.
+
+The question, in Kepler's words: "Should we formalize/generalize an xdg-portal-droidc like we did for
+rookery? I'd love for it to be as feature rich as possible for Linux apps running directly on Android
 with droidc. I can see it being valuable for repacking Flatpaks and AppImages as Android APKs."
 
 Evidence is labelled: **tested** (run for this note, see
