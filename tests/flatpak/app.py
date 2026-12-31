@@ -3,6 +3,7 @@
 prints its results and stays; `app lie` first says it is another app."""
 
 import base64
+import os
 import subprocess
 import sys
 
@@ -69,6 +70,14 @@ def loaded():
     return f"{image.get_width()}x{image.get_height()}"
 
 
+def matched(**env):
+    """Whether fontconfig finds a configuration. It says so only on stderr, and matches some font anyway."""
+    out = subprocess.run(["fc-match", "sans"], capture_output=True, text=True, timeout=20, env={**os.environ, **env})
+    if "Cannot load default config file" in out.stderr:
+        return "no configuration"
+    return "a configuration" if out.returncode == 0 and not out.stderr else f"FAILED {out.stderr.strip()}"
+
+
 if sys.argv[1] == "lie":
     with open("/.flatpak-info", encoding="utf-8") as f:
         info = f.read()
@@ -76,6 +85,9 @@ if sys.argv[1] == "lie":
         f.write(info.replace("org.droidc.One", "org.droidc.Two"))
 say("notification", notified)
 if sys.argv[1] == "stay":
+    say("fonts", matched)
+    # The session's own setting, which means nothing in here: that the check above can fail.
+    say("session fonts", lambda: matched(FONTCONFIG_FILE=os.environ["SESSION_FONTS"]))
     say("image", loaded)
     say("sandbox", spawned)
     say("started", spawn_started)

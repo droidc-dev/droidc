@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Flatpaks in a real guest whose bwrap is droidc's (droidc#344): Flatpak lists and ends them, and the
 # portals know which app asks. Chromium and Electron exit without Flatpak's Spawn portal, and GTK 4 apps
-# without the image loaders glycin starts through it.
+# without the image loaders glycin starts through it. The session's font configuration stays outside (#332).
 #
 # Usage: tests/flatpak.sh DROIDC SHIM_DIR [LAUNCHER]
 #   DROIDC    a droidc binary the guest can run (the static musl build)
@@ -101,7 +101,10 @@ in_guest flatpak --user install -y --noninteractive test org.droidc.One org.droi
   { cat "$WORK/install.log"; exit 1; }
 
 echo "== an app"
-background one.log flatpak run org.droidc.One stay one
+# As a session starts it: with droidc's own font configuration, which the sandbox does not have.
+FONTS=/run/droidc/fontconfig-test/fonts.conf
+in_guest install -D -m 644 /dev/null "$FONTS"
+background one.log env FONTCONFIG_FILE="$FONTS" SESSION_FONTS="$FONTS" flatpak run org.droidc.One stay one
 eventually 60 docker exec "$GUEST" grep -q ^done /tmp/one.log || fail "the app never got through its checks"
 said=$(docker exec "$GUEST" cat /tmp/one.log)
 # expect WHAT ANSWER DESCRIPTION
@@ -111,6 +114,8 @@ expect() {
 expect sandbox org.droidc.One "the app gets a sandbox of its own, which is the same app"
 expect started "a pid" "the app learns the pid of what the portal started"
 expect image 2x2 "the app loads an image through glycin"
+expect fonts "a configuration" "the app has its runtime's font configuration"
+expect "session fonts" "no configuration" "and would have none with the session's"
 
 echo "== which app asks"
 background two.log flatpak run org.droidc.Two stay two

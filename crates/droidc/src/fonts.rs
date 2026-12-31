@@ -12,6 +12,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const SYSTEM_GUEST: &str = "/run/droidc/android-fonts";
 const CONFIG_GUEST: &str = "/run/droidc/fontconfig-";
 
+/// Whether `value` is a `FONTCONFIG_FILE` droidc generated: a path under `/run/droidc`, which only
+/// the session has.
+pub(crate) fn is_session_config(value: &str) -> bool {
+    value.starts_with(CONFIG_GUEST)
+}
+
 fn config(guest: &str) -> String {
     format!(
         r#"<?xml version="1.0"?>
@@ -207,6 +213,27 @@ mod tests {
         rec.signature.verified = true;
         rec.insecure = true;
         assert!(get(&rec, Launcher::Proot, &system, false).is_none());
+    }
+
+    #[test]
+    fn only_the_generated_config_is_the_sessions() {
+        let d = tempfile::tempdir().unwrap();
+        let system = d.path().join("system");
+        fs::create_dir(&system).unwrap();
+        let (_, env) = prepare(
+            &record(),
+            Launcher::Proot,
+            &system,
+            None,
+            &d.path().join("config"),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(is_session_config(&env));
+        assert!(!is_session_config("/etc/fonts/fonts.conf"));
+        assert!(!is_session_config("/run/droidc/android-fonts/fonts.conf"));
+        assert!(!is_session_config(""));
     }
 
     #[test]
