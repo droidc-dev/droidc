@@ -1,4 +1,4 @@
-# What the portal frontend does with no desktop around it
+# What the portal frontend does with no desktop's backend
 
 Evidence for [`docs/design/android-portal.md`](../../design/android-portal.md). `./run.sh` builds an
 Ubuntu 26.04 guest with the upstream `xdg-desktop-portal` and no desktop's backend, puts a mock backend on

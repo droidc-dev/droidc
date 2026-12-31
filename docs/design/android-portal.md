@@ -7,7 +7,7 @@ with droidc. I can see it being valuable for repacking Flatpaks and AppImages as
 
 Evidence is labelled: **tested** (run for this note, see
 [`docs/spikes/portal-frontend`](../spikes/portal-frontend/README.md)), **read** (in the source of droidc or
-Selkie at 59afc42 and 0cc7a52, xdg-desktop-portal at 383383e, GTK, GLib, Qt or Electron), **cited** (a
+Selkie at a7e671f and 0cc7a52, xdg-desktop-portal at 383383e, GTK, GLib, Qt or Electron), **cited** (a
 document says so) or **inferred**. Nothing was tried on a device.
 
 Guiding rule, in Kepler's words: "We should adhere to existing Linux standards wherever possible, like XDG
@@ -19,8 +19,8 @@ Yes. Build it as a portal **backend** and keep upstream's `xdg-desktop-portal` a
 along where an image has none.
 
 1. Before any split, serve two small interfaces, `Access` and `AppChooser`. Without them the frontend
-   hides the camera, location, wallpaper and link portals from an app with no desktop around it, even
-   though droidc and Selkie already do that work (tested).
+   hides the camera, location, wallpaper and link portals in an image with no desktop's backend, which is
+   what an APK's base image is, even though droidc and Selkie already do that work (tested).
 2. Move the portal code into its own crate in this workspace, behind a `Host` trait, then to its own
    repository, as rookery went.
 3. Move the Android half out of Selkie as well. The APK of a repackaged app needs that Kotlin code just as
@@ -44,8 +44,9 @@ app ──org.freedesktop.portal.*──▶ xdg-desktop-portal ──org.freedes
 ```
 
 The frontend offers a portal only if something can answer it. Some it answers from system services, which
-droidc already stands in for. The rest need a backend interface, and a desktop's own backend (GNOME's, KDE's,
-GTK's) gives those inside a session. An app on its own, in Selkie or in an APK, has only droidc's.
+droidc already stands in for. The rest need a backend interface. Where the image has a desktop's own backend
+(GNOME's, KDE's, GTK's), that gives them, in a session and, since #405, to an app opened on its own (read).
+Where it has none, as an image made for one app won't, there is only droidc's.
 
 **Two gates** (tested, except Screenshot, which is read). droidc serves FileChooser, Wallpaper, Print and ScreenCast. With only those, the
 frontend offers FileChooser, Print and ScreenCast.
@@ -55,7 +56,9 @@ frontend offers FileChooser, Print and ScreenCast.
 - `AppChooser` is "which app opens this?". **OpenURI** is left out without it, so links from a Flatpak
   have nowhere to go.
 
-In a desktop session both come from the desktop's backend, which is why this hasn't shown there.
+GNOME's, KDE's and GTK's backends all have both (read), which is why this hasn't shown in desktop images. An
+app on its own there should get GTK's or KDE's question, drawn in the guest. `tests/portals.sh` checks dark mode
+and an Open dialog for such an app, and not these two, so that is inferred.
 
 ## Every portal
 
@@ -69,7 +72,7 @@ inferred), and wants checking when each is built.
 |---|---|---|---|
 | FileChooser | Document picker | `file_chooser.rs`, `FilePicker.kt`: open and save | Folders, `SaveFiles` |
 | Print | Print screen | `print.rs`, `GuestPrint.kt` | |
-| Wallpaper | `WallpaperManager` | `wallpaper.rs`, `GuestWallpaper.kt` | `Access`, for an app on its own |
+| Wallpaper | `WallpaperManager` | `wallpaper.rs`, `GuestWallpaper.kt` | `Access`, without a desktop's backend |
 | ScreenCast | [Media projection](https://developer.android.com/media/grow/media-projection), asked every time | `screencast.rs`, `ScreenShare.kt`: the whole screen | One window (#95) |
 | NetworkMonitor | `ConnectivityManager` | `network.rs`, as NetworkManager | |
 | PowerProfileMonitor | Battery saver | `power_profiles.rs` | |
@@ -183,7 +186,9 @@ says `default=droidc;gtk`. That is upstream's own way for a desktop to pick its 
 `portals.conf(5)`). An image made for an APK has it in `/usr/share/xdg-desktop-portal`. In a Selkie container it
 has to be in the user's directory, next to the `portals.conf` droidc edits today, because that directory wins
 over the system's and the desktop's own file wins within it (tested). In a session nothing changes: droidc is
-preferred for what it is preferred for now, and `Access` and `AppChooser` stay the desktop's.
+preferred for what it is preferred for now, and `Access` and `AppChooser` stay the desktop's. Outside one,
+`portal_start.rs` names the image's default desktop where GTK's backend is missing (#405), and would name
+`droidc` where there is no desktop's backend at all.
 
 ## Permissions
 
@@ -258,7 +263,7 @@ source.
 run one against the other. droidc pins the crate by revision as it does rookery, Selkie takes the library, and
 Renovate proposes both. Kepler creates the repository.
 
-Why not at once: #399 is changing this code now, #217 will next, and the trait will move while the first new
+Why not at once: #405 has just changed this code, #217 will next, and the trait will move while the first new
 interfaces land. rookery was a crate here first too, and moved with its history.
 
 **The crate** is a library that droidc links, so nothing new ships in the guest. A small binary for hosts
@@ -282,9 +287,9 @@ Each step stands on its own. Tickets follow once the direction is picked.
 
 | | Step | Done when | Tickets |
 |---|---|---|---|
-| 1 | `Access` and `AppChooser`, for an app on its own | The camera, location, wallpaper and links portals exist with no desktop | #93, #79 in part; after #399 |
+| 1 | `Access` and `AppChooser`, for an image with no desktop's backend | The camera, location, wallpaper and links portals exist there | #93, #79 in part |
 | 2 | The crate and its `Host` trait, no change in behaviour | droidc's portal tests pass against the crate, with a fake host | |
-| 3 | Settings, Notification, Inhibit | A GTK app alone follows dark mode, and a notification's button works | #217, #399's dark mode without a desktop's backend |
+| 3 | Settings, Notification, Inhibit | A GTK app follows dark mode in an image with no desktop's backend (#405 did the others), and a notification's button works | #217 |
 | 4 | Its own repository | droidc pins it | |
 | 5 | The frontend bundle | An app in an image without a portal opens Android's picker | #64 |
 | 6 | The Android library, out of Selkie | A sample app without Selkie's code answers the picker | #64 |
