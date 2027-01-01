@@ -128,7 +128,7 @@ Try a deployment under proot: `proot -r <root>/current/rootfs -w / /usr/bin/cat 
 
 `registry` (OCI client), `unpack` (layers, whiteouts, drop rules, metadata), `link` (hardlink /
 link2symlink / copy / auto), `etcmerge` (3-way /etc), `deploy` (staging, PENDING, recovery, switch,
-upgrade, rollback, gc), `status` (status, shell-spec), `apps` (desktop entries and icons), `supervise` (in-guest supervisor, graphical session), `session` (session labels and override),
+upgrade, rollback, gc), `status` (status, shell-spec), `apps` (desktop entries), `icons` (icon theme lookup), `supervise` (in-guest supervisor, graphical session), `session` (session labels and override),
 `bridge` (headless compositor → host compositor), `events` (NDJSON), `platform`,
 `verify_glue` (single seam to `droidc-verify`).
 

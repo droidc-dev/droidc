@@ -7,9 +7,10 @@
 //! Entries come from the XDG data dirs the guest would use: the image's (`/usr/local/share`,
 //! `/usr/share`), system Flatpak exports, then every user's `~/.local/share` and user Flatpak
 //! exports. A user's entry overrides the image's with the same desktop ID, as in the spec. Icons are
-//! looked up in the hicolor and Adwaita themes and `pixmaps`, and given as host paths the app can read.
+//! looked up in the image's icon theme ([`crate::icons`]) and given as host paths the app can read.
 
 use crate::error::{Error, Result};
+use crate::icons::Icons;
 use crate::layout::Root;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -36,7 +37,7 @@ pub enum Origin {
 pub struct Icon {
     /// As the entry names it: a theme name or an absolute guest path.
     pub name: String,
-    /// The file found for it, readable on the host. Prefers a PNG of at least 96 px, then SVG.
+    /// The file found for it, readable on the host.
     pub host_path: Option<String>,
     /// `png`, `svg` or `xpm`.
     pub format: Option<String>,
@@ -149,7 +150,7 @@ impl GuestFs {
     }
 
     /// Host path of a (normalised, absolute) guest path, without following symlinks.
-    fn host_of(&self, guest: &Path) -> PathBuf {
+    pub(crate) fn host_of(&self, guest: &Path) -> PathBuf {
         for (g, h) in &self.binds {
             if let Ok(rest) = guest.strip_prefix(g) {
                 return h.join(rest);
@@ -260,7 +261,7 @@ impl GuestFs {
 }
 
 /// Home directories in the guest: every directory under `/home` (or where it points), and `/root`.
-fn homes(g: &GuestFs) -> Vec<PathBuf> {
+pub(crate) fn homes(g: &GuestFs) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = g
         .read_dir(Path::new("/home"))
         .into_iter()
@@ -506,71 +507,6 @@ pub(crate) fn program_exists(g: &GuestFs, prog: &str) -> bool {
         .any(|d| g.exists(&Path::new(d).join(prog)))
 }
 
-const ICON_SIZES: [&str; 9] = [
-    "256x256", "192x192", "128x128", "96x96", "512x512", "64x64", "48x48", "32x32", "scalable",
-];
-
-/// Finds an icon file for `name` in hicolor, Adwaita and `pixmaps`, as the host can read it.
-fn find_icon(g: &GuestFs, name: &str) -> Icon {
-    let found = |p: PathBuf| -> Option<(PathBuf, String)> {
-        let ext = p.extension()?.to_str()?.to_ascii_lowercase();
-        let host = g.host(&p)?;
-        host.is_file().then_some((host, ext))
-    };
-    let mut hit: Option<(PathBuf, String)> = None;
-    if name.starts_with('/') {
-        hit = found(PathBuf::from(name));
-    } else {
-        let mut bases: Vec<PathBuf> = Vec::new();
-        for h in homes(g) {
-            bases.push(h.join(".local/share/icons"));
-            bases.push(h.join(".local/share/flatpak/exports/share/icons"));
-        }
-        bases.extend(
-            [
-                "/usr/local/share/icons",
-                "/usr/share/icons",
-                "/var/lib/flatpak/exports/share/icons",
-            ]
-            .map(PathBuf::from),
-        );
-        'search: for theme in ["hicolor", "Adwaita"] {
-            for size in ICON_SIZES {
-                for base in &bases {
-                    let dir = base.join(theme).join(size);
-                    let apps = dir.join("apps");
-                    let contexts = std::iter::once(apps).chain(
-                        g.read_dir(&dir)
-                            .into_iter()
-                            .filter(|p| p.file_name().is_some_and(|n| n != "apps") && g.is_dir(p)),
-                    );
-                    for context in contexts {
-                        for ext in ["png", "svg"] {
-                            if let Some(h) = found(context.join(format!("{name}.{ext}"))) {
-                                hit = Some(h);
-                                break 'search;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if hit.is_none() {
-            for ext in ["png", "svg", "xpm"] {
-                if let Some(h) = found(PathBuf::from(format!("/usr/share/pixmaps/{name}.{ext}"))) {
-                    hit = Some(h);
-                    break;
-                }
-            }
-        }
-    }
-    Icon {
-        name: name.to_string(),
-        host_path: hit.as_ref().map(|(p, _)| p.display().to_string()),
-        format: hit.map(|(_, e)| e),
-    }
-}
-
 fn executable(g: &GuestFs, program: &str, path: &str) -> bool {
     let runnable = |p: &Path| {
         g.host(p)
@@ -726,6 +662,7 @@ fn read_entry(
     path: &Path,
     origin: Origin,
     search_path: &str,
+    icons: &Icons,
 ) -> std::result::Result<App, HiddenReason> {
     let text = g.read_to_string(path).ok_or(HiddenReason::Invalid)?;
     let groups = parse_groups(&text);
@@ -796,7 +733,7 @@ fn read_entry(
         startup_wm_class: e.get("StartupWMClass").cloned(),
         origin,
         path: path_s,
-        icon: icon_name.map(|i| find_icon(g, i)),
+        icon: icon_name.map(|i| icons.find(i)),
         actions,
         name,
         exec,
@@ -826,10 +763,11 @@ fn list_in_with_path(g: &GuestFs, container: &str, search_path: &str) -> AppList
             by_id.insert(id, (path, origin));
         }
     }
+    let icons = Icons::new(g);
     let mut apps = Vec::new();
     let mut hidden = Vec::new();
     for (id, (path, origin)) in by_id {
-        match read_entry(g, &id, &path, origin, search_path) {
+        match read_entry(g, &id, &path, origin, search_path, &icons) {
             Ok(a) => apps.push(a),
             Err(reason) => hidden.push(HiddenEntry { id, origin, reason }),
         }
@@ -872,17 +810,17 @@ pub fn list(root: &Root, available: bool) -> Result<Value> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
-    fn write(p: &Path, s: &str) {
+    pub(crate) fn write(p: &Path, s: &str) {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, s).unwrap();
     }
 
     /// A guest with bootc's `/home -> var/home` and `/root -> var/roothome`.
-    fn guest() -> (tempfile::TempDir, GuestFs) {
+    pub(crate) fn guest() -> (tempfile::TempDir, GuestFs) {
         let t = tempfile::tempdir().unwrap();
         let rootfs = t.path().join("rootfs");
         let var = t.path().join("var");
@@ -1216,6 +1154,10 @@ mod tests {
             g.resolve(Path::new("/ws/gnome.desktop")).unwrap(),
             Path::new("/sysroot/ostree/repo/objects/80/.l2s.c26a.file0001.0002")
         );
+    }
+
+    fn find_icon(g: &GuestFs, name: &str) -> Icon {
+        Icons::new(g).find(name)
     }
 
     #[test]
