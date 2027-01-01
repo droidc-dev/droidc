@@ -57,6 +57,7 @@ pub mod gamepad;
 pub mod geoclue;
 pub mod gsd;
 pub mod host_link;
+mod icons;
 pub mod journal;
 pub mod layout;
 pub mod link;
