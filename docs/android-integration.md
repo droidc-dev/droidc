@@ -126,8 +126,19 @@ the host already owns the process, so there is no peer to check and nothing to l
   clients insist on; a keyring that owns the name stays.
   Sharing the screen is `org.freedesktop.impl.portal.ScreenCast` (`screencast.rs`), beside the file
   chooser: `Start` sends `screen-share {on: true}` and waits a minute for the node of
-  `droidc camera-in --screen` (`selkie-screen`); closing the session sends `{on: false}`. No
-  `portals.conf` preference is written for it, so a desktop's own backend stays in charge.
+  `droidc camera-in --screen` (`selkie-screen`); closing the session sends `{on: false}`. A
+  desktop's own backend stays in charge where there is one.
+  May an app use the camera, the location or the wallpaper, and which app opens a link or a file, are
+  the portals' `Access` (`access.rs`) and `AppChooser` (`app_chooser.rs`). `access` (`id`, `what` as
+  `camera`, `location`, `wallpaper` or `other`, `app_id`, `title`, `subtitle`, `body`, `grant_label`,
+  `deny_label`) is answered by `access-result` (`id`, and `allowed`, `cancelled` or `error`);
+  `choose-app` (`id`, `app_id`, `apps` as `{id, name}`, `last`, `opens`, `content_type`) by
+  `choose-app-result` (`id`, and `app`, `cancelled` or `error`). The frontend keeps an `allowed` of
+  either kind for good; the others it asks again. They are served only when the host lists them in
+  `DROIDC_HOST_ANSWERS` (`access,choose-app`), since an app waits for the answer without a limit.
+  These two and ScreenCast get a `portals.conf` preference only while no other backend in the image has
+  the interface: without one the frontend would not use droidc's (it looks at `UseIn`, and a desktop's
+  name is not set for an app on its own). Once a desktop's backend is installed, the line goes.
   The calendar needs no stand-in: while `/run/android/calendar/upcoming` holds a calendar,
   `calendar.rs` keeps one read-only source for the image's own Evolution Data Server
   (`~/.config/evolution/sources/droidc-android-calendar.source`) pointing at it.

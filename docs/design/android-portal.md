@@ -53,7 +53,9 @@ droidc already stands in for. The rest need a backend interface. Where the image
 Where it has none, as an image made for one app won't, there is only droidc's.
 
 **Two gates** (tested, except Screenshot, which is read). droidc serves FileChooser, Wallpaper, Print and
-ScreenCast. With only those, the frontend offers FileChooser, Print and ScreenCast.
+ScreenCast. With only those, the frontend offers FileChooser, Print and ScreenCast. An app opened on its own
+didn't even get ScreenCast: the frontend looks for a preference or a matching desktop name, and it had neither
+(tested while building step 1, which adds the preference).
 
 - `Access` is the "may this app ...?" question. The frontend leaves out **Camera, Location, Wallpaper,
   Background and Screenshot** when no backend has it.

@@ -21,12 +21,12 @@
 //! and `SaveFiles`. Flatpak apps see picks through [`crate::documents`], which stands in for the
 //! document portal where FUSE can't run.
 
+use crate::asks::Asks;
 use crate::error::{Error, Result};
 use crate::host_link::GuestMsg;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
@@ -106,14 +106,6 @@ pub struct Answer {
     pub cancelled: bool,
     #[serde(default)]
     pub error: Option<String>,
-}
-
-/// What ended a dialog on the guest's side.
-#[derive(Debug)]
-enum Outcome {
-    Host(Answer),
-    /// The app closed the request.
-    Closed,
 }
 
 /// `a(sa(us))`: the portal's filters, each a name and `(0, glob)` or `(1, mime type)` entries.
@@ -300,10 +292,7 @@ impl Saves {
 pub struct Chooser {
     send: crate::host_link::SendLine,
     dir: PathBuf,
-    /// Run-unique prefix for ids, so a restarted link never reuses a directory.
-    epoch: u64,
-    next: AtomicU64,
-    pending: Mutex<HashMap<String, async_channel::Sender<Outcome>>>,
+    asks: Arc<Asks<Answer>>,
     saves: Option<Arc<Saves>>,
 }
 
@@ -318,16 +307,10 @@ impl Chooser {
             let (s, send) = (Arc::clone(s), send.clone());
             std::thread::spawn(move || s.run(send));
         }
-        let epoch = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or_default();
         Arc::new(Chooser {
             send,
             dir,
-            epoch,
-            next: AtomicU64::new(1),
-            pending: Mutex::new(HashMap::new()),
+            asks: Asks::new(),
             saves,
         })
     }
@@ -363,18 +346,7 @@ impl Chooser {
 
     /// Hands the host's answer to the dialog waiting on it. False when none is.
     pub fn answer(&self, a: Answer) -> bool {
-        let tx = self.pending.lock().ok().and_then(|mut p| p.remove(&a.id));
-        match tx {
-            Some(tx) => tx.try_send(Outcome::Host(a)).is_ok(),
-            None => false,
-        }
-    }
-
-    fn close(&self, id: &str) {
-        let tx = self.pending.lock().ok().and_then(|mut p| p.remove(id));
-        if let Some(tx) = tx {
-            let _ = tx.try_send(Outcome::Closed);
-        }
+        self.asks.answer(&a.id.clone(), a)
     }
 
     /// Asks the host for one dialog and waits for its answer. Returns the portal's response and
@@ -385,8 +357,7 @@ impl Chooser {
         handle: &OwnedObjectPath,
         mut req: Request,
     ) -> (u32, HashMap<String, OwnedValue>) {
-        let n = self.next.fetch_add(1, Ordering::Relaxed);
-        let id = format!("{}-{n}", self.epoch);
+        let id = self.asks.id();
         let dir = self.dir.join(&id);
         if let Err(e) = std::fs::create_dir_all(&dir) {
             eprintln!("host-link: warn: file chooser: {}: {e}", dir.display());
@@ -394,37 +365,14 @@ impl Chooser {
         }
         req.id = id.clone();
         req.dir = dir.to_string_lossy().into_owned();
-        let (tx, rx) = async_channel::bounded(1);
-        if let Ok(mut p) = self.pending.lock() {
-            p.insert(id.clone(), tx);
-        }
-        let exported = server
-            .at(
-                handle.as_ref(),
-                PortalRequest {
-                    chooser: Arc::clone(self),
-                    id: id.clone(),
-                },
-            )
-            .await
-            .unwrap_or(false);
         let mode = req.mode;
-        let outcome = match (self.send)(&GuestMsg::FileChooser(req)) {
-            Ok(()) => rx.recv().await.ok(),
+        let send = || (self.send)(&GuestMsg::FileChooser(req));
+        match self.asks.ask(server, handle, &id, send).await {
+            Ok(a) => self.results(mode, &id, &dir, a),
             Err(e) => {
-                eprintln!("host-link: warn: file chooser: {e}");
-                None
+                eprintln!("host-link: file chooser: {e}");
+                (RESPONSE_OTHER, HashMap::new())
             }
-        };
-        if let Ok(mut p) = self.pending.lock() {
-            p.remove(&id);
-        }
-        if exported {
-            let _ = server.remove::<PortalRequest, _>(handle.as_ref()).await;
-        }
-        match outcome {
-            Some(Outcome::Host(a)) => self.results(mode, &id, &dir, a),
-            Some(Outcome::Closed) | None => (RESPONSE_OTHER, HashMap::new()),
         }
     }
 
@@ -509,19 +457,6 @@ fn opt_filters(options: &HashMap<String, OwnedValue>) -> Vec<Filter> {
         .unwrap_or_default()
 }
 
-/// The `Request` object the portal frontend closes when the app gives up on a dialog.
-struct PortalRequest {
-    chooser: Arc<Chooser>,
-    id: String,
-}
-
-#[zbus::interface(name = "org.freedesktop.impl.portal.Request")]
-impl PortalRequest {
-    fn close(&self) {
-        self.chooser.close(&self.id);
-    }
-}
-
 struct Portal {
     chooser: Arc<Chooser>,
 }
@@ -580,11 +515,56 @@ impl Portal {
     }
 }
 
+/// The questions this host answers, each with the ones waiting; none for a host that doesn't.
+#[derive(Clone, Default)]
+pub struct Questions {
+    pub access: Option<Arc<Asks<crate::access::Answer>>>,
+    pub choose_app: Option<Arc<Asks<crate::app_chooser::Answer>>>,
+}
+
+impl Questions {
+    /// `answers` is the host's list (see [`crate::host_link::ANSWERS_ENV`]).
+    pub fn for_host(answers: &str) -> Questions {
+        let has = |kind: &str| answers.split(',').any(|a| a.trim() == kind);
+        Questions {
+            access: has(crate::access::KIND).then(Asks::new),
+            choose_app: has(crate::app_chooser::KIND).then(Asks::new),
+        }
+    }
+
+    /// The portal interfaces the backend serves for them.
+    fn interfaces(&self) -> impl Iterator<Item = &'static str> {
+        [
+            self.access.as_ref().map(|_| crate::access::INTERFACE),
+            self.choose_app
+                .as_ref()
+                .map(|_| crate::app_chooser::INTERFACE),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
 /// Serves the backend on the session bus. The connection serves while it is kept.
-pub fn serve(chooser: Arc<Chooser>) -> Result<zbus::blocking::Connection> {
+pub fn serve(chooser: Arc<Chooser>, questions: &Questions) -> Result<zbus::blocking::Connection> {
     let ctx = |e: zbus::Error| Error::internal(format!("session bus: {e}"));
-    let conn = zbus::blocking::connection::Builder::session()
-        .map_err(ctx)?
+    let mut builder = zbus::blocking::connection::Builder::session().map_err(ctx)?;
+    if let Some(asks) = &questions.access {
+        let portal = crate::access::Portal {
+            send: chooser.send.clone(),
+            asks: Arc::clone(asks),
+        };
+        builder = builder.serve_at(OBJECT_PATH, portal).map_err(ctx)?;
+    }
+    if let Some(asks) = &questions.choose_app {
+        let portal = crate::app_chooser::Portal {
+            send: chooser.send.clone(),
+            asks: Arc::clone(asks),
+            data_dirs: crate::data_dirs::search(),
+        };
+        builder = builder.serve_at(OBJECT_PATH, portal).map_err(ctx)?;
+    }
+    let conn = builder
         .serve_at(
             OBJECT_PATH,
             crate::wallpaper::Portal {
@@ -612,40 +592,144 @@ pub fn serve(chooser: Arc<Chooser>) -> Result<zbus::blocking::Connection> {
     Ok(conn)
 }
 
-/// The `.portal` file that tells xdg-desktop-portal about the backend.
-pub fn portal_file() -> String {
-    format!(
-        "[portal]\nDBusName={BUS_NAME}\nInterfaces={INTERFACE};{};{};{};\n",
-        crate::wallpaper::INTERFACE,
-        crate::print::INTERFACE,
-        crate::screencast::INTERFACE
-    )
+/// The interfaces droidc answers only where no desktop's backend does, which knows its own desktop
+/// better: the questions, and sharing the screen.
+const FALLBACKS: [&str; 3] = [
+    crate::access::INTERFACE,
+    crate::app_chooser::INTERFACE,
+    crate::screencast::INTERFACE,
+];
+/// What `portals.conf` says for one of them then. GTK's backend comes after droidc's for an image that
+/// gets it later, until the link starts again and takes the line out.
+const FALLBACK_PREFERENCE: &str = "droidc;gtk;";
+
+/// What droidc registers with xdg-desktop-portal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Registration {
+    /// Every interface it serves.
+    interfaces: Vec<&'static str>,
+    /// Those of [`FALLBACKS`] it is to answer.
+    fallbacks: Vec<&'static str>,
 }
 
-/// `portals.conf` with the FileChooser set to droidc, unless the user already chose one. Returns
-/// `None` when nothing changes.
-pub fn add_preference(conf: &str) -> Option<String> {
-    chooser_preference(conf, false)
-}
-
-/// The preference for each interface droidc serves: the FileChooser, then the Wallpaper and Print.
-fn chooser_preference(conf: &str, legacy: bool) -> Option<String> {
-    let mut changed = None;
-    for key in [
-        INTERFACE,
-        crate::wallpaper::INTERFACE,
-        crate::print::INTERFACE,
-    ] {
-        let next = key_preference(changed.as_deref().unwrap_or(conf), key, legacy);
-        changed = next.or(changed);
+impl Registration {
+    /// For a host that answers `questions`, beside the backends whose `.portal` files are in
+    /// `portal_dirs`.
+    pub fn new(questions: &Questions, portal_dirs: &[PathBuf]) -> Registration {
+        let interfaces: Vec<&'static str> = [
+            INTERFACE,
+            crate::wallpaper::INTERFACE,
+            crate::print::INTERFACE,
+            crate::screencast::INTERFACE,
+        ]
+        .into_iter()
+        .chain(questions.interfaces())
+        .collect();
+        let theirs = others_interfaces(portal_dirs);
+        let fallbacks = FALLBACKS
+            .into_iter()
+            .filter(|i| interfaces.contains(i) && !theirs.iter().any(|t| t == i))
+            .collect();
+        Registration {
+            interfaces,
+            fallbacks,
+        }
     }
-    changed
+
+    /// The `.portal` file that tells xdg-desktop-portal about the backend.
+    fn portal_file(&self) -> String {
+        format!(
+            "[portal]\nDBusName={BUS_NAME}\nInterfaces={};\n",
+            self.interfaces.join(";")
+        )
+    }
+
+    /// `portals.conf` with droidc for each interface it is to answer and the user chose nothing for.
+    /// `None` when nothing changes. `legacy` is for an older portal (see [`install_legacy_dir`]).
+    fn preferences(&self, conf: &str, legacy: bool) -> Option<String> {
+        let mut changed = None;
+        for key in [
+            INTERFACE,
+            crate::wallpaper::INTERFACE,
+            crate::print::INTERFACE,
+        ] {
+            let next = key_preference(changed.as_deref().unwrap_or(conf), key, legacy);
+            changed = next.or(changed);
+        }
+        for key in FALLBACKS {
+            let wanted = self.fallbacks.contains(&key);
+            let next = fallback_preference(changed.as_deref().unwrap_or(conf), key, wanted);
+            changed = next.or(changed);
+        }
+        changed
+    }
+}
+
+/// The interfaces that backends other than droidc's have, by their `.portal` files in `portal_dirs`.
+fn others_interfaces(portal_dirs: &[PathBuf]) -> Vec<String> {
+    let ours = format!("{PORTAL_NAME}.portal");
+    let mut found = Vec::new();
+    for dir in portal_dirs {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = e.path();
+            if path.extension().is_none_or(|x| x != "portal") || e.file_name() == *ours {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let groups = crate::apps::parse_groups(&text);
+            let listed = groups.get("portal").and_then(|g| g.get("Interfaces"));
+            found.extend(crate::apps::split_list(listed));
+        }
+    }
+    found
+}
+
+/// Where xdg-desktop-portal finds `.portal` files, droidc's own among them.
+pub fn portal_dirs() -> Vec<PathBuf> {
+    crate::data_dirs::search()
+        .iter()
+        .map(|d| d.join("xdg-desktop-portal/portals"))
+        .collect()
+}
+
+/// `conf` with [`FALLBACK_PREFERENCE`] for `key` when droidc is to answer it, and without it otherwise.
+/// Anything else the user has there stays.
+fn fallback_preference(conf: &str, key: &str, wanted: bool) -> Option<String> {
+    let line = format!("{key}={FALLBACK_PREFERENCE}");
+    if wanted {
+        return set_preference(conf, key, &line);
+    }
+    conf.lines().any(|l| l.trim() == line).then(|| {
+        conf.lines()
+            .filter(|l| l.trim() != line)
+            .map(|l| format!("{l}\n"))
+            .collect()
+    })
 }
 
 fn key_preference(conf: &str, key: &str, legacy: bool) -> Option<String> {
-    let mut lines: Vec<String> = conf.lines().map(str::to_string).collect();
     // Old frontends can choose any matching backend in a list, not necessarily the first.
     let preference = if legacy { "droidc;" } else { PREFERENCE };
+    let generated = format!("{key}={PREFERENCE}");
+    // Replace our generated default only in the legacy runtime copy.
+    if legacy && conf.lines().any(|l| l.trim() == generated) {
+        let lines = conf.lines().map(|l| {
+            if l.trim() == generated {
+                format!("{key}={preference}\n")
+            } else {
+                format!("{l}\n")
+            }
+        });
+        return Some(lines.collect());
+    }
+    set_preference(conf, key, &format!("{key}={preference}"))
+}
+
+/// `conf` with `line` in its `[preferred]` section, unless that already has something for `key`.
+fn set_preference(conf: &str, key: &str, line: &str) -> Option<String> {
+    let mut lines: Vec<String> = conf.lines().map(str::to_string).collect();
     let mut section = String::new();
     let mut preferred_at = None;
     let mut preferred_end = lines.len();
@@ -661,34 +745,24 @@ fn key_preference(conf: &str, key: &str, legacy: bool) -> Option<String> {
             }
             continue;
         }
-        if section == "[preferred]" {
-            if let Some((k, _)) = t.split_once('=') {
-                if k.trim() == key {
-                    // Replace our generated default only in the legacy runtime copy.
-                    if legacy && t == format!("{key}={PREFERENCE}") {
-                        lines[i] = format!("{key}={preference}");
-                        return Some(format!("{}\n", lines.join("\n")));
-                    }
-                    return None;
-                }
-            }
+        if section == "[preferred]" && t.split_once('=').is_some_and(|(k, _)| k.trim() == key) {
+            return None;
         }
     }
-    let line = format!("{key}={preference}");
     match preferred_at {
         Some(_) => {
             let mut at = preferred_end;
             while at > 0 && lines[at - 1].trim().is_empty() {
                 at -= 1;
             }
-            lines.insert(at, line);
+            lines.insert(at, line.to_string());
         }
         None => {
             if lines.last().is_some_and(|l| !l.trim().is_empty()) {
                 lines.push(String::new());
             }
             lines.push("[preferred]".into());
-            lines.push(line);
+            lines.push(line.to_string());
         }
     }
     let mut text = lines.join("\n");
@@ -724,14 +798,19 @@ fn write_if_changed(path: &Path, text: &str) -> Result<bool> {
 
 /// Registers the backend with xdg-desktop-portal under `$XDG_DATA_HOME` and `$XDG_CONFIG_HOME`.
 /// Returns true when a file changed, so a running portal has to be restarted to see it.
-pub fn install_backend(data_dir: &Path, config_dir: &Path, desktops: &str) -> Result<bool> {
+pub fn install_backend(
+    data_dir: &Path,
+    config_dir: &Path,
+    desktops: &str,
+    reg: &Registration,
+) -> Result<bool> {
     let portal = data_dir
         .join("xdg-desktop-portal/portals")
         .join(format!("{PORTAL_NAME}.portal"));
-    let mut changed = write_if_changed(&portal, &portal_file())?;
+    let mut changed = write_if_changed(&portal, &reg.portal_file())?;
     let conf = config_file(config_dir, desktops);
     let cur = std::fs::read_to_string(&conf).unwrap_or_default();
-    if let Some(text) = add_preference(&cur) {
+    if let Some(text) = reg.preferences(&cur, false) {
         changed |= write_if_changed(&conf, &text)?;
     }
     Ok(changed)
@@ -870,6 +949,7 @@ pub fn install_legacy_dir(
     config_dirs: &[PathBuf],
     system_portals: &Path,
     desktops: &str,
+    reg: &Registration,
     needed: bool,
 ) -> Result<bool> {
     let dir = runtime.join(LEGACY_DIR);
@@ -886,7 +966,7 @@ pub fn install_legacy_dir(
     std::fs::create_dir_all(&dir).map_err(storage(&dir))?;
     let ours = format!("{PORTAL_NAME}.portal");
     let mut want: Vec<String> = vec![ours.clone(), "portals.conf".into()];
-    let mut changed = write_if_changed(&dir.join(&ours), &portal_file())?;
+    let mut changed = write_if_changed(&dir.join(&ours), &reg.portal_file())?;
     if let Ok(entries) = std::fs::read_dir(system_portals) {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -900,7 +980,7 @@ pub fn install_legacy_dir(
     let conf = effective_config(config_dirs, desktops)
         .and_then(|p| std::fs::read_to_string(p).ok())
         .unwrap_or_default();
-    let conf = chooser_preference(&conf, true).unwrap_or(conf);
+    let conf = reg.preferences(&conf, true).unwrap_or(conf);
     changed |= write_if_changed(&dir.join("portals.conf"), &conf)?;
     // What the image no longer ships, and anything else in the directory, goes.
     for e in std::fs::read_dir(&dir).map_err(storage(&dir))?.flatten() {
@@ -923,6 +1003,17 @@ pub fn install_legacy_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// For a host that answers no questions, beside a desktop's backend that has everything.
+    fn reg() -> Registration {
+        let mut reg = Registration::new(&Questions::default(), &[]);
+        reg.fallbacks.clear();
+        reg
+    }
+
+    fn add_preference(conf: &str) -> Option<String> {
+        reg().preferences(conf, false)
+    }
 
     #[test]
     fn filters_split_globs_from_mime_types() {
@@ -1010,10 +1101,71 @@ mod tests {
     }
 
     #[test]
+    fn droidc_asks_where_no_desktops_backend_does() {
+        let tmp = tempfile::tempdir().unwrap();
+        let portals = tmp.path().join("portals");
+        std::fs::create_dir_all(&portals).unwrap();
+        let dirs = [portals.clone(), tmp.path().join("none")];
+        let asked = Questions::for_host("access, choose-app");
+        let fallbacks =
+            |q: &Questions, dirs: &[PathBuf]| Registration::new(q, dirs).fallbacks.to_vec();
+        // The host doesn't know the questions: they aren't served at all.
+        let old = Registration::new(&Questions::for_host(""), &dirs);
+        assert_eq!(old.fallbacks, [crate::screencast::INTERFACE]);
+        assert!(!old.portal_file().contains("Access"));
+        let file = Registration::new(&asked, &dirs).portal_file();
+        assert!(
+            file.contains("org.freedesktop.impl.portal.Access;"),
+            "{file}"
+        );
+        assert!(file.ends_with("org.freedesktop.impl.portal.AppChooser;\n"));
+
+        // droidc's own file is no other backend, nor is one without the interface.
+        std::fs::write(portals.join("droidc.portal"), &file).unwrap();
+        std::fs::write(
+            portals.join("wlr.portal"),
+            "[portal]\nDBusName=x.y\nInterfaces=org.freedesktop.impl.portal.Screenshot;\
+             org.freedesktop.impl.portal.ScreenCast;\n",
+        )
+        .unwrap();
+        assert_eq!(
+            fallbacks(&asked, &dirs),
+            [crate::access::INTERFACE, crate::app_chooser::INTERFACE]
+        );
+        let alone = Registration::new(&asked, &dirs);
+        let conf = alone.preferences("", false).unwrap();
+        assert!(conf.contains("\norg.freedesktop.impl.portal.Access=droidc;gtk;\n"));
+        assert!(conf.contains("\norg.freedesktop.impl.portal.AppChooser=droidc;gtk;\n"));
+        assert!(!conf.contains("ScreenCast"));
+        assert_eq!(alone.preferences(&conf, false), None);
+
+        // The image gets a desktop's backend, which asks from then on.
+        std::fs::write(
+            portals.join("gtk.portal"),
+            "[portal]\nDBusName=x.z\nInterfaces=org.freedesktop.impl.portal.Access;\
+             org.freedesktop.impl.portal.AppChooser\n",
+        )
+        .unwrap();
+        let beside = Registration::new(&asked, &dirs);
+        assert_eq!(beside.fallbacks, [""; 0]);
+        let back = beside.preferences(&conf, false).unwrap();
+        assert!(!back.contains("Access") && !back.contains("AppChooser"));
+        assert!(back.contains("FileChooser=droidc;"), "{back}");
+        assert_eq!(beside.preferences(&back, false), None);
+        // What the user wrote themselves stays.
+        let mine = back + "org.freedesktop.impl.portal.Access=droidc;\n";
+        assert_eq!(beside.preferences(&mine, false), None);
+        assert!(!alone
+            .preferences(&mine, false)
+            .unwrap()
+            .contains("Access=droidc;gtk;"));
+    }
+
+    #[test]
     fn the_backend_is_registered_in_xdg_dirs() {
         let tmp = std::env::temp_dir().join(format!("droidc-fc-{}", std::process::id()));
         let (data, config) = (tmp.join("data"), tmp.join("config"));
-        assert!(install_backend(&data, &config, "GNOME").unwrap());
+        assert!(install_backend(&data, &config, "GNOME", &reg()).unwrap());
         let portal =
             std::fs::read_to_string(data.join("xdg-desktop-portal/portals/droidc.portal")).unwrap();
         assert!(portal.contains("DBusName=org.freedesktop.impl.portal.desktop.droidc\n"));
@@ -1023,7 +1175,7 @@ mod tests {
                 .contains("FileChooser=droidc;")
         );
         assert!(
-            !install_backend(&data, &config, "GNOME").unwrap(),
+            !install_backend(&data, &config, "GNOME", &reg()).unwrap(),
             "nothing changes"
         );
 
@@ -1031,7 +1183,7 @@ mod tests {
         let gnome = config.join("xdg-desktop-portal/gnome-portals.conf");
         std::fs::write(&gnome, "[preferred]\ndefault=gnome;gtk;\n").unwrap();
         assert_eq!(config_file(&config, "ubuntu:GNOME"), gnome);
-        assert!(install_backend(&data, &config, "ubuntu:GNOME").unwrap());
+        assert!(install_backend(&data, &config, "ubuntu:GNOME", &reg()).unwrap());
         assert!(std::fs::read_to_string(&gnome)
             .unwrap()
             .contains("FileChooser=droidc;"));
@@ -1070,7 +1222,7 @@ mod tests {
         .unwrap();
         let dirs = vec![user.clone(), vendor.clone()];
 
-        assert!(install_legacy_dir(&runtime, &dirs, &system, "GNOME", true).unwrap());
+        assert!(install_legacy_dir(&runtime, &dirs, &system, "GNOME", &reg(), true).unwrap());
         let dir = runtime.join(LEGACY_DIR);
         assert_eq!(
             std::fs::read_link(dir.join("gnome.portal")).unwrap(),
@@ -1097,7 +1249,7 @@ mod tests {
             );
         }
         assert!(
-            !install_legacy_dir(&runtime, &dirs, &system, "GNOME", true).unwrap(),
+            !install_legacy_dir(&runtime, &dirs, &system, "GNOME", &reg(), true).unwrap(),
             "nothing changes"
         );
 
@@ -1105,7 +1257,7 @@ mod tests {
         std::fs::create_dir_all(&user).unwrap();
         let generated = add_preference("").unwrap();
         std::fs::write(user.join("portals.conf"), &generated).unwrap();
-        assert!(install_legacy_dir(&runtime, &dirs, &system, "GNOME", true).unwrap());
+        assert!(install_legacy_dir(&runtime, &dirs, &system, "GNOME", &reg(), true).unwrap());
         assert_eq!(
             std::fs::read_to_string(dir.join("portals.conf")).unwrap(),
             "[preferred]\norg.freedesktop.impl.portal.FileChooser=droidc;\n\
@@ -1122,7 +1274,7 @@ mod tests {
         )
         .unwrap();
         std::fs::remove_file(system.join("gnome.portal")).unwrap();
-        assert!(install_legacy_dir(&runtime, &dirs, &system, "GNOME", true).unwrap());
+        assert!(install_legacy_dir(&runtime, &dirs, &system, "GNOME", &reg(), true).unwrap());
         assert_eq!(
             std::fs::read_to_string(dir.join("portals.conf")).unwrap(),
             "[preferred]\norg.freedesktop.impl.portal.FileChooser=gtk;\n\
@@ -1132,9 +1284,9 @@ mod tests {
         assert!(std::fs::symlink_metadata(dir.join("gnome.portal")).is_err());
 
         // A newer portal: the drop-in and the directory go.
-        assert!(install_legacy_dir(&runtime, &dirs, &system, "GNOME", false).unwrap());
+        assert!(install_legacy_dir(&runtime, &dirs, &system, "GNOME", &reg(), false).unwrap());
         assert!(!LEGACY_DROPINS.iter().any(|d| runtime.join(d).exists()) && !dir.exists());
-        assert!(!install_legacy_dir(&runtime, &dirs, &system, "GNOME", false).unwrap());
+        assert!(!install_legacy_dir(&runtime, &dirs, &system, "GNOME", &reg(), false).unwrap());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

@@ -69,6 +69,10 @@ pub const CLIENT_KINDS: [&str; 4] = ["adb-pair", "adb-port", "usb-list", "usb-as
 pub const OPEN_URI: &str = "open-uri";
 /// How often a running link checks that its socket is still there.
 pub const KEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+/// The questions this host puts to the person and answers, comma separated: `access`
+/// (see [`crate::access`]) and `choose-app` (see [`crate::app_chooser`]). The host sets it. Unset, the
+/// backend leaves those out, as an app would wait on a host that doesn't know them for good.
+pub const ANSWERS_ENV: &str = "DROIDC_HOST_ANSWERS";
 /// The longest request line a client may send.
 const MAX_REQUEST: u64 = 4096;
 
@@ -173,6 +177,10 @@ pub enum HostMsg {
     },
     /// What the user picked in Android's document picker (see [`crate::file_chooser`]).
     FileChooserResult(crate::file_chooser::Answer),
+    /// What the person said to an app's question (see [`crate::access`]).
+    AccessResult(crate::access::Answer),
+    /// Which app the person picked to open something (see [`crate::app_chooser`]).
+    ChooseAppResult(crate::app_chooser::Answer),
     /// Android's storage volumes as the host bound them, and which of their folders are the guest's
     /// XDG user dirs (see [`crate::storage`]). Empty when the guest has no access.
     Storage(crate::storage::Storage),
@@ -230,6 +238,10 @@ pub enum GuestMsg {
     CloseNotification { key: String },
     /// Show Android's document picker for an Open or Save dialog (see [`crate::file_chooser`]).
     FileChooser(crate::file_chooser::Request),
+    /// Ask the person whether an app may have something (see [`crate::access`]).
+    Access(crate::access::Request),
+    /// Ask the person which app opens something (see [`crate::app_chooser`]).
+    ChooseApp(crate::app_chooser::Request),
     /// An app finished writing a file saved through the picker: copy it back to Android.
     FileSaved { id: String, path: String },
     /// Set Android's wallpaper to the image `name` in the picks directory's `wallpaper` folder
@@ -642,6 +654,8 @@ pub struct Link {
     pub clients: Option<Arc<Clients>>,
     /// Open and Save dialogs waiting on Android's picker.
     pub chooser: Option<Arc<crate::file_chooser::Chooser>>,
+    /// The portals' other questions, waiting on the person.
+    pub questions: crate::file_chooser::Questions,
     /// Where the guest's user dirs and bookmarks are, for `storage` lines; none without a home.
     pub storage: Option<crate::storage::Files>,
     accessibility_requests: Option<Box<dyn Fn(AccessibilityRequest) + Send + Sync>>,
@@ -671,6 +685,7 @@ impl Link {
             notifications: None,
             clients: None,
             chooser: None,
+            questions: Default::default(),
             storage: crate::storage::Files::from_env(),
             accessibility_requests: None,
         }
@@ -779,6 +794,20 @@ impl Link {
                 let id = a.id.clone();
                 if !self.chooser.as_ref().is_some_and(|c| c.answer(a)) {
                     eprintln!("host-link: warn: a file chooser answer ({id}) nobody waits on");
+                }
+            }
+            Ok(HostMsg::AccessResult(a)) => {
+                let id = a.id.clone();
+                let asks = self.questions.access.as_ref();
+                if !asks.is_some_and(|q| q.answer(&id, a)) {
+                    eprintln!("host-link: warn: an access answer ({id}) nobody waits on");
+                }
+            }
+            Ok(HostMsg::ChooseAppResult(a)) => {
+                let id = a.id.clone();
+                let asks = self.questions.choose_app.as_ref();
+                if !asks.is_some_and(|q| q.answer(&id, a)) {
+                    eprintln!("host-link: warn: an app chooser answer ({id}) nobody waits on");
                 }
             }
             Ok(HostMsg::UserVerified { id, ok }) => {
@@ -901,20 +930,22 @@ fn follow_calendar() {
 /// Registers the FileChooser backend and, when that changed anything or `restart` is set (a new
 /// document store), restarts a running xdg-desktop-portal, which reads its configuration and asks for
 /// the document portal's mount point only when it starts.
-fn register_file_chooser(restart: bool) {
+fn register_file_chooser(restart: bool, questions: &crate::file_chooser::Questions) {
     let Some((data, config)) = crate::open::xdg_dirs() else {
         eprintln!("host-link: warn: file chooser: HOME is not set; not registered");
         return;
     };
     let desktops = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
-    let changed = match crate::file_chooser::install_backend(&data, &config, &desktops) {
+    let reg =
+        crate::file_chooser::Registration::new(questions, &crate::file_chooser::portal_dirs());
+    let changed = match crate::file_chooser::install_backend(&data, &config, &desktops, &reg) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("host-link: warn: file chooser: {e}");
             return;
         }
     };
-    let legacy = legacy_portal_dir(&data, &config, &desktops);
+    let legacy = legacy_portal_dir(&data, &config, &desktops, &reg);
     if !(changed || restart || legacy) {
         return;
     }
@@ -965,7 +996,12 @@ fn restart_portal(systemctl: &dyn Fn(&[&str]) -> bool, unit: &str) -> bool {
 
 /// Points an xdg-desktop-portal too old to read `$XDG_DATA_HOME` at a directory that includes droidc
 /// (see [`crate::file_chooser::install_legacy_dir`]). Returns whether its unit changed.
-fn legacy_portal_dir(data: &std::path::Path, config: &std::path::Path, desktops: &str) -> bool {
+fn legacy_portal_dir(
+    data: &std::path::Path,
+    config: &std::path::Path,
+    desktops: &str,
+    reg: &crate::file_chooser::Registration,
+) -> bool {
     let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) else {
         return false;
     };
@@ -978,6 +1014,7 @@ fn legacy_portal_dir(data: &std::path::Path, config: &std::path::Path, desktops:
         &dirs,
         system,
         desktops,
+        reg,
         needed,
     ) {
         Ok(changed) => {
@@ -1253,10 +1290,14 @@ pub fn run() -> Result<i32> {
     // Also when the store only waits in line: a portal that failed before any document portal
     // answered is started again either way.
     let restart = documents_bus.is_some();
-    let _chooser_bus = match crate::file_chooser::serve(Arc::clone(&chooser)) {
+    // The portals' questions, those the host answers.
+    let questions =
+        crate::file_chooser::Questions::for_host(&std::env::var(ANSWERS_ENV).unwrap_or_default());
+    let _chooser_bus = match crate::file_chooser::serve(Arc::clone(&chooser), &questions) {
         Ok(c) => {
             link.chooser = Some(chooser);
-            register_file_chooser(restart);
+            register_file_chooser(restart, &questions);
+            link.questions = questions;
             Some(c)
         }
         Err(e) => {

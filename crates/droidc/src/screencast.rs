@@ -10,9 +10,9 @@
 //! Closing the last session sends `screen-share {on: false}`.
 //!
 //! There is one source, the whole screen as Android shares it; windows, cursor modes and restore
-//! tokens are not offered. droidc sets no preference for this interface in `portals.conf`, so a
-//! desktop's own backend (GNOME's, KDE's), which shares the Linux desktop itself, stays in charge
-//! where there is one.
+//! tokens are not offered. droidc sets a preference for this interface in `portals.conf` only where no
+//! other backend has it, so a desktop's own (GNOME's, KDE's), which shares the Linux desktop itself,
+//! stays in charge where there is one.
 
 use crate::host_link::{GuestMsg, SendLine};
 use std::collections::{HashMap, HashSet};

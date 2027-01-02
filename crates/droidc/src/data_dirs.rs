@@ -84,6 +84,20 @@ pub fn export_flatpak_exports() {
     }
 }
 
+/// Where programs here look for shared data, in their order: `$XDG_DATA_HOME`, `$XDG_DATA_DIRS`, and
+/// `/usr/share`, which some look in whatever the variable says.
+pub fn search() -> Vec<std::path::PathBuf> {
+    let var = |k: &str| std::env::var_os(k);
+    let listed = var("XDG_DATA_DIRS")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| DEFAULT.into());
+    data_home(&var)
+        .into_iter()
+        .chain(std::env::split_paths(&listed))
+        .chain([std::path::PathBuf::from("/usr/share")])
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

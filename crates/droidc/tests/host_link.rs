@@ -916,6 +916,180 @@ fn open_and_save_dialogs_go_to_androids_picker() {
     assert!(link.wait().unwrap().success());
 }
 
+/// Calls one of the backend's other interfaces as xdg-desktop-portal does, on its own thread.
+fn call_backend<B>(
+    address: &str,
+    interface: &'static str,
+    method: &'static str,
+    body: B,
+) -> std::thread::JoinHandle<
+    zbus::Result<(
+        u32,
+        std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+    )>,
+>
+where
+    B: serde::Serialize + zbus::zvariant::DynamicType + Send + 'static,
+{
+    let address = address.to_string();
+    std::thread::spawn(move || {
+        zbus::blocking::connection::Builder::address(address.as_str())?
+            .build()?
+            .call_method(
+                Some("org.freedesktop.impl.portal.desktop.droidc"),
+                "/org/freedesktop/portal/desktop",
+                Some(interface),
+                method,
+                &body,
+            )?
+            .body()
+            .deserialize()
+    })
+}
+
+#[test]
+fn the_portals_questions_go_to_the_host() {
+    use std::collections::HashMap;
+    use zbus::zvariant::{ObjectPath, Value};
+    let Some(bus) = Bus::session() else {
+        eprintln!("skipped: no dbus-daemon");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let apps = dir.path().join("data/applications");
+    std::fs::create_dir_all(&apps).unwrap();
+    std::fs::write(
+        apps.join("org.example.Viewer.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Document Viewer\nExec=viewer %U\n",
+    )
+    .unwrap();
+    let mut link = droidc_in(dir.path())
+        .arg("host-link")
+        .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
+        .env_remove("DBUS_SYSTEM_BUS_ADDRESS")
+        .env("HOME", dir.path())
+        .env("XDG_DATA_HOME", dir.path().join("data"))
+        .env("XDG_DATA_DIRS", dir.path().join("none"))
+        .env("XDG_CONFIG_HOME", dir.path().join("config"))
+        .env("DROIDC_FILES_DIR", dir.path().join("run/droidc-files"))
+        .env("DROIDC_HOST_LINK_SOCKET", dir.path().join("link.sock"))
+        .env("DROIDC_GSETTINGS", "/bin/true")
+        .env("DROIDC_HOST_ANSWERS", "access,choose-app")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(link.stdout.take().unwrap());
+    let mut answer = |line: serde_json::Value| {
+        let stdin = link.stdin.as_mut().unwrap();
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+    };
+    assert_eq!(next_of(&mut out, "ready")["kind"], "ready");
+    let portal = dir
+        .path()
+        .join("data/xdg-desktop-portal/portals/droidc.portal");
+    let portal = std::fs::read_to_string(portal).unwrap();
+    assert!(
+        portal.contains("portal.Access;org.freedesktop.impl.portal.AppChooser;"),
+        "{portal}"
+    );
+
+    let ask = |path: &'static str| {
+        let options = HashMap::from([
+            ("icon", Value::from("camera-web-symbolic")),
+            ("grant_label", Value::from("Allow")),
+        ]);
+        call_backend(
+            &bus.address,
+            "org.freedesktop.impl.portal.Access",
+            "AccessDialog",
+            (
+                ObjectPath::try_from(path).unwrap(),
+                "org.example.App",
+                "",
+                "Allow App to Use the Camera?",
+                "App wants\nthe camera",
+                "",
+                options,
+            ),
+        )
+    };
+    // A yes and a no are the portal's to keep.
+    for (allowed, response) in [(true, 0), (false, 1)] {
+        let call = ask("/org/freedesktop/portal/desktop/request/1_1/a");
+        let req = next_of(&mut out, "access");
+        assert_eq!(req["what"], "camera");
+        assert_eq!(req["app_id"], "org.example.App");
+        assert_eq!(req["title"], "Allow App to Use the Camera?");
+        assert_eq!(req["subtitle"], "App wants the camera");
+        assert_eq!(req["grant_label"], "Allow");
+        answer(serde_json::json!({"kind": "access-result", "id": req["id"], "allowed": allowed}));
+        assert_eq!(call.join().unwrap().unwrap().0, response);
+    }
+    // A question that was dismissed isn't.
+    let call = ask("/org/freedesktop/portal/desktop/request/1_1/b");
+    let req = next_of(&mut out, "access");
+    answer(serde_json::json!({"kind": "access-result", "id": req["id"], "cancelled": true}));
+    assert!(call.join().unwrap().is_err());
+    // Nor is one the app gave up on.
+    let path = "/org/freedesktop/portal/desktop/request/1_1/c";
+    let call = ask(path);
+    next_of(&mut out, "access");
+    zbus::blocking::connection::Builder::address(bus.address.as_str())
+        .unwrap()
+        .build()
+        .unwrap()
+        .call_method(
+            Some("org.freedesktop.impl.portal.desktop.droidc"),
+            path,
+            Some("org.freedesktop.impl.portal.Request"),
+            "Close",
+            &(),
+        )
+        .unwrap();
+    assert!(call.join().unwrap().is_err());
+
+    let call = call_backend(
+        &bus.address,
+        "org.freedesktop.impl.portal.AppChooser",
+        "ChooseApplication",
+        (
+            ObjectPath::try_from("/org/freedesktop/portal/desktop/request/1_1/d").unwrap(),
+            "org.example.App",
+            "",
+            vec!["org.example.Viewer", "org.example.Unknown"],
+            HashMap::from([
+                ("last_choice", Value::from("org.example.Unknown")),
+                ("filename", Value::from("notes.pdf")),
+                ("activation_token", Value::from("token")),
+            ]),
+        ),
+    );
+    let req = next_of(&mut out, "choose-app");
+    assert_eq!(
+        req["apps"],
+        serde_json::json!([
+            {"id": "org.example.Viewer", "name": "Document Viewer"},
+            {"id": "org.example.Unknown", "name": "org.example.Unknown"},
+        ])
+    );
+    assert_eq!(req["last"], "org.example.Unknown");
+    assert_eq!(req["opens"], "notes.pdf");
+    answer(serde_json::json!(
+        {"kind": "choose-app-result", "id": req["id"], "app": "org.example.Viewer"}
+    ));
+    let (response, results) = call.join().unwrap().unwrap();
+    assert_eq!(response, 0);
+    let result = |k: &str| String::try_from(results[k].try_clone().unwrap()).unwrap();
+    assert_eq!(result("choice"), "org.example.Viewer");
+    assert_eq!(result("activation_token"), "token");
+
+    drop(link.stdin.take());
+    assert!(link.wait().unwrap().success());
+}
+
 #[test]
 fn simulated_flatpak_registration_gets_picks_through_the_document_store() {
     use std::os::fd::AsFd;
