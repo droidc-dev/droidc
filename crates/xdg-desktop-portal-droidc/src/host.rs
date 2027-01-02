@@ -1,7 +1,7 @@
 //! What the backend needs of the Android app beside it.
 
 use crate::error::Result;
-use crate::{access, app_chooser, file_chooser, print, screencast, wallpaper};
+use crate::{access, app_chooser, file_chooser, inhibit, print, screencast, settings, wallpaper};
 
 /// Something a host can do for Linux apps, and the portal interface it stands behind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -12,6 +12,10 @@ pub enum Feature {
     Print,
     /// The whole screen, shared with an app.
     ScreenCast,
+    /// Dark mode, the accent colour and the like ([`crate::Backend::set_appearance`]).
+    Settings,
+    /// Apps that keep the screen on.
+    Inhibit,
     /// "May this app ...?".
     Access,
     /// "Which app opens this?".
@@ -19,11 +23,13 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Feature; 6] = [
+    pub const ALL: [Feature; 8] = [
         Feature::FileChooser,
         Feature::Wallpaper,
         Feature::Print,
         Feature::ScreenCast,
+        Feature::Settings,
+        Feature::Inhibit,
         Feature::Access,
         Feature::AppChooser,
     ];
@@ -36,6 +42,8 @@ impl Feature {
             Feature::Wallpaper => wallpaper::INTERFACE,
             Feature::Print => print::INTERFACE,
             Feature::ScreenCast => screencast::INTERFACE,
+            Feature::Settings => settings::INTERFACE,
+            Feature::Inhibit => inhibit::INTERFACE,
             Feature::Access => access::INTERFACE,
             Feature::AppChooser => app_chooser::INTERFACE,
         }
@@ -47,7 +55,11 @@ impl Feature {
     pub fn is_fallback(self) -> bool {
         matches!(
             self,
-            Feature::ScreenCast | Feature::Access | Feature::AppChooser
+            Feature::ScreenCast
+                | Feature::Settings
+                | Feature::Inhibit
+                | Feature::Access
+                | Feature::AppChooser
         )
     }
 }
@@ -67,6 +79,8 @@ pub enum Request {
     /// Ask the person to share the screen and bring up its PipeWire node ([`Host::screen_node`]), or
     /// stop sharing.
     ShareScreen { on: bool },
+    /// An app wants the screen to stay on, or none does any more.
+    KeepAwake { on: bool },
     /// Ask the person whether an app may have something.
     Access(access::Request),
     /// Ask the person which app opens something.

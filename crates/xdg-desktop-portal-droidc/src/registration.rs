@@ -412,7 +412,7 @@ mod tests {
 
     /// For a host that answers no questions, beside a desktop's backend that has everything.
     fn reg() -> Registration {
-        let mut reg = Registration::new(&Feature::ALL[..4], &[]);
+        let mut reg = Registration::new(&Feature::ALL[..6], &[]);
         reg.fallbacks.clear();
         reg
     }
@@ -457,8 +457,11 @@ mod tests {
         let fallbacks =
             |q: &[Feature], dirs: &[PathBuf]| Registration::new(q, dirs).fallbacks.to_vec();
         // The host doesn't know the questions: they aren't served at all.
-        let old = Registration::new(&Feature::ALL[..4], &dirs);
-        assert_eq!(old.fallbacks, [Feature::ScreenCast]);
+        let old = Registration::new(&Feature::ALL[..6], &dirs);
+        assert_eq!(
+            old.fallbacks,
+            [Feature::ScreenCast, Feature::Settings, Feature::Inhibit]
+        );
         assert!(!old.portal_file().contains("Access"));
         let file = Registration::new(&asked, &dirs).portal_file();
         assert!(
@@ -477,7 +480,12 @@ mod tests {
         .unwrap();
         assert_eq!(
             fallbacks(&asked, &dirs),
-            [Feature::Access, Feature::AppChooser]
+            [
+                Feature::Settings,
+                Feature::Inhibit,
+                Feature::Access,
+                Feature::AppChooser
+            ]
         );
         let alone = Registration::new(&asked, &dirs);
         let conf = alone.preferences("", false).unwrap();
@@ -490,6 +498,7 @@ mod tests {
         std::fs::write(
             portals.join("gtk.portal"),
             "[portal]\nDBusName=x.z\nInterfaces=org.freedesktop.impl.portal.Access;\
+             org.freedesktop.impl.portal.Settings;org.freedesktop.impl.portal.Inhibit;\
              org.freedesktop.impl.portal.AppChooser\n",
         )
         .unwrap();

@@ -140,7 +140,12 @@ the host already owns the process, so there is no peer to check and nothing to l
   `choose-app-result` (`id`, and `app`, `cancelled` or `error`). The frontend keeps an `allowed` of
   either kind for good; the others it asks again. They are served only when the host lists them in
   `DROIDC_HOST_ANSWERS` (`access,choose-app`), since an app waits for the answer without a limit.
-  These two and ScreenCast get a `portals.conf` preference only while no other backend in the image has
+  Apps that follow the Settings portal get the `appearance` line's `dark`, `accent` (Android's own colour,
+  where GSettings has nine), `high_contrast`, `animations` and `text_scale` from `settings.rs`.
+  An app that asks the Inhibit portal not to go idle holds `keep-awake` on until it lets go or is gone
+  (`inhibit.rs`), together with gnome-session's inhibitors below; one that watches the session hears of
+  `lock-state`. Holding off a suspend or a logout is accepted and does nothing.
+  These, the questions and ScreenCast get a `portals.conf` preference only while no other backend in the image has
   the interface: without one the frontend would not use droidc's (it looks at `UseIn`, and a desktop's
   name is not set for an app on its own). Once a desktop's backend is installed, the line goes.
   The calendar needs no stand-in: while `/run/android/calendar/upcoming` holds a calendar,
