@@ -14,7 +14,8 @@
 //! Android, and anything else could start an arbitrary app.
 
 use crate::error::{Error, Result};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+pub(crate) use xdg_desktop_portal_droidc::xdg::home_dirs as xdg_dirs;
 
 pub const BUS_NAME: &str = "dev.droidc.HostLink";
 pub const OBJECT_PATH: &str = "/dev/droidc/HostLink";
@@ -190,23 +191,6 @@ fn open_on_bus(uri: &str) -> Result<()> {
         }
         e => Error::internal(format!("OpenUri: {e}")),
     })
-}
-
-/// `$XDG_DATA_HOME` and `$XDG_CONFIG_HOME`, with their defaults under `$HOME`.
-pub(crate) fn xdg_dirs() -> Option<(PathBuf, PathBuf)> {
-    let home = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from);
-    let dir = |var: &str, dflt: &str| {
-        std::env::var_os(var)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| home.as_ref().map(|h| h.join(dflt)))
-    };
-    Some((
-        dir("XDG_DATA_HOME", ".local/share")?,
-        dir("XDG_CONFIG_HOME", ".config")?,
-    ))
 }
 
 /// The desktop entry for `droidc open`.

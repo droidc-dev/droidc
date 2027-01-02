@@ -9,11 +9,12 @@
 //! printer is then between the person and Android.
 
 use crate::error::{Error, Result};
-use crate::host_link::{GuestMsg, SendLine};
+use crate::host::{Host, Request};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use zbus::zvariant::{OwnedFd, OwnedObjectPath, OwnedValue, Value};
 
 pub const INTERFACE: &str = "org.freedesktop.impl.portal.Print";
@@ -103,19 +104,19 @@ fn page_setup(given: HashMap<String, OwnedValue>) -> HashMap<String, OwnedValue>
     page
 }
 
-pub struct Portal {
-    send: SendLine,
+pub(crate) struct Portal {
+    host: Arc<dyn Host>,
     dir: PathBuf,
     next: AtomicU32,
 }
 
 impl Portal {
-    /// `dir` is the picks directory (see [`crate::file_chooser::files_dir`]).
-    pub fn new(send: SendLine, dir: PathBuf) -> Self {
+    /// `dir` is the files directory.
+    pub(crate) fn new(host: Arc<dyn Host>, dir: PathBuf) -> Self {
         // Whatever a link before this one left: nobody asks for it any more.
         let _ = std::fs::remove_dir_all(dir.join(DIR));
         Portal {
-            send,
+            host,
             dir,
             next: AtomicU32::new(1),
         }
@@ -124,13 +125,12 @@ impl Portal {
     fn hand_over(&self, raw_title: &str, source: impl Read) -> Result<()> {
         let name = format!("{}.pdf", self.next.fetch_add(1, Ordering::Relaxed));
         let staged = stage(source, &self.dir, &name)?;
-        (self.send)(&GuestMsg::Print {
-            name,
-            title: title(raw_title),
-        })
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(staged);
-        })
+        let title = title(raw_title);
+        self.host
+            .request(Request::Print { name, title })
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(staged);
+            })
     }
 }
 
@@ -174,7 +174,7 @@ impl Portal {
         match self.hand_over(&title, file) {
             Ok(()) => (RESPONSE_OK, HashMap::new()),
             Err(e) => {
-                eprintln!("host-link: print: {e}");
+                eprintln!("portal: print: {e}");
                 (RESPONSE_OTHER, HashMap::new())
             }
         }
@@ -184,18 +184,11 @@ impl Portal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
+    use crate::fake::Fake;
 
-    type Sent = Arc<Mutex<Vec<String>>>;
-
-    fn portal(dir: &Path) -> (Portal, Sent) {
-        let sent: Sent = Arc::default();
-        let log = Arc::clone(&sent);
-        let send: SendLine = Arc::new(move |m: &GuestMsg| {
-            log.lock().unwrap().push(serde_json::to_string(m).unwrap());
-            Ok(())
-        });
-        (Portal::new(send, dir.to_path_buf()), sent)
+    fn portal(dir: &Path) -> (Portal, Arc<Fake>) {
+        let host = Fake::new();
+        (Portal::new(host.clone(), dir.to_path_buf()), host)
     }
 
     #[test]
@@ -208,19 +201,22 @@ mod tests {
     #[test]
     fn only_a_pdf_is_handed_over() {
         let tmp = tempfile::tempdir().unwrap();
-        let (p, sent) = portal(tmp.path());
+        let (p, host) = portal(tmp.path());
         p.hand_over("Letter", &b"%PDF-1.7 body"[..]).unwrap();
         assert_eq!(
             std::fs::read(tmp.path().join("print/1.pdf")).unwrap(),
             b"%PDF-1.7 body"
         );
         assert_eq!(
-            sent.lock().unwrap().as_slice(),
-            [r#"{"kind":"print","name":"1.pdf","title":"Letter"}"#]
+            host.requests(),
+            [Request::Print {
+                name: "1.pdf".into(),
+                title: "Letter".into()
+            }]
         );
         assert!(p.hand_over("x", &b"%!PS-Adobe"[..]).is_err());
         assert!(p.hand_over("x", &b""[..]).is_err());
-        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert_eq!(host.requests().len(), 1);
         assert_eq!(
             std::fs::read_dir(tmp.path().join(DIR)).unwrap().count(),
             1,
@@ -254,11 +250,11 @@ mod tests {
                 .unwrap()
         };
         let tmp = tempfile::tempdir().unwrap();
-        let (p, sent) = portal(&tmp.path().join("picks"));
+        let (p, host) = portal(&tmp.path().join("picks"));
         let server = conn();
         let path = "/org/freedesktop/portal/desktop";
         server.object_server().at(path, p).unwrap();
-        server.request_name(crate::file_chooser::BUS_NAME).unwrap();
+        server.request_name(crate::BUS_NAME).unwrap();
 
         let client = conn();
         let handle = zbus::zvariant::ObjectPath::try_from("/t/1").unwrap();
@@ -266,7 +262,7 @@ mod tests {
         let settings = HashMap::from([("n-copies", Value::from("2"))]);
         let reply = client
             .call_method(
-                Some(crate::file_chooser::BUS_NAME),
+                Some(crate::BUS_NAME),
                 path,
                 Some(INTERFACE),
                 "PreparePrint",
@@ -285,7 +281,7 @@ mod tests {
         let fd = zbus::zvariant::Fd::from(&file);
         let reply = client
             .call_method(
-                Some(crate::file_chooser::BUS_NAME),
+                Some(crate::BUS_NAME),
                 path,
                 Some(INTERFACE),
                 "Print",
@@ -294,6 +290,8 @@ mod tests {
             .unwrap();
         let (code, _): (u32, HashMap<String, OwnedValue>) = reply.body().deserialize().unwrap();
         assert_eq!(code, 0);
-        assert!(sent.lock().unwrap()[0].contains(r#""title":"Letter""#));
+        assert!(
+            matches!(&host.requests()[..], [Request::Print { title, .. }] if title == "Letter")
+        );
     }
 }

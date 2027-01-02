@@ -3,26 +3,22 @@
 //!
 //! In a meeting or a recorder, "share screen" goes to xdg-desktop-portal, which asks a backend for
 //! a PipeWire video node. Where no desktop's own backend serves it (an app shown on its own has no
-//! shell to capture), droidc's does: `Start` sends the host `screen-share {on: true}`; the host
-//! asks the person with Android's own "share your screen" question and, on a yes, runs
-//! `droidc camera-in --screen`, whose node ([`NODE`]) this then hands to the app. No node within
-//! [`WAIT`] (the person said no, or the host doesn't share screens) is a cancelled request.
-//! Closing the last session sends `screen-share {on: false}`.
+//! shell to capture), this one does: `Start` has the host ask the person with Android's own "share your
+//! screen" question and, on a yes, bring up a node, which this then hands to the app. No node within
+//! [`WAIT`] (the person said no) is a cancelled request. Closing the last session has the host stop.
 //!
 //! There is one source, the whole screen as Android shares it; windows, cursor modes and restore
-//! tokens are not offered. droidc sets a preference for this interface in `portals.conf` only where no
+//! tokens are not offered. [`crate::registration`] sets a preference for this interface in `portals.conf` only where no
 //! other backend has it, so a desktop's own (GNOME's, KDE's), which shares the Linux desktop itself,
 //! stays in charge where there is one.
 
-use crate::host_link::{GuestMsg, SendLine};
+use crate::host::{Host, Request};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 pub const INTERFACE: &str = "org.freedesktop.impl.portal.ScreenCast";
-/// `node.name` of the screen's video source (`droidc camera-in --screen`).
-pub const NODE: &str = "selkie-screen";
 /// How long the host has to bring the node up, the person's answer included.
 pub const WAIT: Duration = Duration::from_secs(60);
 const RESPONSE_OK: u32 = 0;
@@ -33,29 +29,17 @@ const SOURCE_MONITOR: u32 = 1;
 /// `Hidden` and `Embedded` cursor modes: whichever Android draws is what the app gets.
 const CURSOR_MODES: u32 = 1 | 2;
 
-/// The screen node's PipeWire id, when it is up.
-pub type Find = Arc<dyn Fn() -> Option<u32> + Send + Sync>;
-
-/// Looks the node up with `pw-dump`.
-#[must_use]
-pub fn find_node() -> Option<u32> {
-    crate::audio::node_id(&crate::audio::dump().ok()?, NODE)
-}
-
-pub struct Portal {
-    pub send: SendLine,
-    pub find: Find,
-    pub wait: Duration,
+pub(crate) struct Portal {
+    host: Arc<dyn Host>,
+    wait: Duration,
     /// Sessions that were started and not yet closed.
-    pub sharing: Arc<Mutex<HashSet<String>>>,
+    sharing: Arc<Mutex<HashSet<String>>>,
 }
 
 impl Portal {
-    #[must_use]
-    pub fn new(send: SendLine) -> Portal {
+    pub(crate) fn new(host: Arc<dyn Host>) -> Portal {
         Portal {
-            send,
-            find: Arc::new(find_node),
+            host,
             wait: WAIT,
             sharing: Arc::new(Mutex::new(HashSet::new())),
         }
@@ -63,14 +47,14 @@ impl Portal {
 }
 
 /// Stops sharing for `session`; tells the host when it was the last one.
-fn stop(send: &SendLine, sharing: &Mutex<HashSet<String>>, session: &str) {
+fn stop(host: &dyn Host, sharing: &Mutex<HashSet<String>>, session: &str) {
     let last = {
         let mut s = sharing.lock().unwrap_or_else(|e| e.into_inner());
         s.remove(session) && s.is_empty()
     };
     if last {
-        if let Err(e) = send(&GuestMsg::ScreenShare { on: false }) {
-            eprintln!("host-link: screen share: {e}");
+        if let Err(e) = host.request(Request::ShareScreen { on: false }) {
+            eprintln!("portal: screen share: {e}");
         }
     }
 }
@@ -78,14 +62,14 @@ fn stop(send: &SendLine, sharing: &Mutex<HashSet<String>>, session: &str) {
 /// The portal's session object: closing it ends the share.
 struct Session {
     path: String,
-    send: SendLine,
+    host: Arc<dyn Host>,
     sharing: Arc<Mutex<HashSet<String>>>,
 }
 
 #[zbus::interface(name = "org.freedesktop.impl.portal.Session")]
 impl Session {
     async fn close(&self, #[zbus(object_server)] server: &zbus::ObjectServer) {
-        stop(&self.send, &self.sharing, &self.path);
+        stop(&*self.host, &self.sharing, &self.path);
         let _ = server.remove::<Session, _>(self.path.as_str()).await;
     }
 
@@ -109,7 +93,7 @@ impl Portal {
     ) -> Reply {
         let session = Session {
             path: session_handle.to_string(),
-            send: self.send.clone(),
+            host: self.host.clone(),
             sharing: self.sharing.clone(),
         };
         match server.at(session_handle.as_str(), session).await {
@@ -145,15 +129,15 @@ impl Portal {
             first
         };
         if first {
-            if let Err(e) = (self.send)(&GuestMsg::ScreenShare { on: true }) {
-                eprintln!("host-link: screen share: {e}");
-                stop(&self.send, &self.sharing, &session);
+            if let Err(e) = self.host.request(Request::ShareScreen { on: true }) {
+                eprintln!("portal: screen share: {e}");
+                stop(&*self.host, &self.sharing, &session);
                 return (RESPONSE_OTHER, HashMap::new());
             }
         }
         let deadline = Instant::now() + self.wait;
         let node = loop {
-            if let Some(id) = (self.find)() {
+            if let Some(id) = self.host.screen_node() {
                 break Some(id);
             }
             if Instant::now() >= deadline {
@@ -162,7 +146,7 @@ impl Portal {
             async_io::Timer::after(Duration::from_millis(500).min(self.wait)).await;
         };
         let Some(node) = node else {
-            stop(&self.send, &self.sharing, &session);
+            stop(&*self.host, &self.sharing, &session);
             return (RESPONSE_CANCELLED, HashMap::new());
         };
         let props: HashMap<&str, Value<'_>> =
@@ -206,30 +190,16 @@ mod tests {
                 .build()
                 .unwrap()
         };
-        let sent = Arc::new(Mutex::new(Vec::<bool>::new()));
-        let send: SendLine = {
-            let s = sent.clone();
-            Arc::new(move |m: &GuestMsg| {
-                if let GuestMsg::ScreenShare { on } = m {
-                    s.lock().unwrap().push(*on);
-                }
-                Ok(())
-            })
-        };
-        // The node comes up once the host was asked, unless the test says the person refused.
-        let refused = Arc::new(Mutex::new(false));
-        let find: Find = {
-            let (s, r) = (sent.clone(), refused.clone());
-            Arc::new(move || {
-                (s.lock().unwrap().last() == Some(&true) && !*r.lock().unwrap()).then_some(42)
-            })
+        let host = crate::fake::Fake::new();
+        *host.screen.lock().unwrap() = Some(42);
+        let asked = || -> Vec<bool> {
+            let on = |r| matches!(r, Request::ShareScreen { on: true });
+            host.requests().into_iter().map(on).collect()
         };
         let server = conn(addr.trim());
         let portal = Portal {
-            send,
-            find,
             wait: Duration::from_millis(300),
-            sharing: Arc::new(Mutex::new(HashSet::new())),
+            ..Portal::new(host.clone())
         };
         let path = "/org/freedesktop/portal/desktop";
         server.object_server().at(path, portal).unwrap();
@@ -261,16 +231,13 @@ mod tests {
         };
         assert_eq!(call("CreateSession", session).0, RESPONSE_OK);
         assert_eq!(call("SelectSources", session).0, RESPONSE_OK);
-        assert!(
-            sent.lock().unwrap().is_empty(),
-            "nothing is asked before Start"
-        );
+        assert!(asked().is_empty(), "nothing is asked before Start");
         let (response, results) = call("Start", session);
         assert_eq!(response, RESPONSE_OK);
         let streams: Vec<(u32, HashMap<String, OwnedValue>)> =
             results["streams"].try_clone().unwrap().try_into().unwrap();
         assert_eq!(streams[0].0, 42);
-        assert_eq!(*sent.lock().unwrap(), [true]);
+        assert_eq!(asked(), [true]);
 
         // Closing the session ends the share.
         app.call_method(
@@ -281,13 +248,13 @@ mod tests {
             &(),
         )
         .unwrap();
-        assert_eq!(*sent.lock().unwrap(), [true, false]);
+        assert_eq!(asked(), [true, false]);
 
         // The person says no: no node, a cancelled request, and the host is told to stop.
-        *refused.lock().unwrap() = true;
+        *host.screen.lock().unwrap() = None;
         let second = "/org/freedesktop/portal/desktop/session/app/s2";
         assert_eq!(call("CreateSession", second).0, RESPONSE_OK);
         assert_eq!(call("Start", second).0, RESPONSE_CANCELLED);
-        assert_eq!(*sent.lock().unwrap(), [true, false, true, false]);
+        assert_eq!(asked(), [true, false, true, false]);
     }
 }

@@ -20,13 +20,10 @@ pub fn git_rev() -> Option<&'static str> {
     Some(env!("DROIDC_GIT_REV")).filter(|r| !r.is_empty())
 }
 
-pub mod access;
 mod accessibility;
 pub mod adb;
-pub mod app_chooser;
 pub mod apps;
 pub mod artifact;
-pub mod asks;
 pub mod audio;
 pub mod audio_in;
 pub mod awake;
@@ -40,19 +37,16 @@ pub mod camera_in;
 pub mod cgroups;
 pub mod contacts;
 pub mod data_dirs;
-pub mod dbus_properties;
 pub mod deploy;
 pub mod direct;
 pub mod displays;
 pub mod dnd;
 pub mod doctor;
-pub mod documents;
 pub mod enter;
 pub mod error;
 pub mod etcmerge;
 pub mod events;
 pub mod feedback;
-pub mod file_chooser;
 mod fonts;
 pub mod fprint;
 pub mod fsutil;
@@ -81,13 +75,12 @@ pub mod ownership;
 mod phoc;
 pub mod platform;
 pub mod polkit;
+pub mod portal_host;
 pub mod portal_start;
 pub mod power_profiles;
-pub mod print;
 pub mod record;
 pub mod registry;
 pub mod sandboxes;
-pub mod screencast;
 pub mod seal;
 pub mod secret_dh;
 pub mod secrets;
@@ -110,4 +103,6 @@ pub mod upower;
 pub mod usb;
 pub mod usersvc;
 pub mod verify_glue;
-pub mod wallpaper;
+
+/// For the D-Bus stand-ins here too.
+pub(crate) use xdg_desktop_portal_droidc::dbus_properties;

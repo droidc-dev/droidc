@@ -1,0 +1,28 @@
+[package]
+name = "xdg-desktop-portal-droidc"
+description = "An xdg-desktop-portal backend for Linux apps on Android: the portals' questions and files go to the Android app beside them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+# A question waits in a portal's async method for the host's answer (already in the tree through zbus).
+async-channel = "2"
+# How long to wait for the shared screen (already in the tree through zbus).
+async-io = "2"
+rustix = { version = "1", features = ["fs", "process", "thread", "time"] }
+serde = { version = "1", features = ["derive"] }
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
+
+# As in droidc: bionic's libc wrappers, which Android's seccomp filter for apps allows.
+[target.'cfg(target_os = "android")'.dependencies]
+rustix = { version = "1", features = ["use-libc"] }
+
+[dev-dependencies]
+# For droidc's test_support, which this uses in place of a copy.
+libc = "0.2"
+serde_json = "1"
+tempfile = "=3.27.0"

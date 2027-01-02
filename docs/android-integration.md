@@ -93,6 +93,10 @@ GStreamer's PipeWire plugin in the image. Not yet run against a real guest.
 
 ## The host link
 
+The portals' half of it is a crate of its own, `crates/xdg-desktop-portal-droidc`: files below that have to do
+with a portal (`file_chooser.rs`, `documents.rs`, `screencast.rs`, `wallpaper.rs`, `print.rs`, `access.rs`,
+`app_chooser.rs`) are there, and `portal_host.rs` turns its requests into the lines described here.
+
 `droidc host-link` is the one channel for everything above that is neither sound (`audio-out`) nor
 media (`media`). The host starts it in the guest under `supervise`, next to the desktop, and talks
 JSON lines over its stdio, one object per line with a `kind`, instead of the abstract socket of layer A:

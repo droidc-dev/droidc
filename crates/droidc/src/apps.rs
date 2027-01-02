@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
+pub use xdg_desktop_portal_droidc::xdg::{parse_groups, split_list};
 
 /// Where an entry came from, which is also how Selkie groups them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -312,89 +313,6 @@ pub(crate) fn desktop_files(
             out.push((format!("{prefix}{name}"), p));
         }
     }
-}
-
-/// The groups of a desktop entry file: `[Desktop Entry]`, `[Desktop Action x]`, ... Keys with a
-/// locale (`Name[fr]`) are skipped: the unlocalised value is what's shown.
-pub fn parse_groups(text: &str) -> BTreeMap<String, BTreeMap<String, String>> {
-    let mut groups = BTreeMap::new();
-    let mut current: Option<String> = None;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            let name = line[1..line.len() - 1].to_string();
-            groups.entry(name.clone()).or_insert_with(BTreeMap::new);
-            current = Some(name);
-            continue;
-        }
-        let (Some(group), Some((k, v))) = (&current, line.split_once('=')) else {
-            continue;
-        };
-        let k = k.trim();
-        if k.contains('[') {
-            continue;
-        }
-        groups
-            .get_mut(group)
-            .expect("group was inserted")
-            .entry(k.to_string())
-            .or_insert_with(|| unescape(v.trim()));
-    }
-    groups
-}
-
-/// The spec's escapes for string values: `\s`, `\n`, `\t`, `\r`, `\\`.
-fn unescape(v: &str) -> String {
-    let mut out = String::with_capacity(v.len());
-    let mut chars = v.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('s') => out.push(' '),
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some('r') => out.push('\r'),
-            Some('\\') => out.push('\\'),
-            // Leave others (`\;` in lists, quoting inside Exec) for later stages.
-            Some(o) => {
-                out.push('\\');
-                out.push(o);
-            }
-            None => out.push('\\'),
-        }
-    }
-    out
-}
-
-/// A `;`-separated list (a `\;` stays in the item).
-pub(crate) fn split_list(v: Option<&String>) -> Vec<String> {
-    let Some(v) = v else { return Vec::new() };
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut chars = v.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' && chars.peek() == Some(&';') {
-            cur.push(';');
-            chars.next();
-        } else if c == ';' {
-            if !cur.trim().is_empty() {
-                out.push(cur.trim().to_string());
-            }
-            cur.clear();
-        } else {
-            cur.push(c);
-        }
-    }
-    if !cur.trim().is_empty() {
-        out.push(cur.trim().to_string());
-    }
-    out
 }
 
 pub(crate) fn truthy(v: Option<&String>) -> bool {

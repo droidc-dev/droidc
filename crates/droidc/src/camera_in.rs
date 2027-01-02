@@ -26,6 +26,10 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{sync_channel, RecvTimeoutError};
 use std::time::Duration;
 
+/// `node.name` of the Android screen's video source (`droidc camera-in --screen`), which the ScreenCast
+/// portal hands to apps (see [`crate::portal_host`]).
+pub const SCREEN_NODE: &str = "selkie-screen";
+
 #[derive(Debug, Clone)]
 pub struct Opts {
     /// `node.name` of the camera.

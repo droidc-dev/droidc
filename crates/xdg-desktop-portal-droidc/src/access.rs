@@ -15,15 +15,13 @@
 
 use crate::asks::{one_line, Asks};
 use crate::error::Result;
-use crate::host_link::{GuestMsg, SendLine};
+use crate::host::{self, Host};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
 pub const INTERFACE: &str = "org.freedesktop.impl.portal.Access";
-/// What a host that answers these says in [`crate::host_link::ANSWERS_ENV`].
-pub const KIND: &str = "access";
 const MAX_TITLE: usize = 200;
 const MAX_TEXT: usize = 500;
 const MAX_LABEL: usize = 40;
@@ -86,9 +84,15 @@ pub struct Answer {
     pub error: Option<String>,
 }
 
-pub struct Portal {
-    pub send: SendLine,
-    pub asks: Arc<Asks<Answer>>,
+pub(crate) struct Portal {
+    host: Arc<dyn Host>,
+    asks: Arc<Asks<Answer>>,
+}
+
+impl Portal {
+    pub(crate) fn new(host: Arc<dyn Host>, asks: Arc<Asks<Answer>>) -> Portal {
+        Portal { host, asks }
+    }
 }
 
 fn failed(why: impl std::fmt::Display) -> zbus::fdo::Error {
@@ -101,7 +105,7 @@ type Reply = (u32, HashMap<String, OwnedValue>);
 fn reply(answer: Result<Answer>) -> zbus::fdo::Result<Reply> {
     let a = answer.map_err(failed)?;
     if let Some(e) = a.error {
-        eprintln!("host-link: access: the host says: {e}");
+        eprintln!("portal: access: the host says: {e}");
         return Err(failed(e));
     }
     match a.allowed {
@@ -143,7 +147,7 @@ impl Portal {
             grant_label: label("grant_label"),
             deny_label: label("deny_label"),
         };
-        let send = || (self.send)(&GuestMsg::Access(request));
+        let send = || self.host.request(host::Request::Access(request));
         reply(self.asks.ask(server, &handle, &id, send).await)
     }
 }

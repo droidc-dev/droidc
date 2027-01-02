@@ -642,6 +642,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "webpki-roots",
+ "xdg-desktop-portal-droidc",
  "xkeysym",
  "zbus",
  "zstd",
@@ -2838,6 +2839,20 @@ checksum = "963d6fab92d5504b971dc8bd90ca743c2575e590bc8071ea5bc571598667ae08"
 dependencies = [
  "libc",
  "rustix",
+]
+
+[[package]]
+name = "xdg-desktop-portal-droidc"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "async-io",
+ "libc",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "zbus",
 ]
 
 [[package]]

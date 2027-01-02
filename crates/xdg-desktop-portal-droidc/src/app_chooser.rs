@@ -12,7 +12,7 @@
 
 use crate::asks::{one_line, Asks};
 use crate::error::Result;
-use crate::host_link::{GuestMsg, SendLine};
+use crate::host::{self, Host};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -20,8 +20,6 @@ use std::sync::Arc;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
 pub const INTERFACE: &str = "org.freedesktop.impl.portal.AppChooser";
-/// What a host that answers these says in [`crate::host_link::ANSWERS_ENV`].
-pub const KIND: &str = "choose-app";
 const MAX_TEXT: usize = 300;
 
 const RESPONSE_OK: u32 = 0;
@@ -65,11 +63,25 @@ pub struct Answer {
     pub error: Option<String>,
 }
 
-pub struct Portal {
-    pub send: SendLine,
-    pub asks: Arc<Asks<Answer>>,
+pub(crate) struct Portal {
+    host: Arc<dyn Host>,
+    asks: Arc<Asks<Answer>>,
     /// Where desktop files are, in the order they count.
-    pub data_dirs: Vec<PathBuf>,
+    data_dirs: Vec<PathBuf>,
+}
+
+impl Portal {
+    pub(crate) fn new(
+        host: Arc<dyn Host>,
+        asks: Arc<Asks<Answer>>,
+        data_dirs: Vec<PathBuf>,
+    ) -> Portal {
+        Portal {
+            host,
+            asks,
+            data_dirs,
+        }
+    }
 }
 
 /// What the app's desktop file says, if it has one.
@@ -83,7 +95,7 @@ fn desktop_file(data_dirs: &[PathBuf], id: &str) -> Option<String> {
 fn app(data_dirs: &[PathBuf], id: String) -> App {
     let name = desktop_file(data_dirs, &id)
         .and_then(|t| {
-            let groups = crate::apps::parse_groups(&t);
+            let groups = crate::xdg::parse_groups(&t);
             groups.get("Desktop Entry")?.get("Name").cloned()
         })
         .map(|n| one_line(&n, MAX_TEXT))
@@ -111,7 +123,7 @@ fn outcome(answer: Result<Answer>, apps: &[App], last: Option<String>) -> (u32, 
         Ok(a) if a.cancelled => (RESPONSE_CANCELLED, None),
         Ok(a) => {
             if let Some(e) = &a.error {
-                eprintln!("host-link: app chooser: the host says: {e}");
+                eprintln!("portal: app chooser: the host says: {e}");
             }
             match a.app.or(last.filter(|_| a.error.is_some())) {
                 Some(app) if offered(&app) => (RESPONSE_OK, Some(app)),
@@ -137,7 +149,7 @@ impl Portal {
         let last = text("last_choice").map(str::to_string);
         let apps = offered(&self.data_dirs, choices, last.as_deref());
         if apps.is_empty() {
-            eprintln!("host-link: app chooser: no app opens this");
+            eprintln!("portal: app chooser: no app opens this");
             return (RESPONSE_OTHER, HashMap::new());
         }
         let id = self.asks.id();
@@ -149,7 +161,7 @@ impl Portal {
             opens: line("filename").or_else(|| line("uri")),
             content_type: line("content_type"),
         };
-        let send = || (self.send)(&GuestMsg::ChooseApp(request));
+        let send = || self.host.request(host::Request::ChooseApp(request));
         let answer = self.asks.ask(server, &handle, &id, send).await;
         let (response, app) = outcome(answer, &apps, last);
         let results = [

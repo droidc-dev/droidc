@@ -212,7 +212,7 @@ nowhere. host-link becomes the server there:
   `NotificationClosed` with the real reason. **This solves #65 for console sessions.** Desktop sessions
   use the portal route below.
 - **Desktop sessions (decided: the portal route).** droidc already serves a portal backend for the file
-  chooser (`file_chooser.rs`: bus name `org.freedesktop.impl.portal.desktop.droidc`, a `droidc.portal`
+  chooser (`crates/xdg-desktop-portal-droidc`: bus name `org.freedesktop.impl.portal.desktop.droidc`, a `droidc.portal`
   file in `$XDG_DATA_HOME/xdg-desktop-portal/portals`, and an
   `org.freedesktop.impl.portal.FileChooser=droidc;gnome;kde;gtk;` line under `[preferred]` in the user's
   `portals.conf`, unless the user already chose one). The notification backend is the same thing for one

@@ -14,7 +14,7 @@
 //! but Android refuses them. `$XDG_RUNTIME_DIR/doc` is made a symlink to the store, so the paths the
 //! portal hands out are the ones the sandbox sees.
 //!
-//! Only files Android's picker delivered (in [`crate::file_chooser::files_dir`]) are registered; anything
+//! Only files Android's picker delivered (in the files directory) are registered; anything
 //! else is refused, because moving a user's own file into the store would move it out from under them.
 //! Permissions aren't enforced: an app sees every document registered for it, read and write.
 //!
@@ -34,7 +34,7 @@ pub const BUS_NAME: &str = "org.freedesktop.portal.Documents";
 pub const OBJECT_PATH: &str = "/org/freedesktop/portal/documents";
 /// `on` serves the store even where FUSE works, `off` never does; unset, it serves where FUSE can't.
 pub const MODE_ENV: &str = "DROIDC_DOCUMENTS";
-/// The store's directory under [`crate::file_chooser::files_dir`].
+/// The store's directory in the files directory.
 pub const STORE_DIR: &str = "doc";
 
 /// `AddFull` flags (the portal's `DocumentAddFullFlags`).
@@ -292,7 +292,7 @@ impl Store {
         std::fs::rename(path, &new).map_err(ctx)?;
         let parent = path.parent().unwrap_or(&self.files);
         if let Err(e) = std::os::unix::fs::symlink(relative(parent, &new), path) {
-            eprintln!("host-link: warn: documents: {}: {e}", path.display());
+            eprintln!("portal: warn: documents: {}: {e}", path.display());
         }
         (self.on_move)(path, &new);
         if let Ok(mut o) = self.origins.lock() {
@@ -377,7 +377,7 @@ fn installed_apps() -> Vec<String> {
     match std::env::var_os("FLATPAK_USER_DIR") {
         Some(d) => dirs.push(d.into()),
         None => {
-            if let Some((data, _)) = crate::open::xdg_dirs() {
+            if let Some((data, _)) = crate::xdg::home_dirs() {
                 dirs.push(data.join("flatpak"));
             }
         }
@@ -399,7 +399,7 @@ fn fd_path(fd: &OwnedFd) -> Result<PathBuf> {
 }
 
 fn fail(e: Error) -> zbus::fdo::Error {
-    eprintln!("host-link: warn: documents: {e}");
+    eprintln!("portal: warn: documents: {e}");
     zbus::fdo::Error::Failed(e.to_string())
 }
 
@@ -592,12 +592,8 @@ pub fn serve(store: Arc<Store>) -> Result<(zbus::blocking::Connection, bool)> {
 /// mount point (the same `$XDG_RUNTIME_DIR/doc` host-link's store answers), and documents already
 /// registered. Picks only come through host-link, which takes the name over when it starts; the keeper
 /// waits in line and answers again if host-link goes.
-pub fn serve_early(runtime: &Path) -> Result<(zbus::blocking::Connection, bool)> {
-    let store = Store::new(
-        &crate::file_chooser::files_dir(),
-        Some(runtime),
-        Box::new(|_, _| {}),
-    )?;
+pub fn serve_early(files: &Path, runtime: &Path) -> Result<(zbus::blocking::Connection, bool)> {
+    let store = Store::new(files, Some(runtime), Box::new(|_, _| {}))?;
     serve_with(store, false)
 }
 

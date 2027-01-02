@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/droidc", "crates/droidc-launch", "crates/elfpatch", "crates/guesthook", "crates/droidc-verify", "crates/cgshim", "crates/ifshim", "crates/usbshim", "crates/procshim", "crates/bufshim", "crates/xrshim"]
+members = ["crates/droidc", "crates/droidc-launch", "crates/elfpatch", "crates/guesthook", "crates/droidc-verify", "crates/cgshim", "crates/ifshim", "crates/usbshim", "crates/procshim", "crates/bufshim", "crates/xrshim", "crates/xdg-desktop-portal-droidc"]
 
 [workspace.package]
 version = "0.1.0"
