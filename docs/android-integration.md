@@ -95,7 +95,7 @@ GStreamer's PipeWire plugin in the image. Not yet run against a real guest.
 
 The portals' half of it is a crate of its own, `crates/xdg-desktop-portal-droidc`: files below that have to do
 with a portal (`file_chooser.rs`, `documents.rs`, `screencast.rs`, `wallpaper.rs`, `print.rs`, `access.rs`,
-`app_chooser.rs`) are there, and `portal_host.rs` turns its requests into the lines described here.
+`app_chooser.rs`, `settings.rs`, `inhibit.rs`, `notification.rs`) are there, and `portal_host.rs` turns its requests into the lines described here.
 
 `droidc host-link` is the one channel for everything above that is neither sound (`audio-out`) nor
 media (`media`). The host starts it in the guest under `supervise`, next to the desktop, and talks
@@ -145,7 +145,12 @@ the host already owns the process, so there is no peer to check and nothing to l
   An app that asks the Inhibit portal not to go idle holds `keep-awake` on until it lets go or is gone
   (`inhibit.rs`), together with gnome-session's inhibitors below; one that watches the session hears of
   `lock-state`. Holding off a suspend or a logout is accepted and does nothing.
-  These, the questions and ScreenCast get a `portals.conf` preference only while no other backend in the image has
+  An app's notification through the portal comes to droidc itself (`notification.rs`), as
+  `org.freedesktop.impl.portal.Notification`, in every session. It is a `notify` line, and droidc gives it to the
+  guest's own `org.freedesktop.Notifications` server too. A button pressed on either side reaches the app, with
+  a typed reply from Android, and a dismissal on one side takes it off the other. One that only ran out of time
+  in the guest stays on Android.
+  Settings, Inhibit, the questions and ScreenCast get a `portals.conf` preference only while no other backend in the image has
   the interface: without one the frontend would not use droidc's (it looks at `UseIn`, and a desktop's
   name is not set for an app on its own). Once a desktop's backend is installed, the line goes.
   The calendar needs no stand-in: while `/run/android/calendar/upcoming` holds a calendar,
@@ -220,7 +225,7 @@ the host already owns the process, so there is no peer to check and nothing to l
     libnotify body with `<` or `&` in it).
   - `number` and `job` (`{ "source": "app" | "unit" | "bootc", "user_initiated": bool }`) are reserved: no
     guest source sets them yet (LauncherEntry and marked units are separate work).
-  Keys are `fdo:<id>`, `gtk:<app id>/<id>`, and `tag:<app>/<tag>` when the sender sets
+  Keys are `fdo:<id>`, `gtk:<app id>/<id>`, `portal:<app id>/<id>`, and `tag:<app>/<tag>` when the sender sets
   `x-dunst-stack-tag` or `x-canonical-private-synchronous` (`<app>` is the desktop entry, else the app
   name), so a sender that never keeps the id still updates one notification. The key stays with the newest
   id, so an older id closing leaves the live notification alone.

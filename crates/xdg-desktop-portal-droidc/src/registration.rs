@@ -412,7 +412,7 @@ mod tests {
 
     /// For a host that answers no questions, beside a desktop's backend that has everything.
     fn reg() -> Registration {
-        let mut reg = Registration::new(&Feature::ALL[..6], &[]);
+        let mut reg = Registration::new(&Feature::ALL[..7], &[]);
         reg.fallbacks.clear();
         reg
     }
@@ -428,7 +428,8 @@ mod tests {
             t,
             "[preferred]\norg.freedesktop.impl.portal.FileChooser=droidc;gnome;kde;gtk;\n\
              org.freedesktop.impl.portal.Wallpaper=droidc;gnome;kde;gtk;\n\
-             org.freedesktop.impl.portal.Print=droidc;gnome;kde;gtk;\n"
+             org.freedesktop.impl.portal.Print=droidc;gnome;kde;gtk;\n\
+             org.freedesktop.impl.portal.Notification=droidc;gnome;kde;gtk;\n"
         );
         assert!(add_preference(&t).is_none());
 
@@ -457,7 +458,7 @@ mod tests {
         let fallbacks =
             |q: &[Feature], dirs: &[PathBuf]| Registration::new(q, dirs).fallbacks.to_vec();
         // The host doesn't know the questions: they aren't served at all.
-        let old = Registration::new(&Feature::ALL[..6], &dirs);
+        let old = Registration::new(&Feature::ALL[..7], &dirs);
         assert_eq!(
             old.fallbacks,
             [Feature::ScreenCast, Feature::Settings, Feature::Inhibit]
@@ -593,7 +594,8 @@ mod tests {
             conf,
             "[preferred]\ndefault=gnome;gtk;\norg.freedesktop.impl.portal.FileChooser=droidc;\n\
              org.freedesktop.impl.portal.Wallpaper=droidc;\n\
-             org.freedesktop.impl.portal.Print=droidc;\n"
+             org.freedesktop.impl.portal.Print=droidc;\n\
+             org.freedesktop.impl.portal.Notification=droidc;\n"
         );
         for dropin in LEGACY_DROPINS {
             assert_eq!(
@@ -618,7 +620,8 @@ mod tests {
             std::fs::read_to_string(dir.join("portals.conf")).unwrap(),
             "[preferred]\norg.freedesktop.impl.portal.FileChooser=droidc;\n\
              org.freedesktop.impl.portal.Wallpaper=droidc;\n\
-             org.freedesktop.impl.portal.Print=droidc;\n"
+             org.freedesktop.impl.portal.Print=droidc;\n\
+             org.freedesktop.impl.portal.Notification=droidc;\n"
         );
         assert_eq!(
             std::fs::read_to_string(user.join("portals.conf")).unwrap(),
@@ -635,7 +638,8 @@ mod tests {
             std::fs::read_to_string(dir.join("portals.conf")).unwrap(),
             "[preferred]\norg.freedesktop.impl.portal.FileChooser=gtk;\n\
              org.freedesktop.impl.portal.Wallpaper=droidc;\n\
-             org.freedesktop.impl.portal.Print=droidc;\n"
+             org.freedesktop.impl.portal.Print=droidc;\n\
+             org.freedesktop.impl.portal.Notification=droidc;\n"
         );
         assert!(std::fs::symlink_metadata(dir.join("gnome.portal")).is_err());
 

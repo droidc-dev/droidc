@@ -794,15 +794,32 @@ impl Link {
                 }
             }
             Ok(HostMsg::NotificationAction { key, action, text }) => {
-                let r = self
-                    .mirror()
-                    .and_then(|m| m.activate(&key, action.as_deref(), text.as_deref()));
+                let r = match (crate::notifications::portal_of(&key), &self.portals) {
+                    (Some((app_id, id)), Some(portals)) => {
+                        let button = action.as_deref().map(str::parse).transpose();
+                        let done = button.is_ok_and(|b| {
+                            portals.notification_action(app_id, id, b, text.as_deref())
+                        });
+                        done.then_some(())
+                            .ok_or_else(|| format!("{key}: no such notification"))
+                    }
+                    _ => self
+                        .mirror()
+                        .and_then(|m| m.activate(&key, action.as_deref(), text.as_deref())),
+                };
                 if let Err(e) = r {
                     eprintln!("host-link: warn: notification action: {e}");
                 }
             }
             Ok(HostMsg::NotificationClosed { key, reason }) => {
-                if let Err(e) = self
+                if let (Some((app_id, id)), Some(portals)) =
+                    (crate::notifications::portal_of(&key), &self.portals)
+                {
+                    // Android's timeout is not the guest's, and we know what the app withdrew.
+                    if !matches!(reason.as_deref(), Some("expired" | "app")) {
+                        portals.notification_dismissed(app_id, id);
+                    }
+                } else if let Err(e) = self
                     .mirror()
                     .and_then(|m| m.dismiss(&key, reason.as_deref()))
                 {
@@ -1329,7 +1346,8 @@ pub fn run() -> Result<i32> {
         send(&GuestMsg::SecretsOpen)?;
     }
     // Notifications: a bus monitor whose lines share stdout with ours, after `ready`.
-    link.notifications = Some(crate::notifications::start(out.clone()));
+    let portal = link.portals.as_ref().and_then(|p| p.unique_name());
+    link.notifications = Some(crate::notifications::start(out.clone(), portal));
     // A container without a shell has no notification server for the monitor to read: be one.
     crate::notify_fallback::start();
     // Keep-awake: follows gnome-session's idle inhibitors, on the same connection. After `ready`, so

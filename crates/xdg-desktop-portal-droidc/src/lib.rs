@@ -24,6 +24,7 @@ pub mod error;
 pub mod file_chooser;
 mod host;
 pub mod inhibit;
+pub mod notification;
 pub mod print;
 pub mod registration;
 pub mod screencast;

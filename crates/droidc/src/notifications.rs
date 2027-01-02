@@ -18,6 +18,10 @@
 //!   desktop.
 //! - **A dismissal** (`notification-closed`) withdraws the notification from the shell too.
 //!
+//! An app that asks the notification portal is droidc's own to answer
+//! ([`xdg_desktop_portal_droidc::notification`]): it comes as [`from_portal`] instead, and what droidc
+//! passes on to the shell for it is left out here. Its buttons all work.
+//!
 //! What a `notify` line carries beyond the text (all optional, so older hosts skip them):
 //!
 //! - **progress** (`value` hint), **ongoing** (`resident`), **timeout_ms** (`expire_timeout`),
@@ -66,7 +70,8 @@ const PENDING_MAX: usize = 64;
 /// A notification as the host shows it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Notification {
-    /// Stable across updates of the same notification: `fdo:<id>`, `gtk:<app id>/<id>`, or
+    /// Stable across updates of the same notification: `fdo:<id>`, `gtk:<app id>/<id>`,
+    /// `portal:<app id>/<id>`, or
     /// `tag:<app>/<stack tag>` when the sender set one.
     pub key: String,
     /// Which side produced it.
@@ -508,6 +513,23 @@ fn from_gtk(app_id: &str, id: &str, n: &HashMap<String, OwnedValue>) -> (Notific
     (note, src)
 }
 
+/// A notification an app gave the portal.
+pub fn from_portal(n: &xdg_desktop_portal_droidc::notification::Notification) -> Notification {
+    let (mut note, _) = from_gtk(&n.app_id, &n.id, &n.content);
+    note.key = portal_key(&n.app_id, &n.id);
+    note
+}
+
+/// The key of a notification an app gave the portal.
+pub fn portal_key(app_id: &str, id: &str) -> String {
+    format!("portal:{app_id}/{id}")
+}
+
+/// The app and ID in such a key, `None` for the others.
+pub fn portal_of(key: &str) -> Option<(&str, &str)> {
+    key.strip_prefix("portal:")?.split_once('/')
+}
+
 /// The object path GApplication exports for an app ID: `org.gnome.Foo-Bar` is
 /// `/org/gnome/Foo_Bar`.
 pub fn app_path(app_id: &str) -> String {
@@ -534,6 +556,8 @@ struct Tracker {
     /// When each key with progress was first seen, Unix ms.
     started: HashMap<String, u64>,
     now_ms: fn() -> u64,
+    /// The bus name of droidc's portal backend, which tells the host itself.
+    portal: Option<String>,
 }
 
 fn unix_ms() -> u64 {
@@ -544,18 +568,19 @@ fn unix_ms() -> u64 {
 
 impl Default for Tracker {
     fn default() -> Self {
-        Tracker::new()
+        Tracker::new(None)
     }
 }
 
 impl Tracker {
-    fn new() -> Self {
+    fn new(portal: Option<String>) -> Self {
         Tracker {
             pending: VecDeque::new(),
             shown: HashMap::new(),
             ids: HashMap::new(),
             started: HashMap::new(),
             now_ms: unix_ms,
+            portal,
         }
     }
 
@@ -566,6 +591,9 @@ impl Tracker {
                 let iface = h.interface()?.to_string();
                 let member = h.member()?.to_string();
                 let sender = h.sender().map(|s| s.to_string()).unwrap_or_default();
+                if self.portal.as_deref() == Some(&sender) {
+                    return None;
+                }
                 match (iface.as_str(), member.as_str()) {
                     (FDO, "Notify") => {
                         let call: FdoNotify = msg.body().deserialize().ok()?;
@@ -667,9 +695,9 @@ pub struct Mirror {
 }
 
 impl Mirror {
-    fn new() -> Self {
+    fn new(portal: Option<String>) -> Self {
         Mirror {
-            tracker: Mutex::new(Tracker::new()),
+            tracker: Mutex::new(Tracker::new(portal)),
             conn: OnceLock::new(),
         }
     }
@@ -852,9 +880,10 @@ fn watch(mirror: &Mirror, out: &Arc<Mutex<dyn Write + Send>>) -> Result<(), Stri
     Err("the session bus went away".into())
 }
 
-/// Starts mirroring in the background. Lines go to `out`, which the link shares.
-pub fn start(out: Arc<Mutex<dyn Write + Send>>) -> Arc<Mirror> {
-    let mirror = Arc::new(Mirror::new());
+/// Starts mirroring in the background. Lines go to `out`, which the link shares. `portal` is the bus name
+/// of droidc's portal backend, whose notifications the host has already.
+pub fn start(out: Arc<Mutex<dyn Write + Send>>, portal: Option<String>) -> Arc<Mirror> {
+    let mirror = Arc::new(Mirror::new(portal));
     let m = mirror.clone();
     std::thread::spawn(move || {
         if let Err(e) = watch(&m, &out) {
@@ -922,6 +951,38 @@ mod tests {
             serde_json::to_value(&n).unwrap(),
             serde_json::json!({"key":"fdo:1","origin":"desktop","title":"T","icon":{"path":"/tmp/a.png"},"priority":"normal","image":{"path":"/tmp/a.png"}})
         );
+    }
+
+    #[test]
+    fn a_portal_notification_has_a_key_of_its_own() {
+        let n = xdg_desktop_portal_droidc::notification::Notification {
+            app_id: "org.example.App".into(),
+            id: "chat/1".into(),
+            content: HashMap::from([("title".to_string(), ov("Ada"))]),
+        };
+        let note = from_portal(&n);
+        assert_eq!(note.title, "Ada");
+        assert_eq!(note.app_id.as_deref(), Some("org.example.App"));
+        assert_eq!(portal_of(&note.key), Some(("org.example.App", "chat/1")));
+        assert_eq!(portal_of(&portal_key("", "1")), Some(("", "1")));
+        assert_eq!(portal_of("gtk:org.example.App/1"), None);
+    }
+
+    #[test]
+    fn what_the_portal_passes_on_is_not_mirrored_again() {
+        let call = |sender: &'static str| {
+            zbus::Message::method_call(GTK_PATH, "AddNotification")
+                .unwrap()
+                .sender(sender)
+                .unwrap()
+                .interface(GTK)
+                .unwrap()
+                .build(&("a.b", "1", HashMap::from([("title", Value::from("T"))])))
+                .unwrap()
+        };
+        let mut t = Tracker::new(Some(":1.7".into()));
+        assert!(t.on_message(&call(":1.7")).is_none());
+        assert!(t.on_message(&call(":1.8")).is_some());
     }
 
     #[test]
@@ -1171,7 +1232,7 @@ mod tests {
     }
 
     fn tracker() -> Tracker {
-        let mut t = Tracker::new();
+        let mut t = Tracker::new(None);
         t.now_ms = fixed_clock;
         t
     }

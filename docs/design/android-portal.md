@@ -94,7 +94,7 @@ inferred), and wants checking when each is built.
 | Camera | Camera2 | `camera_in.rs`, `GuestCamera.kt` | `Access`; front and back as two cameras (#93) |
 | Location | `LocationManager` | `geoclue.rs`, as GeoClue (#79) | `Access` |
 | Settings | Night mode, accent, contrast | GSettings writes that a desktop's backend reads back, and `settings.rs` for an image without one | |
-| Notification | `NotificationManager` | A bus monitor, `notifications.rs` | The backend, so that buttons work (#217) |
+| Notification | `NotificationManager` | `notification.rs`; a bus monitor, `notifications.rs`, for apps that ask no portal | |
 | Inhibit | Keep the screen on | `awake.rs`, for GNOME's session manager, and `inhibit.rs` | |
 | Secret | Keystore | `secrets.rs`, as the Secret Service | The backend: one secret per app, kept the same way |
 

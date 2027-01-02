@@ -272,7 +272,7 @@ alone() {
 
   out=$(in_guest "$g" gdbus call --session --timeout "$LIMIT" --dest org.freedesktop.portal.Desktop \
     --object-path /org/freedesktop/portal/desktop --method org.freedesktop.DBus.Introspectable.Introspect 2>&1) || true
-  for want in Camera FileChooser Inhibit Location OpenURI Print ScreenCast Settings Wallpaper; do
+  for want in Camera FileChooser Inhibit Location Notification OpenURI Print ScreenCast Settings Wallpaper; do
     if grep -q "interface name=\"org.freedesktop.portal.$want\"" <<<"$out"; then
       echo "ok: with no desktop's backend, there is a $want portal"
     else
@@ -306,6 +306,18 @@ alone() {
     echo "ok: the screen stays on for an app, and not longer"
   else
     fail "the screen stays on without the app: $(in_guest "$g" cat /tmp/ask.out /tmp/host-link.out)"
+  fi
+
+  # A button of a notification pressed on the host reaches the app, with what was typed.
+  ask "$g" notify
+  note=$(asked "$g" notify 1 | jq -c '[.title, .actions[0].reply, .key]') || true
+  [[ $note == '["Ada",true,"portal:'* ]] || fail "the host got no notification from an app: $note"
+  jq -nc --argjson n "$note" '{kind: "notification-action", key: $n[2], action: "0", text: "hi"}' |
+    in_guest "$g" tee /tmp/host-link.in >/dev/null
+  if response "$g" "answer hi"; then
+    echo "ok: a reply typed on the host reaches the app"
+  else
+    fail "a reply typed on the host did not reach the app: $(in_guest "$g" cat /tmp/ask.out /tmp/host-link.out)"
   fi
 
   # A question nobody answered is asked again, and a yes isn't.
