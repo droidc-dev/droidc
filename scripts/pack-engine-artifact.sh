@@ -18,7 +18,9 @@ version=${DROIDC_ARTIFACT_VERSION:-$(sed -n '/^\[workspace.package\]/,/^\[/{s/^v
 revision=${DROIDC_ARTIFACT_REVISION:-$(git -C "$root" rev-parse HEAD)}
 source=${DROIDC_ARTIFACT_SOURCE:-https://github.com/droidc-dev/droidc}
 created=${DROIDC_ARTIFACT_CREATED:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}
-licenses=${DROIDC_ARTIFACT_LICENSES:-MIT}
+# droidc's own, and what is in the portal bundle, which has the texts and says where the sources are.
+portal_licenses="LGPL-2.1-or-later AND BSD-3-Clause AND Zlib AND GPL-3.0-or-later WITH GCC-exception-3.1"
+licenses=${DROIDC_ARTIFACT_LICENSES:-MIT AND $portal_licenses}
 
 for arch in aarch64 x86_64 armv7; do
   for file in "droidc-$arch-linux-android" "droidc-$arch-linux-musl" \
@@ -29,9 +31,10 @@ for arch in aarch64 x86_64 armv7; do
     fi
   done
 done
-# The direct launcher and its hook: 64-bit only (docs/design/direct-launcher.md).
+# The direct launcher and its hook (docs/design/direct-launcher.md), and the portal for images without one
+# (bundles/portal): 64-bit only.
 for arch in aarch64 x86_64; do
-  for file in "droidc-launch-$arch" "guesthook-$arch.so"; do
+  for file in "droidc-launch-$arch" "guesthook-$arch.so" "portal-$arch.tar.zst"; do
     if [ ! -f "$dist/$file" ]; then
       echo "Missing engine file: $dist/$file" >&2
       exit 1
@@ -85,8 +88,12 @@ for arch in aarch64 x86_64 armv7; do
     blob_descriptor "$dist/$shim-$arch.so" application/octet-stream "lib$shim.so" >> "$tmp/layers.jsonl"
   done
   if [ "$arch" != armv7 ]; then
-    blob_descriptor "$dist/droidc-launch-$arch" application/octet-stream libdroidc-launch.so >> "$tmp/layers.jsonl"
-    blob_descriptor "$dist/guesthook-$arch.so" application/octet-stream libguesthook.so >> "$tmp/layers.jsonl"
+    {
+      blob_descriptor "$dist/droidc-launch-$arch" application/octet-stream libdroidc-launch.so
+      blob_descriptor "$dist/guesthook-$arch.so" application/octet-stream libguesthook.so
+      # No library, but an APK takes only files named like one.
+      blob_descriptor "$dist/portal-$arch.tar.zst" application/octet-stream libportal.so
+    } >> "$tmp/layers.jsonl"
   fi
   jq -n --slurpfile config "$tmp/config.json" --slurpfile layers "$tmp/layers.jsonl" \
     --slurpfile annotations "$tmp/annotations.json" \

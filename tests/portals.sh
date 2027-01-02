@@ -4,22 +4,24 @@
 # xdg-desktop-portal for several portals as it starts, and waits 25 s for each that gets no answer. An
 # app on its own, with no desktop session, also gets the Settings and FileChooser portals and follows the
 # dark style. An image with no desktop's backend, as one made for a single app may be, has every portal
-# whose question the host asks (#407).
+# whose question the host asks (#407). So has one without a portal of its own, from droidc's bundle (#411).
 #
 # All of it runs with the portal's unit as Ubuntu ships it and as upstream does (Fedora too), which
 # refuses to start without a session. The two run at once.
 #
-# Usage: tests/portals.sh DROIDC SHIM_DIR
+# Usage: tests/portals.sh DROIDC SHIM_DIR BUNDLE
 #   DROIDC    a droidc binary the guest can run (the static musl build)
 #   SHIM_DIR  has cgshim*.so, which `systemd --user` needs there
+#   BUNDLE    what scripts/build-portal-bundle.sh made
 #
 # Needs docker. The guest is a container without FUSE and with a plain directory for /sys/fs/cgroup,
 # which is how a guest sees both on Android.
 set -euo pipefail
 
-[[ $# -eq 2 ]] || { sed -n '10,13p' "$0"; exit 2; }
+[[ $# -eq 3 ]] || { sed -n '10,14p' "$0"; exit 2; }
 D=$(readlink -f "$1")
 SHIM=$(readlink -f "$(find "$2" -maxdepth 1 -name '*cgshim*.so' | head -n1)")
+BUNDLE=$(readlink -f "$3")
 HERE=$(cd "$(dirname "$0")" && pwd)
 IMAGE=droidc-portals-test
 WORK=$(mktemp -d)
@@ -35,6 +37,7 @@ cleanup() {
     docker rm -f "droidc-portals-$unit-late" "droidc-portals-$unit-app" \
       "droidc-portals-$unit-alone" >/dev/null 2>&1 || true
   done
+  docker rm -f droidc-portals-bare >/dev/null 2>&1 || true
   # The guest's own user made these.
   docker run --rm -v "$WORK:/w" "$IMAGE" find /w -mindepth 1 -delete >/dev/null 2>&1 || true
   rm -rf "$WORK"
@@ -47,19 +50,20 @@ fail() {
 }
 
 # guest NAME: a guest, once its keeper is ready. One called upstream-* has the upstream portal's unit, and
-# *-alone has no backend of the portal's.
+# *-alone has no backend of the portal's. In bare there is no portal at all, only droidc's bundle.
 guest() {
-  local name=droidc-portals-$1 unit=()
+  local name=droidc-portals-$1 unit=() image=$IMAGE
   docker rm -f "$name" >/dev/null 2>&1 || true
   [[ $1 != upstream-* ]] ||
     unit=(-v "$HERE/portals/upstream-unit.conf:/usr/lib/systemd/user/xdg-desktop-portal.service.d/upstream.conf:ro")
   [[ $1 != *-alone ]] || unit+=(--tmpfs /usr/share/xdg-desktop-portal)
+  [[ $1 != bare ]] || { image=$IMAGE-bare; unit+=(-v "$BUNDLE:/usr/lib/droidc/portal.tar.zst:ro"); }
   mkdir -p "$WORK/$1/cgroup" "$WORK/$1/root"
   chmod -R 0777 "$WORK/$1"
   docker run -d --name "$name" --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
     --tmpfs /run:mode=1777,exec --tmpfs /tmp:mode=1777,exec \
     -v "$WORK/$1/cgroup:/sys/fs/cgroup" -v "$WORK/$1/root:/droot" \
-    -v "$D:/usr/bin/droidc:ro" -v "$SHIM:/usr/lib/droidc/cgshim.so:ro" "${unit[@]}" "$IMAGE" \
+    -v "$D:/usr/bin/droidc:ro" -v "$SHIM:/usr/lib/droidc/cgshim.so:ro" "${unit[@]}" "$image" \
     sh -c "install -d -m 700 -o 1000 -g 1000 $RUN && exec setpriv --reuid=1000 --regid=1000 --clear-groups \
       env HOME=/tmp XDG_RUNTIME_DIR=$RUN DROIDC_JOURNAL=stderr \
       droidc --root /droot user-services --systemd on --stay" >/dev/null
@@ -193,6 +197,11 @@ answer() {
 }
 
 docker build -q -t "$IMAGE" -f "$HERE/portals/Containerfile" "$HERE/portals" >/dev/null
+docker build -q -t "$IMAGE-bare" - >/dev/null <<EOF
+FROM $IMAGE
+RUN rm -rf /usr/libexec/xdg-*portal* /usr/libexec/xdg-permission-store /usr/share/xdg-desktop-portal \\
+  /usr/share/dbus-1/services/*portal* /usr/lib/systemd/user/xdg-*portal* /usr/lib/systemd/user/xdg-permission-store*
+EOF
 
 PORTAL=xdg-desktop-portal.service
 OUTSIDE=droidc-outside-session-
@@ -250,9 +259,10 @@ around() {
   picker "$g" "after a session"
 }
 
-# An image with the portal and no desktop's backend: the host asks the portals' questions.
+# An image with no desktop's backend: the host asks the portals' questions.
 alone() {
-  local g=$1-alone out line want
+  local g=$1 out line want note
+  [[ $g == bare ]] || g+=-alone
   guest "$g"
   host_display "$g"
   # shellcheck disable=SC2016  # the guest's shell expands these
@@ -288,6 +298,15 @@ alone() {
     echo "ok: an app reads that there is a screen to share"
   else
     fail "an app reads no screen to share: $out"
+  fi
+
+  in_guest "$g" gdbus call --session --timeout "$LIMIT" --dest org.freedesktop.portal.Desktop \
+    --object-path /org/freedesktop/portal/desktop --method org.freedesktop.portal.FileChooser.OpenFile \
+    '' 'Pick one' '{}' >/dev/null || true
+  if asked "$g" file-chooser 1 | grep -q 'Pick one'; then
+    echo "ok: with no desktop's backend, an Open dialog is Android's picker"
+  else
+    fail "with no desktop's backend, an Open dialog did not reach the host: $(in_guest "$g" cat /tmp/host-link.out)"
   fi
 
   # Android's look, and not the dark style of the guest's own settings, which are left alone here.
@@ -356,30 +375,33 @@ alone() {
   fi
 }
 
-# Each in a shell of its own, whose FAILED is its status.
-declare -A pids
-for unit in "${UNITS[@]}"; do
-  for what in late around alone; do
-    ("$what" "$unit"; exit "$FAILED") >"$WORK/$unit-$what.log" 2>&1 &
-    pids[$unit-$what]=$!
-  done
-done
+# Each in a shell of its own, whose FAILED is its status: what, and the portal's unit, or an image without one.
+runs=()
 for what in late around alone; do
-  for unit in "${UNITS[@]}"; do
-    status=0
-    wait "${pids[$unit-$what]}" || status=$?
-    echo "== $unit's portal unit: $(case $what in
-      late) echo "a portal from before the display" ;;
-      around) echo "before, in and after a session" ;;
-      alone) echo "no desktop's backend" ;;
-    esac)"
-    cat "$WORK/$unit-$what.log"
-    [[ $status -eq 0 ]] && continue
-    FAILED=1
-    name=droidc-portals-$unit-${what/around/app}
-    echo "== $name: the keeper's log (end)"
-    docker logs "$name" 2>&1 | tail -n 80 | cut -c1-300
-  done
+  for unit in "${UNITS[@]}"; do runs+=("$what $unit"); done
+done
+runs+=("alone bare")
+declare -A pids
+for run in "${runs[@]}"; do
+  ($run; exit "$FAILED") >"$WORK/$run.log" 2>&1 &
+  pids[$run]=$!
+done
+for run in "${runs[@]}"; do
+  read -r what unit <<<"$run"
+  status=0
+  wait "${pids[$run]}" || status=$?
+  echo "== $([[ $unit == bare ]] && echo "droidc's bundle" || echo "$unit's portal unit"): $(case $what in
+    late) echo "a portal from before the display" ;;
+    around) echo "before, in and after a session" ;;
+    alone) echo "no desktop's backend" ;;
+  esac)"
+  cat "$WORK/$run.log"
+  [[ $status -eq 0 ]] && continue
+  FAILED=1
+  name=droidc-portals-$unit
+  [[ $unit == bare ]] || name+=-${what/around/app}
+  echo "== $name: the keeper's log (end)"
+  docker logs "$name" 2>&1 | tail -n 80 | cut -c1-300
 done
 [[ $FAILED -eq 0 ]] || exit 1
 echo "portals: all passed"

@@ -180,9 +180,34 @@ jobs:
           name: release-android
           path: dist/*
 
+  portal:
+    name: Build the portal for images without one (${{ matrix.arch }})
+    needs: release
+    if: needs.release.outputs.version != ''
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-latest, arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: v${{ needs.release.outputs.version }}
+          persist-credentials: false
+      - run: mkdir dist && scripts/build-portal-bundle.sh "dist/portal-$MATRIX_ARCH.tar.zst"
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-portal-${{ matrix.arch }}
+          path: dist/*
+
   publish:
     name: Attach assets and publish the release
-    needs: [release, musl, android, engine-release]
+    needs: [release, musl, android, portal, engine-release]
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -265,7 +290,7 @@ jobs:
 
   engine-release:
     name: Publish and sign the release engine index
-    needs: [release, musl, android]
+    needs: [release, musl, android, portal]
     if: needs.release.outputs.version != ''
     runs-on: ubuntu-latest
     permissions:

@@ -995,7 +995,9 @@ fn register_portals(restart: bool, backend: &portals::Backend) {
     } else {
         crate::portal_start::outside_session_name(PORTAL)
     };
-    if restart_portal(&systemctl, &unit) {
+    let bundled =
+        || zbus::blocking::Connection::session().is_ok_and(|c| crate::portal_bundle::stop(&c));
+    if restart_portal(&systemctl, &unit) || bundled() {
         eprintln!("host-link: file chooser: registered");
     } else {
         eprintln!("host-link: file chooser: registered; the portal sees it when it starts");

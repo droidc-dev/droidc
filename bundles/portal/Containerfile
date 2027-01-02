@@ -1,0 +1,11 @@
+# Upstream's portal frontend and permission store with every library they load, for images without them
+# (droidc#411). scripts/build-portal-bundle.sh builds it.
+#
+# The packages are those of the day the base image was made (bundle.sh), so Renovate moves them by moving its
+# digest, and the same digest gives the same bundle.
+FROM docker.io/library/ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS build
+COPY bundle.sh /
+# For a network that only a proxy with a certificate of its own reaches; empty otherwise.
+RUN --mount=type=secret,id=ca,mode=0444 sh /bundle.sh /bundle
+FROM scratch
+COPY --from=build /bundle /
