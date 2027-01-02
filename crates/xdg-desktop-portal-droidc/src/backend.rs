@@ -8,6 +8,7 @@ use crate::error::{Error, Result};
 use crate::file_chooser::{self, Chooser};
 use crate::host::{Answer, Feature, Host};
 use crate::inhibit::{self, Inhibitors};
+use crate::notification::{self, Notifications};
 use crate::registration::Registration;
 use crate::settings::{self, Appearance};
 use crate::{print, screencast, wallpaper, xdg};
@@ -27,6 +28,7 @@ pub struct Backend {
     choose_app: Arc<Asks<app_chooser::Answer>>,
     appearance: Arc<Mutex<Appearance>>,
     inhibitors: Arc<Inhibitors>,
+    notifications: Arc<Notifications>,
     /// The connection it is served on, for its signals.
     served: OnceLock<zbus::blocking::Connection>,
 }
@@ -40,6 +42,7 @@ impl Backend {
         Backend {
             features: host.features(),
             inhibitors: Inhibitors::new(Arc::clone(&host)),
+            notifications: Notifications::new(Arc::clone(&host), &files),
             host,
             files,
             chooser,
@@ -75,6 +78,10 @@ impl Backend {
                     let portal = print::Portal::new(host(), self.files.clone());
                     builder.serve_at(OBJECT_PATH, portal)
                 }
+                Feature::Notification => {
+                    let portal = notification::Portal::new(Arc::clone(&self.notifications));
+                    builder.serve_at(OBJECT_PATH, portal)
+                }
                 Feature::ScreenCast => {
                     builder.serve_at(OBJECT_PATH, screencast::Portal::new(host()))
                 }
@@ -107,6 +114,7 @@ impl Backend {
                 Feature::FileChooser => cover::<file_chooser::Portal, _>(&server, OBJECT_PATH),
                 Feature::Wallpaper => cover::<wallpaper::Portal, _>(&server, OBJECT_PATH),
                 Feature::Print => cover::<print::Portal, _>(&server, OBJECT_PATH),
+                Feature::Notification => cover::<notification::Portal, _>(&server, OBJECT_PATH),
                 Feature::ScreenCast => cover::<screencast::Portal, _>(&server, OBJECT_PATH),
                 Feature::Settings => cover::<settings::Portal, _>(&server, OBJECT_PATH),
                 Feature::Inhibit => cover::<inhibit::Portal, _>(&server, OBJECT_PATH),
@@ -114,6 +122,9 @@ impl Backend {
                 Feature::AppChooser => cover::<app_chooser::Portal, _>(&server, OBJECT_PATH),
             }
             .map_err(ctx)?;
+        }
+        if self.features.contains(&Feature::Notification) {
+            self.notifications.start(&conn);
         }
         conn.request_name(BUS_NAME).map_err(ctx)?;
         self.served
@@ -159,6 +170,30 @@ impl Backend {
                 self.emit(Feature::Inhibit, "StateChanged", &body);
             }
         }
+    }
+
+    /// Someone pressed a notification on the host: its `button`, counted from 0, with a typed `reply` if
+    /// the button takes one, or the notification itself. False when there is no such one.
+    pub fn notification_action(
+        &self,
+        app_id: &str,
+        id: &str,
+        button: Option<usize>,
+        reply: Option<&str>,
+    ) -> bool {
+        let served = self.served.get();
+        served.is_some_and(|c| self.notifications.act(c, app_id, id, button, reply))
+    }
+
+    /// Someone dismissed a notification on the host.
+    pub fn notification_dismissed(&self, app_id: &str, id: &str) {
+        self.notifications.dismissed(app_id, id);
+    }
+
+    /// The unique bus name it is served under, for those who watch the bus.
+    pub fn unique_name(&self) -> Option<String> {
+        let name = self.served.get()?.unique_name()?;
+        Some(name.to_string())
     }
 
     /// Sends a signal of `feature`'s interface, once it is served.
@@ -452,6 +487,10 @@ mod tests {
                 .unwrap();
             if feature == Feature::ScreenCast {
                 assert!(u32::try_from(&all["AvailableSourceTypes"]).unwrap() != 0);
+            }
+            if feature == Feature::Notification {
+                assert!(all.contains_key("SupportedOptions"));
+                assert_eq!(u32::try_from(&all["version"]).unwrap(), 2);
             }
         }
     }

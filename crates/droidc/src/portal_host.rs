@@ -3,6 +3,7 @@
 
 use crate::awake::{Held, Source};
 use crate::host_link::{GuestMsg, SendLine};
+use crate::notifications;
 use std::path::PathBuf;
 use std::sync::Arc;
 use xdg_desktop_portal_droidc::{Error, Feature, Host, Request, Result};
@@ -44,6 +45,7 @@ impl LinkHost {
                 Feature::FileChooser
                 | Feature::Wallpaper
                 | Feature::Print
+                | Feature::Notification
                 | Feature::ScreenCast
                 | Feature::Settings
                 | Feature::Inhibit => true,
@@ -64,6 +66,10 @@ impl From<Request> for GuestMsg {
             Request::FileSaved { id, path } => GuestMsg::FileSaved { id, path },
             Request::SetWallpaper { name, on } => GuestMsg::SetWallpaper { name, on },
             Request::Print { name, title } => GuestMsg::Print { name, title },
+            Request::Notify(n) => GuestMsg::Notify(Box::new(notifications::from_portal(&n))),
+            Request::Withdraw { app_id, id } => GuestMsg::CloseNotification {
+                key: notifications::portal_key(&app_id, &id),
+            },
             Request::ShareScreen { on } => GuestMsg::ScreenShare { on },
             Request::KeepAwake { on } => GuestMsg::KeepAwake { on },
             Request::Access(r) => GuestMsg::Access(r),
@@ -102,13 +108,13 @@ mod tests {
     fn the_host_says_which_questions_it_answers() {
         let features =
             |answers: &str| LinkHost::new(Arc::new(|_| Ok(())), answers, Arc::default()).features();
-        assert_eq!(features(""), Feature::ALL[..6]);
+        assert_eq!(features(""), Feature::ALL[..7]);
         assert_eq!(features("access, choose-app"), Feature::ALL);
         assert_eq!(
             features("choose-app,other").last(),
             Some(&Feature::AppChooser)
         );
-        assert_eq!(features("access-control"), Feature::ALL[..6]);
+        assert_eq!(features("access-control"), Feature::ALL[..7]);
     }
 
     #[test]

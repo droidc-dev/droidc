@@ -12,6 +12,7 @@ gives answers. The crate does the rest.
 | FileChooser | Shows the document picker, and puts the files in a directory both sides reach |
 | Documents | Nothing: files are handed to Flatpak apps without FUSE |
 | Wallpaper, Print | Takes one file |
+| Notification | Shows it, and says which button was pressed |
 | ScreenCast | Asks, and brings up a PipeWire node |
 | Settings | Says how it looks: dark mode, accent, contrast, animations, text size |
 | Inhibit | Keeps its screen on, and says when it is locked |

@@ -1,7 +1,10 @@
 //! What the backend needs of the Android app beside it.
 
 use crate::error::Result;
-use crate::{access, app_chooser, file_chooser, inhibit, print, screencast, settings, wallpaper};
+use crate::{
+    access, app_chooser, file_chooser, inhibit, notification, print, screencast, settings,
+    wallpaper,
+};
 
 /// Something a host can do for Linux apps, and the portal interface it stands behind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -10,6 +13,8 @@ pub enum Feature {
     FileChooser,
     Wallpaper,
     Print,
+    /// Notifications, whose buttons work from Android too.
+    Notification,
     /// The whole screen, shared with an app.
     ScreenCast,
     /// Dark mode, the accent colour and the like ([`crate::Backend::set_appearance`]).
@@ -23,10 +28,11 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Feature; 8] = [
+    pub const ALL: [Feature; 9] = [
         Feature::FileChooser,
         Feature::Wallpaper,
         Feature::Print,
+        Feature::Notification,
         Feature::ScreenCast,
         Feature::Settings,
         Feature::Inhibit,
@@ -41,6 +47,7 @@ impl Feature {
             Feature::FileChooser => file_chooser::INTERFACE,
             Feature::Wallpaper => wallpaper::INTERFACE,
             Feature::Print => print::INTERFACE,
+            Feature::Notification => notification::INTERFACE,
             Feature::ScreenCast => screencast::INTERFACE,
             Feature::Settings => settings::INTERFACE,
             Feature::Inhibit => inhibit::INTERFACE,
@@ -50,7 +57,7 @@ impl Feature {
     }
 
     /// Whether a desktop's own backend does it better, where the image has one: it knows its own desktop,
-    /// while Android's picker, printers and wallpaper are the device's in any image.
+    /// while Android's picker, printers, wallpaper and notifications are the device's in any image.
     #[must_use]
     pub fn is_fallback(self) -> bool {
         matches!(
@@ -76,6 +83,11 @@ pub enum Request {
     SetWallpaper { name: String, on: &'static str },
     /// Print the PDF `name` in the files directory's [`print::DIR`].
     Print { name: String, title: String },
+    /// Show a notification, or a changed one in its place. What is done with it comes back through
+    /// [`crate::Backend::notification_action`] and [`crate::Backend::notification_dismissed`].
+    Notify(notification::Notification),
+    /// Take the notification down.
+    Withdraw { app_id: String, id: String },
     /// Ask the person to share the screen and bring up its PipeWire node ([`Host::screen_node`]), or
     /// stop sharing.
     ShareScreen { on: bool },
