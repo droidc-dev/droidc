@@ -77,6 +77,7 @@ change, merge it in rookery, then move the `rev` here (`cargo update -p rookery`
 ```sh
 droidc --root ~/droidc --json switch ghcr.io/projectbluefin/bluefin-lts:stable [--links link2symlink]
 droidc --root ~/droidc switch quay.io/centos-bootc/centos-bootc:stream10 --insecure-allow-unsigned
+droidc switch oci:<dir>[:<name>][@<digest>] --insecure-allow-unsigned   # an image in a directory (OCI image layout), with no registry
 droidc switch <ref> --verify-only      # resolve + verify signature, download no layers
 droidc upgrade | rollback | status | gc | shell-spec | platform
 droidc --json apps                     # the image's and user's apps from their desktop entries, with icon files

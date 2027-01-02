@@ -9,6 +9,7 @@
 //! blob GET, token flow) is tiny.
 
 use crate::error::{Context, Error, Result};
+use crate::oci_layout;
 use crate::platform::Platform;
 use crate::verify_glue::SignatureBlob;
 use reqwest::blocking::{Client, Response};
@@ -26,6 +27,9 @@ pub const ACCEPT: &str = "application/vnd.oci.image.index.v1+json, application/v
 application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json";
 
 // ---------------------------------------------------------------- image references
+
+const LAYOUT: &str = "oci";
+const LAYOUT_PREFIX: &str = "oci:";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reference {
@@ -57,6 +61,10 @@ impl ImageRef {
                 return Err(Error::invalid(format!("bad digest in reference '{s}'")));
             }
         }
+        let (name, layout) = match name.strip_prefix(LAYOUT_PREFIX) {
+            Some(dir) => (dir, true),
+            None => (name, false),
+        };
         let last_slash = name.rfind('/').map(|i| i + 1).unwrap_or(0);
         let (path, tag) = match name[last_slash..].rfind(':') {
             Some(i) => (
@@ -67,6 +75,19 @@ impl ImageRef {
         };
         if path.is_empty() {
             return Err(Error::invalid(format!("empty image reference '{s}'")));
+        }
+        if layout {
+            return Ok(ImageRef {
+                registry: LAYOUT.into(),
+                repository: path.into(),
+                reference: match (digest, tag) {
+                    (Some(d), _) => Reference::Digest(d),
+                    (None, Some(t)) => Reference::Tag(t),
+                    // The layout's only image, whatever it is called.
+                    (None, None) => Reference::Tag(String::new()),
+                },
+                original,
+            });
         }
         let (registry, repository) = match path.split_once('/') {
             Some((first, rest))
@@ -107,6 +128,12 @@ impl ImageRef {
     /// Name used for trust-policy matching, e.g. `ghcr.io/projectbluefin/bluefin-lts`.
     pub fn full_name(&self) -> String {
         format!("{}/{}", self.registry, self.repository)
+    }
+
+    /// The directory of an OCI image layout (`oci:<dir>[:<tag>][@<digest>]`, as skopeo writes them): an image
+    /// that came with the app rather than from a registry.
+    fn layout(&self) -> Option<&Path> {
+        (self.registry == LAYOUT).then(|| Path::new(&self.repository))
     }
 
     fn host(&self) -> &str {
@@ -562,6 +589,12 @@ impl Registry {
         r: &ImageRef,
         reference: &str,
     ) -> Result<Option<(Vec<u8>, String)>> {
+        if let Some(dir) = r.layout() {
+            return Ok(oci_layout::manifest(dir, reference)?.map(|b| {
+                let digest = format!("sha256:{}", sha256_hex(&b));
+                (b, digest)
+            }));
+        }
         let resp = self.get(r, &Self::manifest_url(r, reference), Some(ACCEPT), None)?;
         let st = resp.status();
         if st.as_u16() == 404 {
@@ -655,6 +688,9 @@ impl Registry {
 
     /// Small blob into memory, digest-verified.
     pub fn get_blob_bytes(&self, r: &ImageRef, digest: &str, max: u64) -> Result<Vec<u8>> {
+        if let Some(dir) = r.layout() {
+            return oci_layout::bytes(dir, digest, max);
+        }
         let resp = self.get(r, &Self::blob_url(r, digest), None, None)?;
         if !resp.status().is_success() {
             return Err(Error::network(format!(
@@ -697,6 +733,10 @@ impl Registry {
                 return Ok(0);
             }
             let _ = fs::remove_file(blob_path);
+        }
+        if let Some(dir) = r.layout() {
+            oci_layout::copy(dir, &desc.digest, blob_path, tmp_dir, on_bytes)?;
+            return Ok(desc.size);
         }
         fs::create_dir_all(tmp_dir).context(tmp_dir.display())?;
         let hexpart = desc
@@ -883,6 +923,11 @@ mod tests {
             ("docker.io", "library/fedora")
         );
         assert!(ImageRef::parse("ghcr.io/x/y@sha256:zz").is_err());
+        let r = ImageRef::parse("oci:/data/app/image:app").unwrap();
+        assert_eq!(r.layout(), Some(Path::new("/data/app/image")));
+        assert_eq!(r.reference, Reference::Tag("app".into()));
+        assert!(ImageRef::parse("oci:").is_err());
+        assert!(ImageRef::parse("ghcr.io/x/y").unwrap().layout().is_none());
     }
 
     #[test]

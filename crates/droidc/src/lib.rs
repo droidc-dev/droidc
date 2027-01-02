@@ -70,6 +70,7 @@ pub mod notifications;
 pub mod notify_fallback;
 pub mod notify_image;
 pub mod notify_rate;
+pub mod oci_layout;
 pub mod open;
 pub mod ownership;
 mod phoc;
