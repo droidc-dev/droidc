@@ -23,6 +23,6 @@ rustix = { version = "1", features = ["use-libc"] }
 
 [dev-dependencies]
 # For droidc's test_support, which this uses in place of a copy.
-libc = "0.2"
-serde_json = "1"
+libc = "=0.2.191"
+serde_json = "=1.0.154"
 tempfile = "=3.27.0"
