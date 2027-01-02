@@ -20,10 +20,13 @@ pub fn git_rev() -> Option<&'static str> {
     Some(env!("DROIDC_GIT_REV")).filter(|r| !r.is_empty())
 }
 
+pub mod access;
 mod accessibility;
 pub mod adb;
+pub mod app_chooser;
 pub mod apps;
 pub mod artifact;
+pub mod asks;
 pub mod audio;
 pub mod audio_in;
 pub mod awake;

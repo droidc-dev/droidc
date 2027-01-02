@@ -11,3 +11,4 @@ RUN printf "[org.gnome.desktop.interface]\ncolor-scheme='prefer-dark'\n" \
     >/usr/share/glib-2.0/schemas/99-dark.gschema.override \
   && glib-compile-schemas /usr/share/glib-2.0/schemas
 COPY gtk-app.py /usr/local/bin/gtk-app
+COPY portal-ask.py /usr/local/bin/portal-ask

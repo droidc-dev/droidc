@@ -669,23 +669,10 @@ const PORTAL_FRONTEND_DROPIN: &str = "droidc-no-start-limit.conf";
 
 const PORTAL_FRONTEND_UNIT: &str = "[Unit]\nStartLimitIntervalSec=0\n";
 
-/// Where the session bus looks for its services, in its order.
-fn service_dirs() -> Vec<PathBuf> {
-    let var = |k: &str| std::env::var_os(k);
-    let listed = var("XDG_DATA_DIRS")
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| crate::data_dirs::DEFAULT.into());
-    crate::data_dirs::data_home(&var)
-        .into_iter()
-        .chain(std::env::split_paths(&listed))
-        .chain([PathBuf::from("/usr/share")])
-        .collect()
-}
-
 /// Has the session bus learn at once when a portal can't start (see [`crate::portal_start`]).
 fn offer_portals(runtime: &std::path::Path) -> Result<()> {
     let droidc = std::env::current_exe().context("droidc's own path")?;
-    crate::portal_start::offer(runtime, &service_dirs(), &droidc)
+    crate::portal_start::offer(runtime, &crate::data_dirs::search(), &droidc)
 }
 
 /// Has a portal that started before there was a display find the one an app on its own comes with (see
@@ -702,7 +689,7 @@ fn portals_see_the_display(runtime: &std::path::Path) {
 pub(crate) fn name_portal_desktop(desktop: Option<String>) {
     let unset = std::env::var_os("XDG_CURRENT_DESKTOP").is_none_or(|v| v.is_empty());
     if let Some(d) =
-        desktop.filter(|_| unset && crate::portal_start::needs_desktop(&service_dirs()))
+        desktop.filter(|_| unset && crate::portal_start::needs_desktop(&crate::data_dirs::search()))
     {
         std::env::set_var("XDG_CURRENT_DESKTOP", d);
     }

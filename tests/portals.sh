@@ -3,7 +3,8 @@
 # systemd image, as in Selkie, and a GTK app opens without waiting for a portal. GTK asks
 # xdg-desktop-portal for several portals as it starts, and waits 25 s for each that gets no answer. An
 # app on its own, with no desktop session, also gets the Settings and FileChooser portals and follows the
-# dark style.
+# dark style. An image with no desktop's backend, as one made for a single app may be, has every portal
+# whose question the host asks (#407).
 #
 # All of it runs with the portal's unit as Ubuntu ships it and as upstream does (Fedora too), which
 # refuses to start without a session. The two run at once.
@@ -31,7 +32,8 @@ UNITS=(ubuntu upstream)
 cleanup() {
   local unit
   for unit in "${UNITS[@]}"; do
-    docker rm -f "droidc-portals-$unit-late" "droidc-portals-$unit-app" >/dev/null 2>&1 || true
+    docker rm -f "droidc-portals-$unit-late" "droidc-portals-$unit-app" \
+      "droidc-portals-$unit-alone" >/dev/null 2>&1 || true
   done
   # The guest's own user made these.
   docker run --rm -v "$WORK:/w" "$IMAGE" find /w -mindepth 1 -delete >/dev/null 2>&1 || true
@@ -44,12 +46,14 @@ fail() {
   FAILED=1
 }
 
-# guest NAME: a guest, once its keeper is ready. One called upstream-* has the upstream portal's unit.
+# guest NAME: a guest, once its keeper is ready. One called upstream-* has the upstream portal's unit, and
+# *-alone has no backend of the portal's.
 guest() {
   local name=droidc-portals-$1 unit=()
   docker rm -f "$name" >/dev/null 2>&1 || true
   [[ $1 != upstream-* ]] ||
     unit=(-v "$HERE/portals/upstream-unit.conf:/usr/lib/systemd/user/xdg-desktop-portal.service.d/upstream.conf:ro")
+  [[ $1 != *-alone ]] || unit+=(--tmpfs /usr/share/xdg-desktop-portal)
   mkdir -p "$WORK/$1/cgroup" "$WORK/$1/root"
   chmod -R 0777 "$WORK/$1"
   docker run -d --name "$name" --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
@@ -72,7 +76,7 @@ guest() {
 in_guest() {
   local name=droidc-portals-$1
   shift
-  docker exec -u 1000 "$name" env HOME=/tmp XDG_RUNTIME_DIR=$RUN \
+  docker exec -i -u 1000 "$name" env HOME=/tmp XDG_RUNTIME_DIR=$RUN \
     DBUS_SESSION_BUS_ADDRESS="unix:path=$RUN/bus" GDK_BACKEND=wayland GSK_RENDERER=cairo "$@"
 }
 
@@ -153,6 +157,41 @@ picker() {
   fail "$2, an Open dialog did not reach the host: $(in_guest "$1" cat /tmp/host-link.out /tmp/host-link.log || true)"
 }
 
+# ask NAME ARG...: asks the desktop portal for something the person has to answer (portal-ask.py), and goes
+# on. What came of it is for `response`.
+ask() {
+  local name=$1
+  shift
+  in_guest "$name" sh -c 'rm -f /tmp/ask.out; portal-ask "$@" >/tmp/ask.out 2>&1 &' sh "$@"
+}
+
+# response NAME WANT: waits for the last ask's response to be WANT.
+response() {
+  for _ in $(seq 20); do
+    in_guest "$1" grep -qx "response: $2" /tmp/ask.out && return 0
+    sleep 0.5
+  done
+  return 1
+}
+
+# asked NAME KIND COUNT: waits for the host's COUNTth line of KIND, and prints it.
+asked() {
+  local line
+  for _ in $(seq 20); do
+    line=$(in_guest "$1" grep "\"kind\":\"$2\"" /tmp/host-link.out | sed -n "$3p") || true
+    [[ -z $line ]] || { echo "$line"; return; }
+    sleep 0.5
+  done
+  return 1
+}
+
+# answer NAME LINE JSON: answers the host's LINE with its id and the fields in JSON.
+answer() {
+  local id
+  id=$(grep -o '"id":"[^"]*"' <<<"$2" | head -n1 | cut -d'"' -f4)
+  in_guest "$1" tee /tmp/host-link.in <<<"${3/ID/$id}" >/dev/null
+}
+
 docker build -q -t "$IMAGE" -f "$HERE/portals/Containerfile" "$HERE/portals" >/dev/null
 
 PORTAL=xdg-desktop-portal.service
@@ -211,20 +250,90 @@ around() {
   picker "$g" "after a session"
 }
 
+# An image with the portal and no desktop's backend: the host asks the portals' questions.
+alone() {
+  local g=$1-alone out line want
+  guest "$g"
+  host_display "$g"
+  # shellcheck disable=SC2016  # the guest's shell expands these
+  in_guest "$g" sh -c 'mkdir -p /tmp/.local/share/applications && cd /tmp/.local/share/applications
+    for app in One Two; do
+      printf "[Desktop Entry]\nType=Application\nName=Viewer %s\nExec=touch /tmp/opened-%s\nMimeType=x-scheme-handler/http;\n" \
+        $app $app >org.example.$app.desktop
+    done
+    printf "[MIME Cache]\nx-scheme-handler/http=org.example.One.desktop;org.example.Two.desktop;\n" >mimeinfo.cache
+    mkfifo /tmp/host-link.in && sleep 300 >/tmp/host-link.in &'
+  in_guest "$g" sh -c 'DROIDC_HOST_ANSWERS=access,choose-app droidc --root /droot supervise --systemd on -- \
+    droidc --root /droot host-link </tmp/host-link.in >/tmp/host-link.out 2>/tmp/host-link.log &'
+  for _ in $(seq 60); do
+    in_guest "$g" grep -q 'file chooser: registered' /tmp/host-link.log && break
+    sleep 0.5
+  done
+
+  out=$(in_guest "$g" gdbus call --session --timeout "$LIMIT" --dest org.freedesktop.portal.Desktop \
+    --object-path /org/freedesktop/portal/desktop --method org.freedesktop.DBus.Introspectable.Introspect 2>&1) || true
+  for want in Camera FileChooser Location OpenURI Print ScreenCast Wallpaper; do
+    if grep -q "interface name=\"org.freedesktop.portal.$want\"" <<<"$out"; then
+      echo "ok: with no desktop's backend, there is a $want portal"
+    else
+      fail "with no desktop's backend, there is no $want portal: $(in_guest "$g" cat \
+        /tmp/.config/xdg-desktop-portal/portals.conf /tmp/host-link.log || true)"
+    fi
+  done
+
+  # A question nobody answered is asked again, and a yes isn't.
+  ask "$g" camera
+  line=$(asked "$g" access 1) || fail "the camera's question did not reach the host"
+  grep -q '"what":"camera"' <<<"$line" || fail "the camera's question is another: $line"
+  answer "$g" "$line" '{"kind":"access-result","id":"ID","cancelled":true}'
+  response "$g" 1 || fail "a question nobody answered is not a no to the app: $(in_guest "$g" cat /tmp/ask.out)"
+  ask "$g" camera
+  line=$(asked "$g" access 2) || fail "a question nobody answered was kept as a no"
+  answer "$g" "$line" '{"kind":"access-result","id":"ID","allowed":true}'
+  response "$g" 0 || fail "the app did not get the host's yes: $(in_guest "$g" cat /tmp/ask.out)"
+  ask "$g" camera
+  response "$g" 0 || fail "the host's yes was not kept: $(in_guest "$g" cat /tmp/ask.out)"
+  if [[ $(in_guest "$g" grep -c '"kind":"access"' /tmp/host-link.out) -eq 2 ]]; then
+    echo "ok: the host is asked for the camera until it says yes"
+  else
+    fail "the host was not asked for the camera twice: $(in_guest "$g" cat /tmp/host-link.out)"
+  fi
+
+  ask "$g" open http://example.org/
+  line=$(asked "$g" choose-app 1) || fail "the choice of an app did not reach the host"
+  for want in One Two; do
+    grep -q "\"name\":\"Viewer $want\"" <<<"$line" || fail "the choice of an app lacks Viewer $want: $line"
+  done
+  answer "$g" "$line" '{"kind":"choose-app-result","id":"ID","app":"org.example.Two"}'
+  for _ in $(seq 20); do
+    in_guest "$g" test -e /tmp/opened-Two && break
+    sleep 0.5
+  done
+  if in_guest "$g" test -e /tmp/opened-Two && ! in_guest "$g" test -e /tmp/opened-One; then
+    echo "ok: the app chosen on the host opens the link"
+  else
+    fail "the app chosen on the host did not open the link: $(in_guest "$g" cat \
+      /tmp/ask.out /tmp/host-link.log || true)"
+  fi
+}
+
 # Each in a shell of its own, whose FAILED is its status.
 declare -A pids
 for unit in "${UNITS[@]}"; do
-  for what in late around; do
+  for what in late around alone; do
     ("$what" "$unit"; exit "$FAILED") >"$WORK/$unit-$what.log" 2>&1 &
     pids[$unit-$what]=$!
   done
 done
-for what in late around; do
+for what in late around alone; do
   for unit in "${UNITS[@]}"; do
     status=0
     wait "${pids[$unit-$what]}" || status=$?
-    echo "== $unit's portal unit: $([[ $what == late ]] && echo "a portal from before the display" ||
-      echo "before, in and after a session")"
+    echo "== $unit's portal unit: $(case $what in
+      late) echo "a portal from before the display" ;;
+      around) echo "before, in and after a session" ;;
+      alone) echo "no desktop's backend" ;;
+    esac)"
     cat "$WORK/$unit-$what.log"
     [[ $status -eq 0 ]] && continue
     FAILED=1
