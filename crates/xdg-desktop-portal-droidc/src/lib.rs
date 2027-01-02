@@ -23,6 +23,7 @@ pub mod documents;
 pub mod error;
 pub mod file_chooser;
 mod host;
+pub mod inhibit;
 pub mod print;
 pub mod registration;
 pub mod screencast;

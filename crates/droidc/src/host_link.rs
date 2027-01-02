@@ -746,6 +746,9 @@ impl Link {
             }
             Ok(HostMsg::ScreenLock { by_android: false }) => {}
             Ok(HostMsg::LockState { locked, screen_on }) => {
+                if let Some(p) = &self.portals {
+                    p.set_locked(locked || !screen_on);
+                }
                 if let Some(Err(e)) = self
                     .system
                     .as_ref()
@@ -1282,7 +1285,8 @@ pub fn run() -> Result<i32> {
 
     // The portals: what apps ask xdg-desktop-portal for, done by Android.
     let answers = std::env::var(ANSWERS_ENV).unwrap_or_default();
-    let host = Arc::new(LinkHost::new(send.clone(), &answers));
+    let awake = Arc::new(crate::awake::Held::default());
+    let host = Arc::new(LinkHost::new(send.clone(), &answers, Arc::clone(&awake)));
     let backend = Arc::new(portals::Backend::new(host, files_dir()));
     // Before the portal restarts: a document portal without FUSE, so Flatpak apps see the picks.
     let documents_bus = start_documents(&backend);
@@ -1333,7 +1337,8 @@ pub fn run() -> Result<i32> {
     if let Some(conn) = bus.clone() {
         let send = send.clone();
         let watched = crate::awake::watch(conn, move |on| {
-            if let Err(e) = send(&GuestMsg::KeepAwake { on }) {
+            let tell = |on| send(&GuestMsg::KeepAwake { on });
+            if let Err(e) = awake.set(crate::awake::Source::Session, on, tell) {
                 eprintln!("host-link: warn: keep-awake: {e}");
             }
         });

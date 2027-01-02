@@ -7,6 +7,7 @@ use crate::dbus_properties::cover;
 use crate::error::{Error, Result};
 use crate::file_chooser::{self, Chooser};
 use crate::host::{Answer, Feature, Host};
+use crate::inhibit::{self, Inhibitors};
 use crate::registration::Registration;
 use crate::settings::{self, Appearance};
 use crate::{print, screencast, wallpaper, xdg};
@@ -25,6 +26,7 @@ pub struct Backend {
     access: Arc<Asks<access::Answer>>,
     choose_app: Arc<Asks<app_chooser::Answer>>,
     appearance: Arc<Mutex<Appearance>>,
+    inhibitors: Arc<Inhibitors>,
     /// The connection it is served on, for its signals.
     served: OnceLock<zbus::blocking::Connection>,
 }
@@ -37,6 +39,7 @@ impl Backend {
         chooser.prune();
         Backend {
             features: host.features(),
+            inhibitors: Inhibitors::new(Arc::clone(&host)),
             host,
             files,
             chooser,
@@ -79,6 +82,10 @@ impl Backend {
                     let portal = settings::Portal::new(Arc::clone(&self.appearance));
                     builder.serve_at(OBJECT_PATH, portal)
                 }
+                Feature::Inhibit => {
+                    let portal = inhibit::Portal::new(Arc::clone(&self.inhibitors));
+                    builder.serve_at(OBJECT_PATH, portal)
+                }
                 Feature::Access => {
                     let portal = access::Portal::new(host(), Arc::clone(&self.access));
                     builder.serve_at(OBJECT_PATH, portal)
@@ -102,6 +109,7 @@ impl Backend {
                 Feature::Print => cover::<print::Portal, _>(&server, OBJECT_PATH),
                 Feature::ScreenCast => cover::<screencast::Portal, _>(&server, OBJECT_PATH),
                 Feature::Settings => cover::<settings::Portal, _>(&server, OBJECT_PATH),
+                Feature::Inhibit => cover::<inhibit::Portal, _>(&server, OBJECT_PATH),
                 Feature::Access => cover::<access::Portal, _>(&server, OBJECT_PATH),
                 Feature::AppChooser => cover::<app_chooser::Portal, _>(&server, OBJECT_PATH),
             }
@@ -139,17 +147,32 @@ impl Backend {
             let before = std::mem::replace(&mut *now, appearance);
             appearance.changed_since(&before)
         };
+        for setting in changed {
+            self.emit(Feature::Settings, "SettingChanged", &setting);
+        }
+    }
+
+    /// The host shows its lock screen or its screen is off, or not any more.
+    pub fn set_locked(&self, locked: bool) {
+        for session in self.inhibitors.set_locked(locked) {
+            if let Some(body) = inhibit::state_body(&session, locked) {
+                self.emit(Feature::Inhibit, "StateChanged", &body);
+            }
+        }
+    }
+
+    /// Sends a signal of `feature`'s interface, once it is served.
+    fn emit<B>(&self, feature: Feature, signal: &str, body: &B)
+    where
+        B: serde::Serialize + zbus::zvariant::DynamicType,
+    {
         let served = self.served.get();
-        let Some(conn) = served.filter(|_| self.features.contains(&Feature::Settings)) else {
+        let Some(conn) = served.filter(|_| self.features.contains(&feature)) else {
             return;
         };
-        for (namespace, key, value) in changed {
-            let interface = settings::INTERFACE;
-            let body = (namespace, key, value);
-            let to = None::<zbus::names::BusName<'_>>;
-            if let Err(e) = conn.emit_signal(to, OBJECT_PATH, interface, "SettingChanged", &body) {
-                eprintln!("portal: warn: settings: {e}");
-            }
+        let to = None::<zbus::names::BusName<'_>>;
+        if let Err(e) = conn.emit_signal(to, OBJECT_PATH, feature.interface(), signal, body) {
+            eprintln!("portal: warn: {signal}: {e}");
         }
     }
 
@@ -308,6 +331,97 @@ mod tests {
         assert_eq!(key, "color-scheme");
         assert_eq!(u32::try_from(value).unwrap(), 0);
         assert_eq!(u32::try_from(scheme().unwrap()).unwrap(), 0);
+    }
+
+    #[test]
+    fn apps_keep_the_screen_on_until_they_let_go_or_are_gone() {
+        let Some(bus) = BusGuard::session() else {
+            eprintln!("skipped: no dbus-daemon");
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let host = Fake::new();
+        let backend = Backend::new(host.clone(), tmp.path().to_path_buf());
+        let builder = connection::Builder::address(bus.address.as_str()).unwrap();
+        backend.serve_on(builder).unwrap();
+        let inhibit = |by: &Connection, handle: &'static str, flags: u32| {
+            let none = HashMap::<&str, Value<'_>>::new();
+            let body = (
+                ObjectPath::from_static_str(handle).unwrap(),
+                "",
+                "",
+                flags,
+                none,
+            );
+            by.call_method(
+                Some(BUS_NAME),
+                OBJECT_PATH,
+                Some(inhibit::INTERFACE),
+                "Inhibit",
+                &body,
+            )
+            .unwrap();
+        };
+        let close = |by: &Connection, handle: &str, interface: &str| {
+            by.call_method(Some(BUS_NAME), handle, Some(interface), "Close", &())
+                .unwrap();
+        };
+        let request = "org.freedesktop.impl.portal.Request";
+
+        let app = connect(&bus);
+        // Only the screen is the host's to hold.
+        inhibit(&app, "/r/0", 1 | 2 | 4);
+        assert!(host.requests().is_empty());
+        inhibit(&app, "/r/1", 8);
+        inhibit(&app, "/r/2", 4 | 8);
+        close(&app, "/r/1", request);
+        assert_eq!(host.requests(), [Request::KeepAwake { on: true }]);
+        close(&app, "/r/2", request);
+        assert_eq!(host.request(1), Request::KeepAwake { on: false });
+
+        // The frontend goes without a word.
+        let gone = connect(&bus);
+        inhibit(&gone, "/r/3", 8);
+        assert_eq!(host.request(2), Request::KeepAwake { on: true });
+        gone.close().unwrap();
+        assert_eq!(host.request(3), Request::KeepAwake { on: false });
+    }
+
+    #[test]
+    fn a_monitor_hears_of_the_lock_screen() {
+        let Some(bus) = BusGuard::session() else {
+            eprintln!("skipped: no dbus-daemon");
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Backend::new(Fake::new(), tmp.path().to_path_buf());
+        backend.set_locked(true);
+        let builder = connection::Builder::address(bus.address.as_str()).unwrap();
+        backend.serve_on(builder).unwrap();
+        let app = connect(&bus);
+        let proxy =
+            zbus::blocking::Proxy::new(&app, BUS_NAME, OBJECT_PATH, inhibit::INTERFACE).unwrap();
+        let mut states = proxy.receive_signal("StateChanged").unwrap();
+        let mut active = || {
+            let state = states.next().unwrap();
+            let (session, state): (zbus::zvariant::OwnedObjectPath, HashMap<String, OwnedValue>) =
+                state.body().deserialize().unwrap();
+            assert_eq!(session.as_str(), "/s/1");
+            assert_eq!(u32::try_from(&state["session-state"]).unwrap(), 1);
+            bool::try_from(&state["screensaver-active"]).unwrap()
+        };
+        let response: u32 = proxy
+            .call("CreateMonitor", &(handle("/r/1"), handle("/s/1"), "", ""))
+            .unwrap();
+        assert_eq!(response, 0);
+        assert!(active(), "how it is now comes first");
+        backend.set_locked(true);
+        backend.set_locked(false);
+        assert!(!active());
+        let session = Some("org.freedesktop.impl.portal.Session");
+        app.call_method(Some(BUS_NAME), "/s/1", session, "Close", &())
+            .unwrap();
+        assert!(backend.inhibitors.set_locked(true).is_empty());
     }
 
     #[test]

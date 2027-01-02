@@ -1,8 +1,10 @@
 //! Selkie as the host of the portals' backend (`crates/xdg-desktop-portal-droidc`): its requests are
 //! lines of `droidc host-link`, and so are the answers.
 
+use crate::awake::{Held, Source};
 use crate::host_link::{GuestMsg, SendLine};
 use std::path::PathBuf;
+use std::sync::Arc;
 use xdg_desktop_portal_droidc::{Error, Feature, Host, Request, Result};
 
 /// Where picked files land in the guest: the container's own `/run`, which the host binds.
@@ -26,11 +28,12 @@ pub fn files_dir() -> PathBuf {
 pub struct LinkHost {
     send: SendLine,
     features: Vec<Feature>,
+    awake: Arc<Held>,
 }
 
 impl LinkHost {
-    /// `answers` is the host's list (see [`ANSWERS_ENV`]).
-    pub fn new(send: SendLine, answers: &str) -> LinkHost {
+    /// `answers` is the host's list (see [`ANSWERS_ENV`]), and `awake` what else keeps the screen on.
+    pub fn new(send: SendLine, answers: &str, awake: Arc<Held>) -> LinkHost {
         let answered = |kind: &str| answers.split(',').any(|a| a.trim() == kind);
         let features = Feature::ALL
             .into_iter()
@@ -42,10 +45,15 @@ impl LinkHost {
                 | Feature::Wallpaper
                 | Feature::Print
                 | Feature::ScreenCast
-                | Feature::Settings => true,
+                | Feature::Settings
+                | Feature::Inhibit => true,
             })
             .collect();
-        LinkHost { send, features }
+        LinkHost {
+            send,
+            features,
+            awake,
+        }
     }
 }
 
@@ -57,6 +65,7 @@ impl From<Request> for GuestMsg {
             Request::SetWallpaper { name, on } => GuestMsg::SetWallpaper { name, on },
             Request::Print { name, title } => GuestMsg::Print { name, title },
             Request::ShareScreen { on } => GuestMsg::ScreenShare { on },
+            Request::KeepAwake { on } => GuestMsg::KeepAwake { on },
             Request::Access(r) => GuestMsg::Access(r),
             Request::ChooseApp(r) => GuestMsg::ChooseApp(r),
         }
@@ -69,7 +78,13 @@ impl Host for LinkHost {
     }
 
     fn request(&self, request: Request) -> Result<()> {
-        (self.send)(&request.into()).map_err(|e| Error::internal(e.to_string()))
+        let sent = match request {
+            Request::KeepAwake { on } => self.awake.set(Source::Portal, on, |on| {
+                (self.send)(&GuestMsg::KeepAwake { on })
+            }),
+            request => (self.send)(&request.into()),
+        };
+        sent.map_err(|e| Error::internal(e.to_string()))
     }
 
     /// The node of `droidc camera-in --screen`, which the host runs, looked up with `pw-dump`.
@@ -86,14 +101,14 @@ mod tests {
     #[test]
     fn the_host_says_which_questions_it_answers() {
         let features =
-            |answers: &str| LinkHost::new(std::sync::Arc::new(|_| Ok(())), answers).features();
-        assert_eq!(features(""), Feature::ALL[..5]);
+            |answers: &str| LinkHost::new(Arc::new(|_| Ok(())), answers, Arc::default()).features();
+        assert_eq!(features(""), Feature::ALL[..6]);
         assert_eq!(features("access, choose-app"), Feature::ALL);
         assert_eq!(
             features("choose-app,other").last(),
             Some(&Feature::AppChooser)
         );
-        assert_eq!(features("access-control"), Feature::ALL[..5]);
+        assert_eq!(features("access-control"), Feature::ALL[..6]);
     }
 
     #[test]

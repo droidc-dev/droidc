@@ -13,6 +13,8 @@ publish = false
 async-channel = "2"
 # How long to wait for the shared screen (already in the tree through zbus).
 async-io = "2"
+# The bus names that come and go, as a stream (already in the tree through zbus).
+futures-lite = "2"
 rustix = { version = "1", features = ["fs", "process", "thread", "time"] }
 serde = { version = "1", features = ["derive"] }
 zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }

@@ -14,6 +14,7 @@ gives answers. The crate does the rest.
 | Wallpaper, Print | Takes one file |
 | ScreenCast | Asks, and brings up a PipeWire node |
 | Settings | Says how it looks: dark mode, accent, contrast, animations, text size |
+| Inhibit | Keeps its screen on, and says when it is locked |
 | Access | Asks whether an app may have the camera, the location or the wallpaper |
 | AppChooser | Asks which app opens something |
 

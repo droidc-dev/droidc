@@ -272,7 +272,7 @@ alone() {
 
   out=$(in_guest "$g" gdbus call --session --timeout "$LIMIT" --dest org.freedesktop.portal.Desktop \
     --object-path /org/freedesktop/portal/desktop --method org.freedesktop.DBus.Introspectable.Introspect 2>&1) || true
-  for want in Camera FileChooser Location OpenURI Print ScreenCast Settings Wallpaper; do
+  for want in Camera FileChooser Inhibit Location OpenURI Print ScreenCast Settings Wallpaper; do
     if grep -q "interface name=\"org.freedesktop.portal.$want\"" <<<"$out"; then
       echo "ok: with no desktop's backend, there is a $want portal"
     else
@@ -297,6 +297,16 @@ alone() {
   in_guest "$g" tee /tmp/host-link.in <<<'{"kind":"appearance","dark":true}' >/dev/null
   sleep 1
   app "$g" "with no desktop's backend, Android being dark" wayland-0 True
+
+  # An app holds the screen on, until it is gone.
+  ask "$g" inhibit
+  asked "$g" keep-awake 1 | grep -q '"on":true' || fail "an app's inhibitor did not reach the host"
+  in_guest "$g" pkill -f 'portal-ask inhibit'
+  if asked "$g" keep-awake 2 | grep -q '"on":false'; then
+    echo "ok: the screen stays on for an app, and not longer"
+  else
+    fail "the screen stays on without the app: $(in_guest "$g" cat /tmp/ask.out /tmp/host-link.out)"
+  fi
 
   # A question nobody answered is asked again, and a yes isn't.
   ask "$g" camera

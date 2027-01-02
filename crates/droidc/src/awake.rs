@@ -21,6 +21,40 @@ pub fn keeps_awake(inhibited: u32) -> bool {
     inhibited & INHIBIT_IDLE != 0
 }
 
+/// What keeps the screen on, each on its own: the desktop's session manager and the Inhibit portal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Session = 1,
+    Portal = 2,
+}
+
+/// Whether anything keeps the screen on.
+#[derive(Debug, Default)]
+pub struct Held(std::sync::Mutex<u8>);
+
+impl Held {
+    /// `source` holds it or lets go. When that changes whether the screen stays on, says so to `tell`.
+    pub fn set(
+        &self,
+        source: Source,
+        on: bool,
+        tell: impl FnOnce(bool) -> Result<()>,
+    ) -> Result<()> {
+        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let before = *held != 0;
+        if on {
+            *held |= source as u8;
+        } else {
+            *held &= !(source as u8);
+        }
+        // Under the lock, so the last line is the right one.
+        match *held != 0 {
+            now if now != before => tell(now),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// GSettings that leave locking and blanking to Android.
 pub fn android_locks_settings() -> Vec<(&'static str, &'static str, String)> {
     vec![
@@ -128,6 +162,26 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn the_screen_stays_on_while_anything_holds_it() {
+        let held = Held::default();
+        let mut said = Vec::new();
+        for (source, on) in [
+            (Source::Portal, true),
+            (Source::Session, true),
+            (Source::Portal, false),
+            (Source::Session, false),
+            (Source::Session, false),
+        ] {
+            let tell = |now| {
+                said.push((source, now));
+                Ok(())
+            };
+            held.set(source, on, tell).unwrap();
+        }
+        assert_eq!(said, [(Source::Portal, true), (Source::Session, false)]);
+    }
 
     #[test]
     fn only_idle_inhibitors_keep_the_screen_on() {
