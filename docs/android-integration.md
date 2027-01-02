@@ -153,6 +153,8 @@ the host already owns the process, so there is no peer to check and nothing to l
   Settings, Inhibit, the questions and ScreenCast get a `portals.conf` preference only while no other backend in the image has
   the interface: without one the frontend would not use droidc's (it looks at `UseIn`, and a desktop's
   name is not set for an app on its own). Once a desktop's backend is installed, the line goes.
+  An image with no portal frontend of its own gets the one the host binds at
+  `/usr/lib/droidc/portal.tar.zst` (`DROIDC_PORTAL`, empty turns it off; `portal_bundle.rs`).
   The calendar needs no stand-in: while `/run/android/calendar/upcoming` holds a calendar,
   `calendar.rs` keeps one read-only source for the image's own Evolution Data Server
   (`~/.config/evolution/sources/droidc-android-calendar.source`) pointing at it.

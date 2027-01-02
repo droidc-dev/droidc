@@ -14,7 +14,7 @@ for arch in aarch64 x86_64 armv7; do
   done
 done
 for arch in aarch64 x86_64; do
-  for file in "droidc-launch-$arch" "guesthook-$arch.so"; do
+  for file in "droidc-launch-$arch" "guesthook-$arch.so" "portal-$arch.tar.zst"; do
     printf '%s\n' "$file" > "$dist/$file"
   done
 done
@@ -59,9 +59,9 @@ for platform in arm64 amd64 arm; do
   descriptor=$(jq -c --arg platform "$platform" '.manifests[] | select(.platform.architecture == $platform)' "$out/index.json")
   check_descriptor "$descriptor"
   manifest=$out/blobs/sha256/$(jq -r '.digest | ltrimstr("sha256:")' <<< "$descriptor")
-  # The direct launcher and its hook are 64-bit only.
+  # The direct launcher, its hook and the portal are 64-bit only.
   launch=yes
-  pairs=("libdroidc-launch.so:droidc-launch-$arch" "libguesthook.so:guesthook-$arch.so")
+  pairs=("libdroidc-launch.so:droidc-launch-$arch" "libguesthook.so:guesthook-$arch.so" "libportal.so:portal-$arch.tar.zst")
   if [ "$arch" = armv7 ]; then
     launch=no
     pairs=()
@@ -73,7 +73,7 @@ for platform in arm64 amd64 arm; do
     ([.layers[].mediaType] | all(. == "application/octet-stream")) and
     ([.layers[].annotations["org.opencontainers.image.title"]] | sort) ==
       (["libdroidc.so","libdroidc-guest.so","libcgshim.so","libifshim.so","libusbshim.so","libprocshim.so","libbufshim.so","libxrshim.so"]
-        + (if $launch == "yes" then ["libdroidc-launch.so","libguesthook.so"] else [] end) | sort)
+        + (if $launch == "yes" then ["libdroidc-launch.so","libguesthook.so","libportal.so"] else [] end) | sort)
   ' "$manifest" > /dev/null
   config=$(jq -c '.config' "$manifest")
   check_descriptor "$config"

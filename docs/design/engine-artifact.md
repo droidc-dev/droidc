@@ -41,7 +41,8 @@ read it and droidc's own registry client can fetch it.
 - **Files per ABI:** `libdroidc.so` (bionic, run by the app), `libdroidc-guest.so` (static musl,
   the guest's `/usr/bin/droidc`), `libcgshim.so`, `libifshim.so`, `libusbshim.so`, `libprocshim.so`, `libbufshim.so`, `libxrshim.so`. The 64-bit ABIs
   also carry the direct launcher `libdroidc-launch.so` and its hook `libguesthook.so`
-  ([`direct-launcher.md`](direct-launcher.md)); there is none for 32-bit ARM.
+  ([`direct-launcher.md`](direct-launcher.md)), and `libportal.so`, which is no library but the portal
+  frontend for images without one (a `.tar.zst`, `bundles/portal`); there is none of these for 32-bit ARM.
 
 - **Index.** Each tag points at an OCI image index with one manifest per ABI. Index descriptors
   carry `platform` `{"os": "android", "architecture": "arm64"}` or `"amd64"`, so Selkie picks its ABI

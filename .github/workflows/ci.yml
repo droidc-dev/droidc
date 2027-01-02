@@ -203,8 +203,31 @@ jobs:
           name: droidc-armv7-linux-android
           path: dist/droidc-armv7-linux-android
 
+  # The portal frontend for images without one (#411), from Ubuntu's packages of one day.
+  portal-bundle:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-latest, arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: shellcheck scripts/build-portal-bundle.sh bundles/portal/bundle.sh
+      - run: mkdir dist && scripts/build-portal-bundle.sh dist/portal-${{ matrix.arch }}.tar.zst
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: portal-${{ matrix.arch }}
+          path: dist/portal-${{ matrix.arch }}.tar.zst
+          compression-level: 0
+
   engine-artifact:
-    needs: [build, android]
+    needs: [build, android, portal-bundle]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -225,6 +248,11 @@ jobs:
           pattern: direct-*
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: portal-*
+          path: dist
+          merge-multiple: true
       - uses: oras-project/setup-oras@22ce207df3b08e061f537244349aac6ae1d214f6 # v1.2.4
         with:
           version: 1.2.3
@@ -242,14 +270,14 @@ jobs:
           jq -e '([.manifests[].platform] | sort_by(.architecture)) ==
             [{"os":"android","architecture":"amd64"},{"os":"android","architecture":"arm","variant":"v7"},
              {"os":"android","architecture":"arm64"}]' engine-oci/index.json
-          # The direct launcher and its hook are 64-bit only: not in the 32-bit ARM manifest.
+          # The direct launcher, its hook and the portal are 64-bit only: not in the 32-bit ARM manifest.
           jq -r '.manifests[] | "\(.digest | ltrimstr("sha256:")) \(.platform.architecture)"' engine-oci/index.json |
           while read -r digest architecture; do
             jq -e --arg architecture "$architecture" '.artifactType == "application/vnd.droidc.engine.v1" and
               ([.layers[].mediaType] | all(. == "application/octet-stream")) and
               ([.layers[].annotations["org.opencontainers.image.title"]] | sort) ==
                 (["libdroidc.so","libdroidc-guest.so","libcgshim.so","libifshim.so","libusbshim.so","libprocshim.so","libbufshim.so","libxrshim.so"]
-                  + (if $architecture == "arm" then [] else ["libdroidc-launch.so","libguesthook.so"] end) | sort)' \
+                  + (if $architecture == "arm" then [] else ["libdroidc-launch.so","libguesthook.so","libportal.so"] end) | sort)' \
               "engine-oci/blobs/sha256/$digest"
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -296,7 +324,7 @@ jobs:
 
   # The desktop portal in a real guest: a GTK app opens without waiting for one (#305).
   portals:
-    needs: build
+    needs: [build, portal-bundle]
     strategy:
       fail-fast: false
       matrix:
@@ -318,10 +346,14 @@ jobs:
         with:
           name: cgshim-${{ matrix.arch }}
           path: bin
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: portal-${{ matrix.arch }}
+          path: bin
       - run: chmod +x bin/droidc-${{ matrix.arch }}-linux-musl
       - run: shellcheck tests/portals.sh
       - name: Portals answer with no display, for an app on its own, and in and after a session
-        run: tests/portals.sh bin/droidc-${{ matrix.arch }}-linux-musl bin
+        run: tests/portals.sh bin/droidc-${{ matrix.arch }}-linux-musl bin bin/portal-${{ matrix.arch }}.tar.zst
 
   # X11 programs in a real GNOME session, on a /proc like Android's (#342).
   x11:

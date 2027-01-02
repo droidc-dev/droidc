@@ -201,6 +201,9 @@ enum Cmd {
     /// (inside the guest, run by the session bus) start a portal's unit and wait for its name
     #[command(name = "portal-start", hide = true)]
     PortalStart { name: String, unit: String },
+    /// (inside the guest, run by the session bus) the host's portal frontend, for an image without one
+    #[command(name = "portal-bundle", hide = true)]
+    PortalBundle { program: String },
     /// (as root, on the host) make kernel input devices for game controllers read from stdin
     #[command(hide = true)]
     Gamepad {
@@ -703,6 +706,7 @@ fn run(cli: &Cli, em: &Emitter) -> Result<(&'static str, Value)> {
         | Cmd::UserManager
         | Cmd::UserTimers
         | Cmd::PortalStart { .. }
+        | Cmd::PortalBundle { .. }
         | Cmd::Gamepad { .. }
         | Cmd::SpawnServer { .. }
         | Cmd::Spawn { .. }
@@ -819,6 +823,9 @@ fn main() {
             "portal-start",
             droidc::portal_start::run(name, unit).map(|()| 0),
         )),
+        Cmd::PortalBundle { program } => {
+            Some(("portal-bundle", droidc::portal_bundle::run(program)))
+        }
         Cmd::Gamepad { join } => Some(("gamepad", droidc::gamepad::run(join.as_deref()))),
         Cmd::Enter {
             binds,

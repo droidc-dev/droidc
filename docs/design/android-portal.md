@@ -140,6 +140,13 @@ for a Flatpak, which needs Flatpak around it. Only a plain image that someone el
 which has musl and no portal. droidc can bind that directory in as it does its shims. The camera also needs
 PipeWire's plugins and configuration, which weren't in the test.
 
+Done in step 5: `bundles/portal` builds it from Ubuntu's packages as they were on the day of the pinned base
+image, with the licences and a list of the sources, 4.4 MB packed. The host binds it at
+`/usr/lib/droidc/portal.tar.zst`, and droidc offers it to the session bus only where the image has no frontend
+(`portal_bundle.rs`). It is unpacked to the user's cache the first time an app asks for a portal. The image
+still has to bring a `dbus-daemon` or `dbus-broker`. A notification's picture is left out with it, as the
+frontend's check of pictures isn't in the bundle.
+
 Compared with serving `org.freedesktop.portal.*` ourselves:
 
 | | Upstream's frontend | Ours |

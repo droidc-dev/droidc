@@ -672,7 +672,18 @@ const PORTAL_FRONTEND_UNIT: &str = "[Unit]\nStartLimitIntervalSec=0\n";
 /// Has the session bus learn at once when a portal can't start (see [`crate::portal_start`]).
 fn offer_portals(runtime: &std::path::Path) -> Result<()> {
     let droidc = std::env::current_exe().context("droidc's own path")?;
-    crate::portal_start::offer(runtime, &crate::data_dirs::search(), &droidc)
+    crate::portal_start::offer(runtime, &crate::data_dirs::search(), &droidc)?;
+    offer_bundled_portal(runtime)
+}
+
+/// Has the session bus start the host's portal where the image has none (see [`crate::portal_bundle`]).
+fn offer_bundled_portal(runtime: &std::path::Path) -> Result<()> {
+    let droidc = std::env::current_exe().context("droidc's own path")?;
+    let bundle = crate::portal_bundle::file().is_some();
+    if crate::portal_bundle::offer(runtime, &crate::data_dirs::search(), &droidc, bundle)? {
+        eprintln!("note: the image has no desktop portal; the host's stands in");
+    }
+    Ok(())
 }
 
 /// Has a portal that started before there was a display find the one an app on its own comes with (see
@@ -1457,6 +1468,9 @@ pub(crate) fn start_user_services(
     if !svc.systemd {
         // This bus starts the portals itself.
         crate::portal_start::withdraw(dir);
+        if let Err(e) = offer_bundled_portal(dir) {
+            eprintln!("warn: portals: {e}");
+        }
         if let Some(c) = start_session_bus(dir) {
             svc.children.push(c);
             svc.owner = Some(svc.children.len() - 1);

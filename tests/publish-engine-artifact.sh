@@ -15,7 +15,7 @@ for arch in aarch64 x86_64 armv7; do
   done
 done
 for arch in aarch64 x86_64; do
-  for file in "droidc-launch-$arch" "guesthook-$arch.so"; do
+  for file in "droidc-launch-$arch" "guesthook-$arch.so" "portal-$arch.tar.zst"; do
     printf '%s\n' "$file" > "$tmp/dist/$file"
   done
 done

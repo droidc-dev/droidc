@@ -75,6 +75,7 @@ pub mod ownership;
 mod phoc;
 pub mod platform;
 pub mod polkit;
+pub mod portal_bundle;
 pub mod portal_host;
 pub mod portal_start;
 pub mod power_profiles;
