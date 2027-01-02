@@ -26,6 +26,7 @@ mod host;
 pub mod print;
 pub mod registration;
 pub mod screencast;
+pub mod settings;
 pub mod wallpaper;
 pub mod xdg;
 
@@ -40,3 +41,4 @@ mod test_support;
 pub use backend::{Backend, BUS_NAME, OBJECT_PATH};
 pub use error::{Error, ErrorKind, Result};
 pub use host::{Answer, Feature, Host, Request};
+pub use settings::Appearance;

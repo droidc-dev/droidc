@@ -102,8 +102,8 @@ portals() {
   done
 }
 
-# app NAME WHEN DISPLAY: a libadwaita app opens its window without waiting for a portal, and is dark, as
-# the guest's settings ask for. Started as Selkie starts an app on its own.
+# app NAME WHEN DISPLAY [DARK]: a libadwaita app opens its window without waiting for a portal, and is dark,
+# as the guest's settings ask for, or as DARK (True, False) says. Started as Selkie starts an app on its own.
 app() {
   local out
   out=$(in_guest "$1" env -u DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY="$3" droidc --root /droot supervise --systemd on -- \
@@ -113,10 +113,10 @@ app() {
   else
     fail "$2, a GTK app opened no window in ${LIMIT}s: $out"
   fi
-  if grep -q '^dark: True' <<<"$out"; then
-    echo "ok: $2, a libadwaita app is dark"
+  if grep -q "^dark: ${4:-True}" <<<"$out"; then
+    echo "ok: $2, a libadwaita app is $([[ ${4:-True} == True ]] && echo dark || echo light)"
   else
-    fail "$2, a libadwaita app does not follow the dark style: $out"
+    fail "$2, a libadwaita app does not follow the style (dark: ${4:-True}): $out"
   fi
 }
 
@@ -263,7 +263,7 @@ alone() {
     done
     printf "[MIME Cache]\nx-scheme-handler/http=org.example.One.desktop;org.example.Two.desktop;\n" >mimeinfo.cache
     mkfifo /tmp/host-link.in && sleep 300 >/tmp/host-link.in &'
-  in_guest "$g" sh -c 'DROIDC_HOST_ANSWERS=access,choose-app droidc --root /droot supervise --systemd on -- \
+  in_guest "$g" sh -c 'DROIDC_HOST_ANSWERS=access,choose-app DROIDC_GSETTINGS=true droidc --root /droot supervise --systemd on -- \
     droidc --root /droot host-link </tmp/host-link.in >/tmp/host-link.out 2>/tmp/host-link.log &'
   for _ in $(seq 60); do
     in_guest "$g" grep -q 'file chooser: registered' /tmp/host-link.log && break
@@ -272,7 +272,7 @@ alone() {
 
   out=$(in_guest "$g" gdbus call --session --timeout "$LIMIT" --dest org.freedesktop.portal.Desktop \
     --object-path /org/freedesktop/portal/desktop --method org.freedesktop.DBus.Introspectable.Introspect 2>&1) || true
-  for want in Camera FileChooser Location OpenURI Print ScreenCast Wallpaper; do
+  for want in Camera FileChooser Location OpenURI Print ScreenCast Settings Wallpaper; do
     if grep -q "interface name=\"org.freedesktop.portal.$want\"" <<<"$out"; then
       echo "ok: with no desktop's backend, there is a $want portal"
     else
@@ -280,6 +280,23 @@ alone() {
         /tmp/.config/xdg-desktop-portal/portals.conf /tmp/host-link.log || true)"
     fi
   done
+
+  out=$(in_guest "$g" gdbus call --session --timeout "$LIMIT" --dest org.freedesktop.portal.Desktop \
+    --object-path /org/freedesktop/portal/desktop --method org.freedesktop.DBus.Properties.Get \
+    org.freedesktop.portal.ScreenCast AvailableSourceTypes 2>&1) || true
+  if [[ $out == '(<uint32 '[1-9]* ]]; then
+    echo "ok: an app reads that there is a screen to share"
+  else
+    fail "an app reads no screen to share: $out"
+  fi
+
+  # Android's look, and not the dark style of the guest's own settings, which are left alone here.
+  in_guest "$g" tee /tmp/host-link.in <<<'{"kind":"appearance","dark":false}' >/dev/null
+  sleep 1
+  app "$g" "with no desktop's backend, Android being light" wayland-0 False
+  in_guest "$g" tee /tmp/host-link.in <<<'{"kind":"appearance","dark":true}' >/dev/null
+  sleep 1
+  app "$g" "with no desktop's backend, Android being dark" wayland-0 True
 
   # A question nobody answered is asked again, and a yes isn't.
   ask "$g" camera

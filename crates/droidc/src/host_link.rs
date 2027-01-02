@@ -348,6 +348,17 @@ pub fn settings_for(a: &Appearance) -> Vec<(&'static str, &'static str, String)>
     out
 }
 
+/// The same for apps that follow the Settings portal, which takes Android's own accent.
+fn appearance_for(a: &Appearance) -> portals::Appearance {
+    portals::Appearance {
+        dark: a.dark,
+        accent: a.accent.as_deref().and_then(parse_hex),
+        high_contrast: a.high_contrast,
+        animations: a.animations,
+        text_scale: a.text_scale,
+    }
+}
+
 /// GSettings for Android's Do Not Disturb: GNOME's quick-settings toggle and Phosh's are both
 /// `show-banners`, off while Do Not Disturb is on. Mirrored notifications still reach Android, which
 /// applies its own filter to them.
@@ -719,6 +730,9 @@ impl Link {
         }
         match serde_json::from_str::<HostMsg>(line) {
             Ok(HostMsg::Appearance(a)) => {
+                if let Some(p) = &self.portals {
+                    p.set_appearance(appearance_for(&a));
+                }
                 let n = self.settings.apply(&settings_for(&a));
                 if n > 0 {
                     eprintln!("host-link: appearance: {n} setting(s) changed");
@@ -1275,17 +1289,13 @@ pub fn run() -> Result<i32> {
     // Also when the store only waits in line: a portal that failed before any document portal
     // answered is started again either way.
     let restart = documents_bus.is_some();
-    let _portals_bus = match backend.serve() {
-        Ok(c) => {
+    match backend.serve() {
+        Ok(()) => {
             register_portals(restart, &backend);
             link.portals = Some(backend);
-            Some(c)
         }
-        Err(e) => {
-            eprintln!("host-link: warn: portals: {e}");
-            None
-        }
-    };
+        Err(e) => eprintln!("host-link: warn: portals: {e}"),
+    }
 
     // Saved passwords: kept by the host, on a session-bus connection of their own. A keyring that
     // has the name keeps it.

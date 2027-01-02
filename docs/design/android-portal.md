@@ -93,7 +93,7 @@ inferred), and wants checking when each is built.
 | OpenURI | `ACTION_VIEW` | `open.rs`, for links | `AppChooser`; files, which need a content URI |
 | Camera | Camera2 | `camera_in.rs`, `GuestCamera.kt` | `Access`; front and back as two cameras (#93) |
 | Location | `LocationManager` | `geoclue.rs`, as GeoClue (#79) | `Access` |
-| Settings | Night mode, accent, contrast | GSettings writes that a desktop's backend reads back | A backend of ours, for an image without one. It can also give Android's exact accent, which GSettings rounds to nine colours |
+| Settings | Night mode, accent, contrast | GSettings writes that a desktop's backend reads back, and `settings.rs` for an image without one | |
 | Notification | `NotificationManager` | A bus monitor, `notifications.rs` | The backend, so that buttons work (#217) |
 | Inhibit | Keep the screen on | `awake.rs`, for GNOME's session manager | The backend |
 | Secret | Keystore | `secrets.rs`, as the Secret Service | The backend: one secret per app, kept the same way |

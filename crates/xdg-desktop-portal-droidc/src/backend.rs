@@ -3,13 +3,15 @@
 use crate::access;
 use crate::app_chooser;
 use crate::asks::Asks;
+use crate::dbus_properties::cover;
 use crate::error::{Error, Result};
 use crate::file_chooser::{self, Chooser};
 use crate::host::{Answer, Feature, Host};
 use crate::registration::Registration;
+use crate::settings::{self, Appearance};
 use crate::{print, screencast, wallpaper, xdg};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 pub const BUS_NAME: &str = "org.freedesktop.impl.portal.desktop.droidc";
 pub const OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -22,6 +24,9 @@ pub struct Backend {
     chooser: Arc<Chooser>,
     access: Arc<Asks<access::Answer>>,
     choose_app: Arc<Asks<app_chooser::Answer>>,
+    appearance: Arc<Mutex<Appearance>>,
+    /// The connection it is served on, for its signals.
+    served: OnceLock<zbus::blocking::Connection>,
 }
 
 impl Backend {
@@ -37,21 +42,20 @@ impl Backend {
             chooser,
             access: Asks::new(),
             choose_app: Asks::new(),
+            appearance: Arc::default(),
+            served: OnceLock::new(),
         }
     }
 
-    /// Serves it on the session bus. The connection serves while it is kept.
-    pub fn serve(&self) -> Result<zbus::blocking::Connection> {
+    /// Serves it on the session bus, once, for as long as the backend is kept.
+    pub fn serve(&self) -> Result<()> {
         let builder = zbus::blocking::connection::Builder::session()
             .map_err(|e| Error::internal(format!("session bus: {e}")))?;
         self.serve_on(builder)
     }
 
     /// [`Self::serve`] on the bus that `builder` is for.
-    pub fn serve_on(
-        &self,
-        mut builder: zbus::blocking::connection::Builder<'_>,
-    ) -> Result<zbus::blocking::Connection> {
+    pub fn serve_on(&self, mut builder: zbus::blocking::connection::Builder<'_>) -> Result<()> {
         let ctx = |e: zbus::Error| Error::internal(format!("session bus: {e}"));
         let host = || Arc::clone(&self.host);
         for feature in &self.features {
@@ -71,6 +75,10 @@ impl Backend {
                 Feature::ScreenCast => {
                     builder.serve_at(OBJECT_PATH, screencast::Portal::new(host()))
                 }
+                Feature::Settings => {
+                    let portal = settings::Portal::new(Arc::clone(&self.appearance));
+                    builder.serve_at(OBJECT_PATH, portal)
+                }
                 Feature::Access => {
                     let portal = access::Portal::new(host(), Arc::clone(&self.access));
                     builder.serve_at(OBJECT_PATH, portal)
@@ -84,13 +92,25 @@ impl Backend {
             .map_err(ctx)?;
         }
         let conn = builder.build().map_err(ctx)?;
-        if self.features.contains(&Feature::FileChooser) {
-            let server = conn.object_server();
-            crate::dbus_properties::cover::<file_chooser::Portal, _>(&server, OBJECT_PATH)
-                .map_err(ctx)?;
+        // All of them: one left out would answer no one who reads its properties.
+        let server = conn.clone();
+        let server = server.object_server();
+        for feature in &self.features {
+            match feature {
+                Feature::FileChooser => cover::<file_chooser::Portal, _>(&server, OBJECT_PATH),
+                Feature::Wallpaper => cover::<wallpaper::Portal, _>(&server, OBJECT_PATH),
+                Feature::Print => cover::<print::Portal, _>(&server, OBJECT_PATH),
+                Feature::ScreenCast => cover::<screencast::Portal, _>(&server, OBJECT_PATH),
+                Feature::Settings => cover::<settings::Portal, _>(&server, OBJECT_PATH),
+                Feature::Access => cover::<access::Portal, _>(&server, OBJECT_PATH),
+                Feature::AppChooser => cover::<app_chooser::Portal, _>(&server, OBJECT_PATH),
+            }
+            .map_err(ctx)?;
         }
         conn.request_name(BUS_NAME).map_err(ctx)?;
-        Ok(conn)
+        self.served
+            .set(conn)
+            .map_err(|_| Error::internal("the backend is served already"))
     }
 
     /// What tells xdg-desktop-portal about this backend, beside those whose `.portal` files are in
@@ -106,6 +126,30 @@ impl Backend {
             Answer::ChooseFiles(a) => self.chooser.answer(a),
             Answer::Access(a) => self.access.answer(&a.id.clone(), a),
             Answer::ChooseApp(a) => self.choose_app.answer(&a.id.clone(), a),
+        }
+    }
+
+    /// How the host looks now. Apps that follow it hear of what changed.
+    pub fn set_appearance(&self, appearance: Appearance) {
+        let changed = {
+            let mut now = self
+                .appearance
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let before = std::mem::replace(&mut *now, appearance);
+            appearance.changed_since(&before)
+        };
+        let served = self.served.get();
+        let Some(conn) = served.filter(|_| self.features.contains(&Feature::Settings)) else {
+            return;
+        };
+        for (namespace, key, value) in changed {
+            let interface = settings::INTERFACE;
+            let body = (namespace, key, value);
+            let to = None::<zbus::names::BusName<'_>>;
+            if let Err(e) = conn.emit_signal(to, OBJECT_PATH, interface, "SettingChanged", &body) {
+                eprintln!("portal: warn: settings: {e}");
+            }
         }
     }
 
@@ -166,7 +210,7 @@ mod tests {
         let host = Fake::new();
         let backend = Backend::new(host.clone(), tmp.path().to_path_buf());
         let builder = connection::Builder::address(bus.address.as_str()).unwrap();
-        let _served = backend.serve_on(builder).unwrap();
+        backend.serve_on(builder).unwrap();
         let app = connect(&bus);
         let none = HashMap::<&str, Value<'_>>::new;
 
@@ -220,6 +264,85 @@ mod tests {
     }
 
     #[test]
+    fn apps_follow_how_the_host_looks() {
+        let Some(bus) = BusGuard::session() else {
+            eprintln!("skipped: no dbus-daemon");
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Backend::new(Fake::new(), tmp.path().to_path_buf());
+        let dark = Appearance {
+            dark: Some(true),
+            ..Appearance::default()
+        };
+        // Said before it is served, and nobody to hear of it.
+        backend.set_appearance(dark);
+        let builder = connection::Builder::address(bus.address.as_str()).unwrap();
+        backend.serve_on(builder).unwrap();
+
+        let app = connect(&bus);
+        let proxy =
+            zbus::blocking::Proxy::new(&app, BUS_NAME, OBJECT_PATH, settings::INTERFACE).unwrap();
+        let scheme = || -> zbus::Result<OwnedValue> {
+            proxy.call("Read", &("org.freedesktop.appearance", "color-scheme"))
+        };
+        assert_eq!(u32::try_from(scheme().unwrap()).unwrap(), 1);
+        let missing: zbus::Result<OwnedValue> =
+            proxy.call("Read", &("org.freedesktop.appearance", "contrast"));
+        assert!(missing.is_err());
+        let all: HashMap<String, HashMap<String, OwnedValue>> = proxy
+            .call("ReadAll", &(vec!["org.freedesktop.*"],))
+            .unwrap();
+        assert_eq!(all["org.freedesktop.appearance"].len(), 1);
+
+        let mut changes = proxy.receive_signal("SettingChanged").unwrap();
+        backend.set_appearance(dark);
+        backend.set_appearance(Appearance {
+            dark: Some(false),
+            ..dark
+        });
+        let change = changes.next().unwrap();
+        let (namespace, key, value): (String, String, OwnedValue) =
+            change.body().deserialize().unwrap();
+        assert_eq!(namespace, "org.freedesktop.appearance");
+        assert_eq!(key, "color-scheme");
+        assert_eq!(u32::try_from(value).unwrap(), 0);
+        assert_eq!(u32::try_from(scheme().unwrap()).unwrap(), 0);
+    }
+
+    #[test]
+    fn the_frontend_reads_what_each_portal_can_do() {
+        let Some(bus) = BusGuard::session() else {
+            eprintln!("skipped: no dbus-daemon");
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = Backend::new(Fake::new(), tmp.path().to_path_buf());
+        let builder = connection::Builder::address(bus.address.as_str()).unwrap();
+        backend.serve_on(builder).unwrap();
+        let app = connect(&bus);
+        for feature in Feature::ALL {
+            let properties = Some("org.freedesktop.DBus.Properties");
+            let interface = feature.interface();
+            let all: HashMap<String, OwnedValue> = app
+                .call_method(
+                    Some(BUS_NAME),
+                    OBJECT_PATH,
+                    properties,
+                    "GetAll",
+                    &interface,
+                )
+                .unwrap_or_else(|e| panic!("{interface}: {e}"))
+                .body()
+                .deserialize()
+                .unwrap();
+            if feature == Feature::ScreenCast {
+                assert!(u32::try_from(&all["AvailableSourceTypes"]).unwrap() != 0);
+            }
+        }
+    }
+
+    #[test]
     fn only_what_the_host_can_do_is_served() {
         let Some(bus) = BusGuard::session() else {
             eprintln!("skipped: no dbus-daemon");
@@ -229,7 +352,7 @@ mod tests {
         let host = Fake::with(&[Feature::Print]);
         let backend = Backend::new(host, tmp.path().to_path_buf());
         let builder = connection::Builder::address(bus.address.as_str()).unwrap();
-        let _served = backend.serve_on(builder).unwrap();
+        backend.serve_on(builder).unwrap();
         let xml: String = connect(&bus)
             .call_method(
                 Some(BUS_NAME),

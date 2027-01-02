@@ -41,7 +41,8 @@ impl LinkHost {
                 Feature::FileChooser
                 | Feature::Wallpaper
                 | Feature::Print
-                | Feature::ScreenCast => true,
+                | Feature::ScreenCast
+                | Feature::Settings => true,
             })
             .collect();
         LinkHost { send, features }
@@ -86,13 +87,13 @@ mod tests {
     fn the_host_says_which_questions_it_answers() {
         let features =
             |answers: &str| LinkHost::new(std::sync::Arc::new(|_| Ok(())), answers).features();
-        assert_eq!(features(""), Feature::ALL[..4]);
+        assert_eq!(features(""), Feature::ALL[..5]);
         assert_eq!(features("access, choose-app"), Feature::ALL);
         assert_eq!(
             features("choose-app,other").last(),
             Some(&Feature::AppChooser)
         );
-        assert_eq!(features("access-control"), Feature::ALL[..4]);
+        assert_eq!(features("access-control"), Feature::ALL[..5]);
     }
 
     #[test]
