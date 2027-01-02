@@ -14,11 +14,11 @@
 //! first install creates it while the session runs, and GLib watches the listed directories.
 
 use std::path::Path;
+pub use xdg_desktop_portal_droidc::xdg::data_dirs as search;
+use xdg_desktop_portal_droidc::xdg::{data_home, DEFAULT_DATA_DIRS as DEFAULT};
 
 /// The system installation's exports (`flatpak --installations` on the images droidc runs).
 pub const SYSTEM_EXPORTS: &str = "/var/lib/flatpak/exports/share";
-/// What XDG means by an unset or empty `XDG_DATA_DIRS`.
-pub const DEFAULT: &str = "/usr/local/share:/usr/share";
 
 /// The user installation's exports for `data_home` (`$XDG_DATA_HOME`, else `$HOME/.local/share`).
 pub fn user_exports(data_home: &Path) -> String {
@@ -47,20 +47,6 @@ pub fn with_flatpak_exports(current: Option<&str>, data_home: &Path) -> String {
     dirs.join(":")
 }
 
-/// The user's data directory as XDG defines it: `$XDG_DATA_HOME` when absolute, else
-/// `$HOME/.local/share`. `None` without either.
-pub fn data_home(var: &impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
-    let absolute = |v: std::ffi::OsString| {
-        let p = std::path::PathBuf::from(v);
-        p.is_absolute().then_some(p)
-    };
-    var("XDG_DATA_HOME").and_then(absolute).or_else(|| {
-        var("HOME")
-            .and_then(absolute)
-            .map(|h| h.join(".local/share"))
-    })
-}
-
 /// The `XDG_DATA_DIRS` a process with environment `var` should have, or `None` to leave it alone:
 /// when the image has no Flatpak (`flatpak.sh` checks for it too) or there is no data home.
 pub fn for_env(
@@ -82,20 +68,6 @@ pub fn export_flatpak_exports() {
     if let Some(dirs) = for_env(has_flatpak, |k| std::env::var_os(k)) {
         std::env::set_var("XDG_DATA_DIRS", dirs);
     }
-}
-
-/// Where programs here look for shared data, in their order: `$XDG_DATA_HOME`, `$XDG_DATA_DIRS`, and
-/// `/usr/share`, which some look in whatever the variable says.
-pub fn search() -> Vec<std::path::PathBuf> {
-    let var = |k: &str| std::env::var_os(k);
-    let listed = var("XDG_DATA_DIRS")
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| DEFAULT.into());
-    data_home(&var)
-        .into_iter()
-        .chain(std::env::split_paths(&listed))
-        .chain([std::path::PathBuf::from("/usr/share")])
-        .collect()
 }
 
 #[cfg(test)]

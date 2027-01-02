@@ -42,7 +42,7 @@ const FRONTEND: &str = "org.freedesktop.portal.Desktop";
 const BACKEND_PREFIX: &str = "org.freedesktop.impl.portal.desktop.";
 const GTK_BACKEND: &str = "org.freedesktop.impl.portal.desktop.gtk";
 /// droidc's own backends answer for themselves (see `file_chooser.rs`).
-const OURS: &str = crate::file_chooser::BUS_NAME;
+const OURS: &str = xdg_desktop_portal_droidc::BUS_NAME;
 
 /// First line of every file written here, so that [`withdraw`] removes no one else's.
 const MARK: &str = "# Written by droidc (droidc#305)";

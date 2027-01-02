@@ -936,7 +936,7 @@ fn main() {
     {
         let opts = droidc::camera_in::Opts {
             node: if *screen && node == "selkie-camera" {
-                droidc::screencast::NODE.into()
+                droidc::camera_in::SCREEN_NODE.into()
             } else {
                 node.clone()
             },

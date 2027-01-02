@@ -1237,7 +1237,7 @@ impl UserServices {
     }
 
     /// Answers for the document portal from the start where droidc's store stands in for it, so
-    /// `xdg-desktop-portal` can start before host-link does (#305; see [`crate::documents::serve_early`]).
+    /// `xdg-desktop-portal` can start before host-link does (#305; see [`xdg_desktop_portal_droidc::documents::serve_early`]).
     /// Before the keeper says it is ready: no session can start ahead of it.
     ///
     /// Only once the bus answers (within `wait`): a socket `systemd --user` holds for a bus unit that
@@ -1245,7 +1245,7 @@ impl UserServices {
     /// Returns false when the store is wanted and could not be served.
     pub fn serve_documents(&mut self, dir: &std::path::Path, wait: Duration) -> bool {
         self.documents = None;
-        if !crate::documents::wanted() {
+        if !xdg_desktop_portal_droidc::documents::wanted() {
             return true;
         }
         if !bus_answers(&dir.join("bus"), wait) {
@@ -1256,7 +1256,10 @@ impl UserServices {
             );
             return false;
         }
-        match crate::documents::serve_early(dir) {
+        match xdg_desktop_portal_droidc::documents::serve_early(
+            &crate::portal_host::files_dir(),
+            dir,
+        ) {
             Ok((conn, owner)) => {
                 if owner {
                     eprintln!(

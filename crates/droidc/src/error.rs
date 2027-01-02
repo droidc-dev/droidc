@@ -92,6 +92,19 @@ impl From<serde_json::Error> for Error {
     }
 }
 
+impl From<xdg_desktop_portal_droidc::Error> for Error {
+    fn from(e: xdg_desktop_portal_droidc::Error) -> Self {
+        use xdg_desktop_portal_droidc::ErrorKind as Theirs;
+        let kind = match e.kind {
+            Theirs::Storage => ErrorKind::Storage,
+            Theirs::NotFound => ErrorKind::NotFound,
+            Theirs::Invalid => ErrorKind::Invalid,
+            Theirs::Internal => ErrorKind::Internal,
+        };
+        Error::new(kind, e.message)
+    }
+}
+
 /// Add context (usually a path) to an io error while keeping its kind.
 pub trait Context<T> {
     fn context(self, what: impl fmt::Display) -> Result<T>;

@@ -7,9 +7,10 @@
 //! container may change the wallpaper; droidc answers the app as soon as the line is sent.
 
 use crate::error::{Error, Result};
-use crate::host_link::{GuestMsg, SendLine};
+use crate::host::{Host, Request};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
 pub const INTERFACE: &str = "org.freedesktop.impl.portal.Wallpaper";
@@ -80,18 +81,22 @@ pub fn stage(source: &Path, dir: &Path) -> Result<PathBuf> {
     Ok(to)
 }
 
-pub struct Portal {
-    pub send: SendLine,
-    /// The picks directory (see [`crate::file_chooser::files_dir`]).
-    pub dir: PathBuf,
+pub(crate) struct Portal {
+    host: Arc<dyn Host>,
+    /// The files directory.
+    dir: PathBuf,
 }
 
 impl Portal {
+    pub(crate) fn new(host: Arc<dyn Host>, dir: PathBuf) -> Portal {
+        Portal { host, dir }
+    }
+
     fn set(&self, uri: &str, on: &'static str) -> Result<()> {
         let path = file_path(uri)
             .ok_or_else(|| Error::invalid("only a file:// image can be set as the wallpaper"))?;
         stage(&path, &self.dir)?;
-        (self.send)(&GuestMsg::SetWallpaper {
+        self.host.request(Request::SetWallpaper {
             name: FILE.into(),
             on,
         })
@@ -113,7 +118,7 @@ impl Portal {
         match self.set(&uri, set_on(on)) {
             Ok(()) => RESPONSE_OK,
             Err(e) => {
-                eprintln!("host-link: wallpaper: {e}");
+                eprintln!("portal: wallpaper: {e}");
                 RESPONSE_OTHER
             }
         }
@@ -151,21 +156,17 @@ mod tests {
         let src = tmp.path().join("pic one.png");
         std::fs::write(&src, b"png").unwrap();
         let picks = tmp.path().join("picks");
-        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let log = std::sync::Arc::clone(&sent);
-        let portal = Portal {
-            send: std::sync::Arc::new(move |m: &GuestMsg| {
-                log.lock().unwrap().push(serde_json::to_string(m).unwrap());
-                Ok(())
-            }),
-            dir: picks.clone(),
-        };
+        let host = crate::fake::Fake::new();
+        let portal = Portal::new(host.clone(), picks.clone());
         let uri = crate::file_chooser::file_uri(&src);
         portal.set(&uri, "both").unwrap();
         assert_eq!(std::fs::read(picks.join(DIR).join(FILE)).unwrap(), b"png");
         assert_eq!(
-            sent.lock().unwrap().as_slice(),
-            [r#"{"kind":"set-wallpaper","name":"image","on":"both"}"#]
+            host.requests(),
+            [Request::SetWallpaper {
+                name: FILE.into(),
+                on: "both"
+            }]
         );
 
         // A directory, an empty file and something that isn't a file:// URI are refused, and say nothing.
@@ -180,6 +181,6 @@ mod tests {
             .set(&crate::file_chooser::file_uri(tmp.path()), "both")
             .is_err());
         assert!(portal.set("https://example.org/a.png", "both").is_err());
-        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert_eq!(host.requests().len(), 1);
     }
 }

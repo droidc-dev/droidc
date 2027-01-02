@@ -257,6 +257,8 @@ handlers. Trust stays Selkie's, as a check around the library.
 
 ## Where the code lives
 
+Done in step 2: `crates/xdg-desktop-portal-droidc`, with droidc's `portal_host.rs` as its first host.
+
 **What moves**: `file_chooser.rs`, `documents.rs`, `wallpaper.rs`, `print.rs`, `screencast.rs` and
 `dbus_properties.rs`, about 2,400 lines and their tests. They touch the rest of droidc in few places: the
 line sender, the error type, and one PipeWire lookup (read).

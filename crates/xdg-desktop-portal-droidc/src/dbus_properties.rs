@@ -327,9 +327,9 @@ where
     zbus::block_on(serve_at(server.inner(), path, iface))
 }
 
-/// `GetAll("")` on `name`'s object at `path`, as sd-bus clients call it.
-#[cfg(test)]
-pub(crate) fn get_all(conn: &zbus::blocking::Connection, name: &str, path: &str) -> Props {
+/// `GetAll("")` on `name`'s object at `path`, as sd-bus clients call it. For tests: it panics
+/// when that fails.
+pub fn get_all(conn: &zbus::blocking::Connection, name: &str, path: &str) -> Props {
     conn.call_method(
         Some(name),
         path,
